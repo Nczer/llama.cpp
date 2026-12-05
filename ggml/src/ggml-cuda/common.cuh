@@ -1444,6 +1444,14 @@ struct ggml_backend_cuda_context {
     std::string name;
     cudaEvent_t copy_event = nullptr;
 
+    // Ashlar Phase 2: dedicated H2D copy stream for MoE 1-DMA overlap + spin-then-yield D2H sync
+    cudaStream_t ashlar_copy_stream         = nullptr;
+    cudaEvent_t  ashlar_compute_ready_event = nullptr;
+    cudaEvent_t  ashlar_copy_done_event     = nullptr;
+    cudaEvent_t  ashlar_spin_event          = nullptr;
+    bool         ashlar_copy_pending        = false;
+    bool         ashlar_overlap_enabled     = false;
+
     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     void * cublas_workspaces[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
@@ -1488,6 +1496,13 @@ struct ggml_backend_cuda_context {
     }
 
     cudaStream_t stream() { return stream(device, curr_stream_no); }
+
+    void ashlar_wait_copy_done() {
+        if (ashlar_copy_pending && ashlar_copy_done_event != nullptr) {
+            CUDA_CHECK(cudaStreamWaitEvent(stream(), ashlar_copy_done_event, 0));
+            ashlar_copy_pending = false;
+        }
+    }
 
     ggml_cuda_stream_context & stream_context() { return *concurrent_stream_context; }
 

@@ -1383,6 +1383,7 @@ struct ggml_backend_vk_context {
     vk_context_ref transfer_ctx;
     vk_semaphore transfer_semaphore;
     uint64_t transfer_semaphore_last_submitted {};
+    bool ashlar_defer_transfer_wait = false;
 
     std::vector<vk_context_ref> tensor_ctxs;
 

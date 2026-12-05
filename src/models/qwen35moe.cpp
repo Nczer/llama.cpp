@@ -477,6 +477,37 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(ggml_tensor * cur, c
     // Check if this is an MoE layer
     GGML_ASSERT(model.layers[il].ffn_gate_inp != nullptr);
 
+    ggml_tensor * ffn_shexp = nullptr;
+    std::function<ggml_tensor *()> build_shexp;
+    if (model.layers[il].ffn_up_shexp != nullptr) {
+        build_shexp = [&]() -> ggml_tensor * {
+            ggml_tensor * shexp =
+                build_ffn(cur,
+                    model.layers[il].ffn_up_shexp, NULL,
+                    model.layers[il].ffn_gate_shexp, NULL,
+                    model.layers[il].ffn_down_shexp, NULL,
+                    NULL,
+                    LLM_FFN_SILU, LLM_FFN_PAR, il);
+            cb(shexp, "ffn_shexp", il);
+
+            // Apply shared expert gating as in the reference implementation
+            // The shared expert has its own gate that is sigmoided
+            // Note: ffn_gate_inp_shexp is the shared expert gate (outputs 1 value per token)
+            ggml_tensor * shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
+            cb(shared_gate, "shared_expert_gate", il);
+
+            // Apply sigmoid to the gate
+            shared_gate = ggml_sigmoid(ctx0, shared_gate);
+            cb(shared_gate, "shared_expert_gate_sigmoid", il);
+
+            // Apply the gate to the shared expert output
+            shexp = ggml_mul(ctx0, shexp, shared_gate);
+            cb(shexp, "ffn_shexp_gated", il);
+            ffn_shexp = shexp;
+            return shexp;
+        };
+    }
+
     ggml_tensor * moe_out =
         build_moe_ffn(cur,
             model.layers[il].ffn_gate_inp,
@@ -488,35 +519,11 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(ggml_tensor * cur, c
             LLM_FFN_SILU, true,
             hparams.expert_weights_scale,
             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
-            nullptr, model.layers[il].ffn_gate_up_exps);
+            nullptr, model.layers[il].ffn_gate_up_exps,
+            nullptr, nullptr, 1e-5f, build_shexp);
     cb(moe_out, "ffn_moe_out", il);
 
-    // Add shared experts if present - following Qwen3Next reference implementation
-    if (model.layers[il].ffn_up_shexp != nullptr) {
-        ggml_tensor * ffn_shexp =
-            build_ffn(cur,
-                model.layers[il].ffn_up_shexp, NULL,
-                model.layers[il].ffn_gate_shexp, NULL,
-                model.layers[il].ffn_down_shexp, NULL,
-                NULL,
-                LLM_FFN_SILU, LLM_FFN_PAR, il);
-        cb(ffn_shexp, "ffn_shexp", il);
-
-        // Apply shared expert gating as in the reference implementation
-        // The shared expert has its own gate that is sigmoided
-        // Note: ffn_gate_inp_shexp is the shared expert gate (outputs 1 value per token)
-        ggml_tensor * shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
-        cb(shared_gate, "shared_expert_gate", il);
-
-        // Apply sigmoid to the gate
-        shared_gate = ggml_sigmoid(ctx0, shared_gate);
-        cb(shared_gate, "shared_expert_gate_sigmoid", il);
-
-
-        // Apply the gate to the shared expert output
-        ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
-        cb(ffn_shexp, "ffn_shexp_gated", il);
-
+    if (ffn_shexp != nullptr) {
         cur = ggml_add(ctx0, moe_out, ffn_shexp);
         cb(cur, "ffn_out", il);
     } else {
@@ -646,6 +653,30 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
     cb(cur, "mtp_attn_post_norm", il);
 
     // MoE FFN — routed experts plus gated shared expert (mirrors qwen35moe).
+    ggml_tensor * ffn_shexp = nullptr;
+    std::function<ggml_tensor *()> build_shexp;
+    if (layer.ffn_up_shexp != nullptr) {
+        build_shexp = [&]() -> ggml_tensor * {
+            ggml_tensor * shexp =
+                build_ffn(cur,
+                    layer.ffn_up_shexp,   nullptr,
+                    layer.ffn_gate_shexp, nullptr,
+                    layer.ffn_down_shexp, nullptr,
+                    nullptr,
+                    LLM_FFN_SILU, LLM_FFN_PAR, il);
+            cb(shexp, "mtp_ffn_shexp", il);
+
+            ggml_tensor * shared_gate = build_lora_mm(layer.ffn_gate_inp_shexp, cur);
+            shared_gate = ggml_sigmoid(ctx0, shared_gate);
+            cb(shared_gate, "mtp_shared_expert_gate_sigmoid", il);
+
+            shexp = ggml_mul(ctx0, shexp, shared_gate);
+            cb(shexp, "mtp_ffn_shexp_gated", il);
+            ffn_shexp = shexp;
+            return shexp;
+        };
+    }
+
     ggml_tensor * moe_out =
         build_moe_ffn(cur,
             layer.ffn_gate_inp,
@@ -657,26 +688,11 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
             LLM_FFN_SILU, true,
             hparams.expert_weights_scale,
             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
-            nullptr, layer.ffn_gate_up_exps);
+            nullptr, layer.ffn_gate_up_exps,
+            nullptr, nullptr, 1e-5f, build_shexp);
     cb(moe_out, "mtp_ffn_moe_out", il);
 
-    if (layer.ffn_up_shexp != nullptr) {
-        ggml_tensor * ffn_shexp =
-            build_ffn(cur,
-                layer.ffn_up_shexp,   nullptr,
-                layer.ffn_gate_shexp, nullptr,
-                layer.ffn_down_shexp, nullptr,
-                nullptr,
-                LLM_FFN_SILU, LLM_FFN_PAR, il);
-        cb(ffn_shexp, "mtp_ffn_shexp", il);
-
-        ggml_tensor * shared_gate = build_lora_mm(layer.ffn_gate_inp_shexp, cur);
-        shared_gate = ggml_sigmoid(ctx0, shared_gate);
-        cb(shared_gate, "mtp_shared_expert_gate_sigmoid", il);
-
-        ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
-        cb(ffn_shexp, "mtp_ffn_shexp_gated", il);
-
+    if (ffn_shexp != nullptr) {
         cur = ggml_add(ctx0, moe_out, ffn_shexp);
     } else {
         cur = moe_out;

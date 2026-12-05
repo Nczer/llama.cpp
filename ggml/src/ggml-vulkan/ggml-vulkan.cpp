@@ -6859,7 +6859,7 @@ vk_context ggml_vk_get_compute_ctx(ggml_backend_vk_context * ctx) {
         ggml_vk_ctx_begin(ctx->device, result);
     }
 
-    if (ctx->device->async_use_transfer_queue && ctx->transfer_semaphore_last_submitted < ctx->transfer_semaphore.value) {
+    if (ctx->device->async_use_transfer_queue && !ctx->ashlar_defer_transfer_wait && ctx->transfer_semaphore_last_submitted < ctx->transfer_semaphore.value) {
         result->s->wait_semaphores.push_back(ctx->transfer_semaphore);
         ctx->transfer_semaphore_last_submitted = ctx->transfer_semaphore.value;
     }
@@ -15358,7 +15358,7 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
 
     vk_context cpy_ctx;
 
-    if (ctx->device->async_use_transfer_queue) {
+    if (ctx->device->async_use_transfer_queue && !ctx->ashlar_defer_transfer_wait) {
         cpy_ctx = ggml_vk_get_transfer_ctx(ctx);
     } else {
         cpy_ctx = ggml_vk_get_compute_ctx(ctx);
@@ -15536,6 +15536,7 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
 
 void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
     VK_LOG_DEBUG("ggml_vk_synchronize()");
+    ctx->ashlar_defer_transfer_wait = false;
 
     bool do_transfer = !ctx->compute_ctx.expired();
 
@@ -16542,6 +16543,24 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             auto node_flops = ggml_vk_get_node_flops(cgraph->nodes[i]);
             total_flops += node_flops;
 
+            // Ashlar Phase 2: flush pre-MUL_MAT_ID compute (e.g. dense shared experts) onto compute_queue
+            // without waiting on transfer_semaphore, then attach the transfer_semaphore wait before MUL_MAT_ID.
+            if (ctx->ashlar_defer_transfer_wait && cgraph->nodes[i]->op == GGML_OP_MUL_MAT_ID) {
+                if (submitted_nodes > 0 && !ctx->compute_ctx.expired()) {
+                    vk_context flush_ctx = ggml_vk_get_compute_ctx(ctx);
+                    ggml_vk_ctx_end(flush_ctx);
+                    flush_ctx->exit_tensor_idx = -1;
+                    ctx->compute_ctx.reset();
+                    ggml_vk_compute_forward(ctx, cgraph, cgraph->nodes[submit_node_idx], submit_node_idx, false);
+                    submit_after(submit_node_idx, i - 1);
+                    submit_node_idx = i;
+                }
+                ctx->ashlar_defer_transfer_wait = false;
+                if (!ctx->compute_ctx.expired()) {
+                    ggml_vk_get_compute_ctx(ctx);
+                }
+            }
+
             // Flush the current batch before recording a node that would push it over the flop threshold
             if (flops_per_submit != 0 && submitted_nodes > 0 && batch_flops + node_flops >= flops_per_submit) {
                 vk_context flush_ctx = ggml_vk_get_compute_ctx(ctx);
@@ -16865,6 +16884,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_ops_write_mask = 0;
     }
 
+    ctx->ashlar_defer_transfer_wait = false;
     ctx->last_total_flops = total_flops;
 
     if (vk_perf_logger_enabled) {
@@ -18475,6 +18495,21 @@ static ggml_backend_dev_t ggml_backend_vk_reg_get_device(ggml_backend_reg_t reg,
     return devices[device];
 }
 
+static void ggml_backend_vk_ashlar_copy_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size, bool first_in_batch) {
+    UNUSED(first_in_batch);
+    ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+    ctx->ashlar_defer_transfer_wait = false;
+    ggml_backend_vk_set_tensor_async(backend, tensor, data, offset, size);
+}
+
+static void ggml_backend_vk_ashlar_copy_commit(ggml_backend_t backend) {
+    ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+    if (ctx->device->async_use_transfer_queue && ggml_vk_submit_transfer_ctx(ctx)) {
+        ctx->submit_pending = true;
+        ctx->ashlar_defer_transfer_wait = true;
+    }
+}
+
 static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     UNUSED(reg);
 #if !defined(_WIN32)
@@ -18502,6 +18537,12 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_fusion_set_enabled") == 0) {
         return (void *) ggml_backend_vk_fusion_set_enabled;
+    }
+    if (strcmp(name, "ggml_backend_ashlar_copy_async") == 0) {
+        return (void *) ggml_backend_vk_ashlar_copy_async;
+    }
+    if (strcmp(name, "ggml_backend_ashlar_copy_commit") == 0) {
+        return (void *) ggml_backend_vk_ashlar_copy_commit;
     }
     return nullptr;
 }
