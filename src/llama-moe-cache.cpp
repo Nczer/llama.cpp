@@ -363,10 +363,11 @@ struct llama_moe_cache::impl {
         int32_t n_slots      = 0;
         int32_t full_n_slots = 0;
         // Ashlar 1-DMA contiguous [gate|up|down] blob bank (when host experts are strided views in model.experts.blobs)
-        bool                is_blob    = false;
-        size_t              blob_bytes = 0;
+        bool                is_blob      = false;
+        size_t              blob_bytes   = 0;
         std::vector<size_t> blob_sub_offs;
-        ggml_tensor       * blob_bank  = nullptr;
+        ggml_tensor       * blob_bank    = nullptr;
+        ggml_backend_t      last_backend = nullptr;
         moe_cache_lru lru;
     };
 
@@ -381,6 +382,8 @@ struct llama_moe_cache::impl {
         std::vector<ggml_tensor *> experts; // host expert tensors, in the order of the banks
         std::vector<std::array<std::vector<float>, LLAMA_MOE_CACHE_SCALE_COUNT>> scales;
         std::vector<llama_moe_cache_scales> orig_scales;
+        size_t pinned_bytes = 0; // bytes registered via cudaHostRegister from experts[0]->data (0 if unpinned)
+        bool   fully_pinned = false;
     };
 
     struct binding {
@@ -417,6 +420,8 @@ struct llama_moe_cache::impl {
     std::vector<std::vector<hot_entry>> borrow_saved_hot;
     std::vector<std::vector<hot_entry>> borrow_trickle_hot;
     std::vector<size_t>                 borrow_trickle_pos;
+    std::vector<std::vector<float>>     prompt_heat; // [n_layer][n_expert] accumulated routing frequency during large prefills
+    uint64_t                            generation = 0;
 
     int32_t n_expert_used;
 
@@ -447,6 +452,7 @@ struct llama_moe_cache::impl {
     using spin_sync_fn          = void (*)(ggml_backend_t, int);
     using ashlar_copy_async_fn  = void (*)(ggml_backend_t, ggml_tensor *, const void *, size_t, size_t, bool);
     using ashlar_copy_commit_fn = void (*)(ggml_backend_t);
+    using ashlar_copy_2d_fn     = void (*)(ggml_backend_t, void *, size_t, const void *, size_t, size_t, size_t, bool);
     struct pinned_range {
         void        * ptr;
         host_unreg_fn unreg;
@@ -459,6 +465,7 @@ struct llama_moe_cache::impl {
     spin_sync_fn          cuda_spin_sync          = nullptr;
     ashlar_copy_async_fn  cuda_ashlar_copy_async  = nullptr;
     ashlar_copy_commit_fn cuda_ashlar_copy_commit = nullptr;
+    ashlar_copy_2d_fn     cuda_ashlar_copy_2d     = nullptr;
     int                   ashlar_spin_us          = 250;
     bool                  ashlar_use_copy_stream  = true;
 
@@ -1078,6 +1085,8 @@ struct llama_moe_cache::impl {
                     break;
                 }
                 ashlar_pinned.push_back({ base, unreg_fn });
+                layers[il].pinned_bytes = pin_len;
+                layers[il].fully_pinned = (pin_len >= (size_t) n_exp * g.blob_bytes);
                 pinned_bytes += pin_len;
                 pinned_layers++;
                 min_k = (min_k < 0) ? k : std::min(min_k, k);
@@ -1121,6 +1130,9 @@ struct llama_moe_cache::impl {
             }
             if (!cuda_ashlar_copy_commit) {
                 cuda_ashlar_copy_commit = (ashlar_copy_commit_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_ashlar_copy_commit");
+            }
+            if (!cuda_ashlar_copy_2d) {
+                cuda_ashlar_copy_2d = (ashlar_copy_2d_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_ashlar_copy_2d_async");
             }
             if (!reg_fn || !unreg_fn) {
                 reg_fn   = (host_reg_fn)   ggml_backend_reg_get_proc_address(reg, "ggml_backend_register_host_buffer");
@@ -1233,9 +1245,13 @@ struct llama_moe_cache::impl {
             return 0;
         }
         const binding & b = it->second;
-        const group & g = groups[layers[b.il].ig];
-        if (backend != devices[g.id].backend) {
+        group & g = groups[layers[b.il].ig];
+        if (ggml_backend_get_device(backend) != ggml_backend_get_device(devices[g.id].backend)) {
             return 0;
+        }
+        if (g.last_backend != nullptr && g.last_backend != backend) {
+            ggml_backend_synchronize(g.last_backend);
+            g.last_backend = backend;
         }
 
         // large batches only read the cache, so the experts used in generation stay in it
@@ -1245,11 +1261,28 @@ struct llama_moe_cache::impl {
         }
         ggml_tensor * bank = g.banks[b.ip];
         const bool strided = bank->nb[2] != dst->nb[2];
+        const bool use_2d  = strided && cuda_ashlar_copy_2d != nullptr && bank->data != nullptr && dst->data != nullptr;
         int64_t n = 1;
-        if (!strided) {
+        if (!strided || use_2d) {
             while (e + n <= last && slots[e + n] < g.n_slots && slots[e + n] == slots[e] + n) {
                 n++;
             }
+        }
+
+        if (use_2d) {
+            const size_t width = (size_t) bank->ne[1] * bank->nb[1];
+            cuda_ashlar_copy_2d(
+                backend,
+                (uint8_t *) dst->data + (size_t) e * dst->nb[2],
+                dst->nb[2],
+                (const uint8_t *) bank->data + (size_t) slots[e] * bank->nb[2],
+                bank->nb[2],
+                width,
+                (size_t) n,
+                true);
+            stats_copy.hits  += n;
+            stats_copy.bytes += width * (size_t) n;
+            return n;
         }
 
         ggml_reset(ctx_views.get());
@@ -1265,6 +1298,51 @@ struct llama_moe_cache::impl {
         return n;
     }
 
+    // Issue an Ashlar host->device blob copy while never straddling a partial cudaHostRegister boundary
+    // (CUDA returns cudaErrorInvalidValue when one cudaMemcpyAsync spans registered and unregistered pages).
+    void copy_blob_host_to_dev(
+            ggml_backend_t backend, ggml_tensor * bank,
+            const uint8_t * host_base, size_t pinned_boundary,
+            size_t src_off, size_t dst_off, size_t total_sz,
+            bool use_copy_stream, bool & did_copy_stream) const {
+        auto emit = [&](size_t s_off, size_t d_off, size_t sz) {
+            if (sz == 0) {
+                return;
+            }
+            if (use_copy_stream) {
+                cuda_ashlar_copy_async(backend, bank, host_base + s_off, d_off, sz, !did_copy_stream);
+                did_copy_stream = true;
+            } else {
+                ggml_backend_tensor_set_async(backend, bank, host_base + s_off, d_off, sz);
+            }
+        };
+        if (pinned_boundary > 0 && src_off < pinned_boundary && src_off + total_sz > pinned_boundary) {
+            const size_t first_sz = pinned_boundary - src_off;
+            emit(src_off, dst_off, first_sz);
+            emit(src_off + first_sz, dst_off + first_sz, total_sz - first_sz);
+        } else {
+            emit(src_off, dst_off, total_sz);
+        }
+    }
+
+    size_t get_partial_pin_boundary(const ggml_tensor * w) const {
+        const auto it = bindings.find(w);
+        if (it == bindings.end()) {
+            return 0;
+        }
+        const layer & l = layers[it->second.il];
+        if (l.pinned_bytes == 0 || l.fully_pinned || l.experts.empty() || l.experts[0]->data == nullptr || w->data == nullptr) {
+            return 0;
+        }
+        const uint8_t * base = (const uint8_t *) l.experts[0]->data;
+        const uint8_t * cur  = (const uint8_t *) w->data;
+        if (cur < base) {
+            return 0;
+        }
+        const size_t sub_off = (size_t) (cur - base);
+        return l.pinned_bytes > sub_off ? (l.pinned_bytes - sub_off) : 0;
+    }
+
     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
         const auto it = layer_of.find(src);
         if (it == layer_of.end()) {
@@ -1275,7 +1353,11 @@ struct llama_moe_cache::impl {
         layer & l = layers[il];
         group & g = groups[l.ig];
 
-        GGML_ASSERT(backend == devices[g.id].backend);
+        GGML_ASSERT(ggml_backend_get_device(backend) == ggml_backend_get_device(devices[g.id].backend));
+        if (g.last_backend != nullptr && g.last_backend != backend) {
+            ggml_backend_synchronize(g.last_backend);
+        }
+        g.last_backend = backend;
 
         // the get_rows that looks up the slots of the selected experts
         const int n_nodes = ggml_graph_n_nodes(graph);
@@ -1362,19 +1444,12 @@ struct llama_moe_cache::impl {
                 while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
                     n++;
                 }
-                if (use_copy_stream) {
-                    cuda_ashlar_copy_async(backend, g.blob_bank,
-                        host_base + (size_t) fills[i].expert * g.blob_bytes,
-                        (size_t) fills[i].slot * g.blob_bytes,
-                        n * g.blob_bytes,
-                        !did_copy_stream);
-                    did_copy_stream = true;
-                } else {
-                    ggml_backend_tensor_set_async(backend, g.blob_bank,
-                        host_base + (size_t) fills[i].expert * g.blob_bytes,
-                        (size_t) fills[i].slot * g.blob_bytes,
-                        n * g.blob_bytes);
-                }
+                const size_t pin_lim = l.fully_pinned ? 0 : l.pinned_bytes;
+                copy_blob_host_to_dev(backend, g.blob_bank, host_base, pin_lim,
+                    (size_t) fills[i].expert * g.blob_bytes,
+                    (size_t) fills[i].slot * g.blob_bytes,
+                    n * g.blob_bytes,
+                    use_copy_stream, did_copy_stream);
                 bytes += n * g.blob_bytes;
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                     for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
@@ -1491,10 +1566,13 @@ struct llama_moe_cache::impl {
             }
             if (g.is_blob) {
                 const uint8_t * host_base = (const uint8_t *) l.experts[0]->data;
-                ggml_backend_tensor_set_async(dev_backend, g.blob_bank,
-                    host_base + (size_t) e.expert * g.blob_bytes,
+                bool dummy_cs = false;
+                copy_blob_host_to_dev(dev_backend, g.blob_bank, host_base,
+                    l.fully_pinned ? 0 : l.pinned_bytes,
+                    (size_t) e.expert * g.blob_bytes,
                     (size_t) slot * g.blob_bytes,
-                    g.blob_bytes);
+                    g.blob_bytes,
+                    false, dummy_cs);
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                     for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
                         if (ggml_tensor * sbank = g.scale_banks[ip][k]) {
@@ -1695,6 +1773,7 @@ struct llama_moe_cache::impl {
             g.banks.clear();
             g.scale_banks.clear();
             g.blob_bank = nullptr;
+            g.last_backend = nullptr;
             g.lru.init(layers.size(), g.ref[0]->ne[2], g.n_slots);
 
             if (g.is_blob) {
@@ -1808,26 +1887,85 @@ struct llama_moe_cache::impl {
                 if (groups[ig].id != (int32_t) dev_id) {
                     continue;
                 }
-                if (!borrow_active && ig < borrow_saved_hot.size() && !borrow_saved_hot[ig].empty()) {
+                bool has_prompt = false;
+                if (!borrow_active && !prompt_heat.empty()) {
+                    for (int32_t il : groups[ig].layers) {
+                        if ((size_t) il < prompt_heat.size() && !prompt_heat[il].empty()) {
+                            for (float v : prompt_heat[il]) {
+                                if (v > 0.0f) {
+                                    has_prompt = true;
+                                    break;
+                                }
+                            }
+                            if (has_prompt) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                const bool has_saved = !borrow_active && ig < borrow_saved_hot.size() && !borrow_saved_hot[ig].empty();
+                if (has_saved || has_prompt) {
+                    // Merge prompt-observed expert routing heat (dominates for the newly prefilled topic)
+                    // with decayed pre-borrow hot experts so decode immediately hits the new prompt's experts.
+                    std::vector<hot_entry> merged;
+                    if (has_prompt) {
+                        std::unordered_map<int64_t, float> scores;
+                        if (has_saved) {
+                            for (const auto & e : borrow_saved_hot[ig]) {
+                                const int64_t k = ((int64_t) e.il << 32) | (uint32_t) e.expert;
+                                scores[k] = std::max(scores[k], e.crf * 0.25f);
+                            }
+                        }
+                        for (int32_t il : groups[ig].layers) {
+                            if ((size_t) il >= prompt_heat.size() || prompt_heat[il].empty()) {
+                                continue;
+                            }
+                            float max_h = 0.0f;
+                            for (float v : prompt_heat[il]) {
+                                max_h = std::max(max_h, v);
+                            }
+                            if (max_h > 0.0f) {
+                                const int32_t n_exp = (int32_t) prompt_heat[il].size();
+                                for (int32_t e = 0; e < n_exp; ++e) {
+                                    if (prompt_heat[il][e] > 0.0f) {
+                                        const float boost = 1.0f + 16.0f * (prompt_heat[il][e] / max_h);
+                                        const int64_t k = ((int64_t) il << 32) | (uint32_t) e;
+                                        scores[k] += boost;
+                                    }
+                                }
+                            }
+                            std::fill(prompt_heat[il].begin(), prompt_heat[il].end(), 0.0f);
+                        }
+                        merged.reserve(scores.size());
+                        for (const auto & [k, sc] : scores) {
+                            merged.push_back({ (int32_t) (k >> 32), (int32_t) (k & 0xffffffffu), sc });
+                        }
+                        std::sort(merged.begin(), merged.end(), [](const hot_entry & a, const hot_entry & b) {
+                            return a.crf > b.crf;
+                        });
+                    }
+                    const std::vector<hot_entry> & hot_list = has_prompt ? merged : borrow_saved_hot[ig];
                     // Two-tier restore: synchronously warm up to borrow_sync_warm_remaining (global total across groups),
                     // then queue the remaining saved tail for non-blocking trickle-fill across decode steps.
                     size_t consumed = 0;
                     const size_t cap = borrow_sync_warm_remaining;
-                    const size_t warmed = cap > 0 ? warm_group_experts(ig, borrow_saved_hot[ig], 0, cap, &consumed, true) : 0;
+                    const size_t warmed = cap > 0 ? warm_group_experts(ig, hot_list, 0, cap, &consumed, true) : 0;
                     total_rewarmed += warmed;
                     if (borrow_sync_warm_remaining != SIZE_MAX) {
                         borrow_sync_warm_remaining = warmed >= borrow_sync_warm_remaining ? 0 : (borrow_sync_warm_remaining - warmed);
                     }
-                    if (consumed < borrow_saved_hot[ig].size() && groups[ig].lru.n_filled < groups[ig].n_slots) {
+                    if (consumed < hot_list.size() && groups[ig].lru.n_filled < groups[ig].n_slots) {
                         if (borrow_trickle_hot.size() != groups.size()) {
                             borrow_trickle_hot.assign(groups.size(), {});
                             borrow_trickle_pos.assign(groups.size(), 0);
                         }
-                        borrow_trickle_hot[ig].assign(borrow_saved_hot[ig].begin() + (ptrdiff_t) consumed, borrow_saved_hot[ig].end());
+                        borrow_trickle_hot[ig].assign(hot_list.begin() + (ptrdiff_t) consumed, hot_list.end());
                         borrow_trickle_pos[ig] = 0;
                         total_trickle += borrow_trickle_hot[ig].size();
                     }
-                    borrow_saved_hot[ig].clear();
+                    if (ig < borrow_saved_hot.size()) {
+                        borrow_saved_hot[ig].clear();
+                    }
                     used_borrow_snapshot = true;
                 } else if (!prev_hot[ig].empty()) {
                     total_rewarmed += warm_group_experts(ig, prev_hot[ig]);
@@ -1840,6 +1978,7 @@ struct llama_moe_cache::impl {
             }
         }
 
+        generation++;
         LLAMA_LOG_INFO("llama_moe_cache: elastic resize on %s -> %.2f / %.2f MiB\n",
             ggml_backend_buft_name(d.buft), d.buf_size / 1048576.0, d.full_buf_size / 1048576.0);
         return true;
@@ -2060,6 +2199,12 @@ struct llama_moe_cache::impl {
             return -1;
         }
         if (!borrow_active) {
+            // Decay previous prompt heat so the newly borrowed prompt dominates restore ranking
+            for (auto & lh : prompt_heat) {
+                for (float & v : lh) {
+                    v *= 0.25f;
+                }
+            }
             borrow_saved_hot.assign(groups.size(), {});
             borrow_trickle_hot.clear();
             borrow_trickle_pos.clear();
@@ -2128,6 +2273,33 @@ struct llama_moe_cache::impl {
         return total;
     }
 
+    void record_prompt_usage(const ggml_tensor * w, const int32_t * counts, int32_t n_expert, int64_t n_tokens) {
+        if (w == nullptr || counts == nullptr || n_expert <= 0 || n_tokens <= 0) {
+            return;
+        }
+        const auto it = bindings.find(w);
+        if (it == bindings.end()) {
+            return;
+        }
+        const int32_t il = it->second.il;
+        if (il < 0 || (size_t) il >= layers.size() || layers[il].ig < 0) {
+            return;
+        }
+        if (prompt_heat.size() != layers.size()) {
+            prompt_heat.resize(layers.size());
+        }
+        auto & lh = prompt_heat[il];
+        if ((int32_t) lh.size() < n_expert) {
+            lh.assign(n_expert, 0.0f);
+        }
+        const float inv_tok = 1.0f / (float) n_tokens;
+        for (int32_t e = 0; e < n_expert; ++e) {
+            if (counts[e] > 0) {
+                lh[e] += (float) counts[e] * inv_tok;
+            }
+        }
+    }
+
     void log_stats() const {
         auto log = [](const char * name, const stats & st) {
             const size_t n = st.hits + st.misses;
@@ -2155,6 +2327,27 @@ ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w) const {
     return pimpl->get_experts(w);
 }
 
+static ggml_backend_t resolve_sched_backend(ggml_backend_sched_t sched, ggml_backend_t target) {
+    if (sched == nullptr || target == nullptr) {
+        return target;
+    }
+    const int n = ggml_backend_sched_get_n_backends(sched);
+    for (int i = 0; i < n; ++i) {
+        ggml_backend_t b = ggml_backend_sched_get_backend(sched, i);
+        if (b == target) {
+            return b;
+        }
+    }
+    const ggml_backend_dev_t target_dev = ggml_backend_get_device(target);
+    for (int i = 0; i < n; ++i) {
+        ggml_backend_t b = ggml_backend_sched_get_backend(sched, i);
+        if (ggml_backend_get_device(b) == target_dev) {
+            return b;
+        }
+    }
+    return nullptr;
+}
+
 llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const {
     const int32_t il = layer.il;
     ggml_context * ctx0 = g.ctx0;
@@ -2170,6 +2363,10 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     if (slot_map == nullptr) {
         return {};
     }
+    ggml_backend_t sched_backend = resolve_sched_backend(g.sched, pimpl->backend(il));
+    if (sched_backend == nullptr) {
+        return {};
+    }
     for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
         if (w == nullptr) {
             continue;
@@ -2182,7 +2379,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         ggml_tensor * w_s = g.get_weight_scale(w) ? pimpl->get_scales(w, LLAMA_MOE_CACHE_SCALE_WEIGHT) : nullptr;
         ggml_tensor * x_s = g.get_input_scale(w)  ? pimpl->get_scales(w, LLAMA_MOE_CACHE_SCALE_INPUT)  : nullptr;
         ggml_tensor * b   = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, experts->ne[0], w == layer.down_exps ? selected_experts->ne[0] : 1, selected_experts->ne[1]);
-        if (!ggml_backend_supports_op(pimpl->backend(il), ggml_mul_mat_id_ext(ctx0, experts, b, selected_experts, w_s, x_s))) {
+        if (!ggml_backend_supports_op(sched_backend, ggml_mul_mat_id_ext(ctx0, experts, b, selected_experts, w_s, x_s))) {
             return {};
         }
     }
@@ -2196,10 +2393,10 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     // the slot map is a host weight, so the scheduler starts a new split here and copies it with the copy callback
     // the callback reads the selected experts, uploads the missing ones and updates the slot map
     ggml_tensor * slots = ggml_get_rows(ctx0, slot_map, ids); // [1, n_expert_used*n_tokens]
-    if (!ggml_backend_supports_op(pimpl->backend(il), slots)) {
+    if (!ggml_backend_supports_op(sched_backend, slots)) {
         return {};
     }
-    ggml_backend_sched_set_tensor_backend(g.sched, slots, pimpl->backend(il));
+    ggml_backend_sched_set_tensor_backend(g.sched, slots, sched_backend);
     g.cb(slots, "ffn_moe_slots", il);
 
     pimpl->layers[il].n_used = (int32_t) selected_experts->ne[0];
@@ -2284,4 +2481,16 @@ bool llama_moe_cache::get_vram_status(llama_moe_cache_vram_status * out_status) 
 
 bool llama_moe_cache::sample_expert_map(uint32_t max_cells, llama_moe_cache_expert_map * out_map) const {
     return pimpl->sample_expert_map(max_cells, out_map);
+}
+
+uint64_t llama_moe_cache::get_generation() const {
+    return pimpl->generation;
+}
+
+void llama_moe_cache::record_prompt_usage(const ggml_tensor * w, const int32_t * counts, int32_t n_expert, int64_t n_tokens) {
+    pimpl->record_prompt_usage(w, counts, n_expert, n_tokens);
+}
+
+size_t llama_moe_cache::get_partial_pin_boundary(const ggml_tensor * w) const {
+    return pimpl->get_partial_pin_boundary(w);
 }

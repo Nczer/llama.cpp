@@ -4992,6 +4992,24 @@ static void ggml_backend_cuda_ashlar_copy_commit(ggml_backend_t backend) {
     }
 }
 
+static void ggml_backend_cuda_ashlar_copy_2d_async(
+        ggml_backend_t backend,
+        void * dst_ptr, size_t dst_pitch,
+        const void * src_ptr, size_t src_pitch,
+        size_t width, size_t count, bool is_d2d) {
+    if (width == 0 || count == 0) {
+        return;
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+    CUDA_CHECK(cudaMemcpy2DAsync(
+        dst_ptr, dst_pitch,
+        src_ptr, src_pitch,
+        width, count,
+        is_d2d ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice,
+        cuda_ctx->stream()));
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
@@ -5025,6 +5043,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_ashlar_copy_commit") == 0) {
         return (void *)ggml_backend_cuda_ashlar_copy_commit;
+    }
+    if (strcmp(name, "ggml_backend_ashlar_copy_2d_async") == 0) {
+        return (void *)ggml_backend_cuda_ashlar_copy_2d_async;
     }
     return nullptr;
 }

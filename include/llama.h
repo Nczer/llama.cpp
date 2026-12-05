@@ -1200,6 +1200,7 @@ extern "C" {
     // the trunk: il = n_layer() + offset). Used by the speculative NextN driver to
     // chain multiple trained NextN heads. Default 0 (first head).
     LLAMA_API void llama_set_nextn_layer_offset(struct llama_context * ctx, int32_t offset);
+    LLAMA_API void llama_set_mtp_draft_vocab(struct llama_context * ctx, int32_t n_vocab_cap);
 
     // Get all nextn embeddings, mirroring llama_get_embeddings()
     LLAMA_API float * llama_get_embeddings_nextn(struct llama_context * ctx);

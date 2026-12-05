@@ -660,12 +660,23 @@ llama_context::llama_context(
         }
 
         if (cparams.moe_cache_size > 0) {
-            moe_cache = std::make_unique<llama_moe_cache>(
+            moe_cache = std::make_shared<llama_moe_cache>(
                     model, model.no_alloc(), backend_ptrs, backend_buft,
                     cparams.moe_cache_size, cparams.moe_cache_cpu_share,
                     cparams.moe_cache_max_batch, cparams.moe_cache_segment_size,
                     cparams.moe_cache_profile_load, cparams.moe_cache_profile_save,
                     cparams.moe_cache_auto);
+            moe_cache_owned = true;
+            moe_cache_gen   = moe_cache->get_generation();
+        } else if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
+                   params.ctx_other != nullptr &&
+                   params.ctx_other->moe_cache != nullptr) {
+            // Share the target context's MoE cache with the built-in MTP draft context so
+            // routed MTP experts run on GPU (instead of CPU/PCIe-only) using the slots already allocated for them.
+            moe_cache       = params.ctx_other->moe_cache;
+            moe_cache_owned = false;
+            moe_cache_gen   = moe_cache->get_generation();
+            LLAMA_LOG_INFO("%s: sharing target MoE cache with MTP draft context\n", __func__);
         }
 
         sched_reserve();
@@ -852,12 +863,12 @@ void llama_context::sched_reserve() {
 
     const uint32_t n_seqs = cparams.n_seq_max;
     uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
-    if (moe_cache && moe_cache->is_borrowed() && sched_reserved_ubatch > cparams.prefill_borrow_decode_ubatch) {
+    if (moe_cache_owned && moe_cache && moe_cache->is_borrowed() && sched_reserved_ubatch > cparams.prefill_borrow_decode_ubatch) {
         // an active prefill borrow shrank the arena to fit exactly this pp graph; a reserve request
         // arriving mid-prefill (e.g. the DFlash layer-input taps on the target) must keep the
         // borrowed size, or the rest of the prompt is stranded in decode-sized ubatches
         n_tokens = sched_reserved_ubatch;
-    } else if (moe_cache && n_tokens > cparams.prefill_borrow_decode_ubatch) {
+    } else if (moe_cache_owned && moe_cache && n_tokens > cparams.prefill_borrow_decode_ubatch) {
         n_tokens = cparams.prefill_borrow_decode_ubatch;
     }
     sched_reserved_ubatch = n_tokens;
@@ -1771,6 +1782,10 @@ void llama_context::set_nextn_layer_offset(int32_t offset) {
     cparams.nextn_layer_offset = offset;
 }
 
+void llama_context::set_mtp_draft_vocab(int32_t n_vocab_cap) {
+    cparams.mtp_draft_vocab = n_vocab_cap > 0 ? n_vocab_cap : 0;
+}
+
 void llama_context::set_causal_attn(bool value) {
     LLAMA_LOG_DEBUG("%s: value = %d\n", __func__, value);
 
@@ -1906,7 +1921,18 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
-    auto * res = get_gf_res_prev();
+    if (moe_cache && moe_cache->get_generation() != moe_cache_gen) {
+        for (auto & r : gf_res_prev) {
+            r->reset();
+        }
+        gf_res_prev_active = nullptr;
+        if (sched) {
+            ggml_backend_sched_reset(sched.get());
+        }
+        moe_cache_gen = moe_cache->get_generation();
+    }
+
+    auto * res = get_gf_res_prev(ubatch.n_tokens);
     auto * gf  = res->get_gf();
 
     // the new graph parameters
@@ -2365,7 +2391,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     llama_memory_context_ptr mctx;
 
-    const uint32_t eff_ubatch = (moe_cache && sched_reserved_ubatch > 0)
+    const uint32_t eff_ubatch = (moe_cache_owned && moe_cache && sched_reserved_ubatch > 0)
         ? std::min(cparams.n_ubatch, sched_reserved_ubatch)
         : cparams.n_ubatch;
 
@@ -3026,7 +3052,7 @@ uint32_t llama_context::graph_max_nodes() const {
 
     // the MoE cache adds a lookup to each MoE layer, and a second expert path with a CPU share (up to ~16 tensors per layer),
     // which the per-tensor estimates above do not cover for models with few tensors per layer
-    if (cparams.moe_cache_size > 0) {
+    if (cparams.moe_cache_size > 0 || moe_cache != nullptr) {
         res += 32u*model.hparams.n_layer_all;
     }
 
@@ -3053,7 +3079,7 @@ llm_graph_result * llama_context::get_gf_res_reserve() const {
     return static_cast<llm_graph_result *>(gf_res_reserve.get());
 }
 
-llm_graph_result * llama_context::get_gf_res_prev() {
+llm_graph_result * llama_context::get_gf_res_prev(uint32_t /*n_tokens*/) {
     return gf_res_prev[n_outputs > 0].get();
 }
 
@@ -3282,6 +3308,15 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     }
 
     auto & st = lctx->copy_experts;
+    if (st.copy_2d_backend != backend) {
+        st.copy_2d_backend = backend;
+        st.copy_2d_fn      = nullptr;
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        if (reg != nullptr) {
+            st.copy_2d_fn = (copy_experts_info::ashlar_copy_2d_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_ashlar_copy_2d_async");
+        }
+    }
 
     auto copy_strided_fallback = [&]() -> bool {
         // Ashlar strided host tensor -> compact device copy fallback when node isn't MUL_MAT_ID
@@ -3289,6 +3324,10 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             src->nb[0] == dst->nb[0] && src->nb[1] == dst->nb[1] && src->data != nullptr) {
             const size_t src_stride = src->nb[2];
             const size_t dst_stride = dst->nb[2];
+            if (st.copy_2d_fn != nullptr && dst->data != nullptr && src->ne[2] > 0) {
+                st.copy_2d_fn(backend, dst->data, dst_stride, src->data, src_stride, dst_stride, (size_t) src->ne[2], false);
+                return true;
+            }
             for (int64_t e = 0; e < src->ne[2]; ++e) {
                 ggml_backend_tensor_set_async(backend, dst,
                     (const uint8_t *) src->data + (size_t) e * src_stride,
@@ -3338,14 +3377,50 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                 ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
             }
         } else {
-            for (int64_t k = 0; k < count; ++k) {
-                const int64_t idx     = from + k;
-                const size_t  dst_off = (size_t) idx * dst_expert_size;
-                const size_t  src_off = (size_t) idx * src_expert_size;
-                const size_t  want    = tight_size + (k == count - 1 ? pad : 0);
-                const size_t  sz      = std::min(want, dst_nbytes - dst_off);
-                if (sz > 0) {
-                    ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + src_off, dst_off, sz);
+            const size_t pin_lim = lctx->moe_cache ? lctx->moe_cache->get_partial_pin_boundary(src) : 0;
+            auto emit_slice = [&](size_t s_off, size_t d_off, size_t sz) {
+                if (sz == 0) {
+                    return;
+                }
+                if (pin_lim > 0 && s_off < pin_lim && s_off + sz > pin_lim) {
+                    const size_t first = pin_lim - s_off;
+                    ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + s_off, d_off, first);
+                    ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + s_off + first, d_off + first, sz - first);
+                } else {
+                    ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + s_off, d_off, sz);
+                }
+            };
+            const size_t run_src_beg = (size_t) from * src_expert_size;
+            const size_t run_src_end = (size_t) (from + count - 1) * src_expert_size + tight_size;
+            const bool   crosses_pin = pin_lim > 0 && run_src_beg < pin_lim && run_src_end > pin_lim;
+            if (st.copy_2d_fn != nullptr && dst->data != nullptr && src->data != nullptr && !crosses_pin) {
+                const int64_t n2d = (pad > 0) ? (count - 1) : count;
+                if (n2d > 0) {
+                    st.copy_2d_fn(
+                        backend,
+                        (uint8_t *) dst->data + (size_t) from * dst_expert_size,
+                        dst_expert_size,
+                        (const uint8_t *) src->data + run_src_beg,
+                        src_expert_size,
+                        tight_size,
+                        (size_t) n2d,
+                        false);
+                }
+                if (pad > 0) {
+                    const int64_t idx     = from + count - 1;
+                    const size_t  dst_off = (size_t) idx * dst_expert_size;
+                    const size_t  src_off = (size_t) idx * src_expert_size;
+                    const size_t  sz      = std::min(tight_size + pad, dst_nbytes - dst_off);
+                    emit_slice(src_off, dst_off, sz);
+                }
+            } else {
+                for (int64_t k = 0; k < count; ++k) {
+                    const int64_t idx     = from + k;
+                    const size_t  dst_off = (size_t) idx * dst_expert_size;
+                    const size_t  src_off = (size_t) idx * src_expert_size;
+                    const size_t  want    = tight_size + (k == count - 1 ? pad : 0);
+                    const size_t  sz      = std::min(want, dst_nbytes - dst_off);
+                    emit_slice(src_off, dst_off, sz);
                 }
             }
         }
@@ -3357,12 +3432,17 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         ggml_backend_synchronize(backend);
 
         st.used.assign(n_expert, false);
+        st.counts.assign(n_expert, 0);
         for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
             for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
                 const int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
                 GGML_ASSERT(id >= 0 && id < n_expert);
                 st.used[id] = true;
+                st.counts[id]++;
             }
+        }
+        if (lctx->moe_cache) {
+            lctx->moe_cache->record_prompt_usage(src, st.counts.data(), (int32_t) n_expert, ids->ne[1]);
         }
 
         st.ids = ids;
@@ -4324,7 +4404,7 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
             ret[buft].context += size;
         }
     }
-    if (moe_cache) {
+    if (moe_cache && moe_cache_owned) {
         for (const auto & [buft, size] : moe_cache->memory_breakdown()) {
             ret[buft].context += size;
         }
@@ -4946,6 +5026,10 @@ void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
     ctx->set_nextn_layer_offset(offset);
 }
 
+void llama_set_mtp_draft_vocab(llama_context * ctx, int32_t n_vocab_cap) {
+    ctx->set_mtp_draft_vocab(n_vocab_cap);
+}
+
 llama_memory_t llama_get_memory(const struct llama_context * ctx) {
     if (!ctx) {
         return nullptr;
@@ -5395,6 +5479,7 @@ int32_t llama_context::moe_cache_vram_resize(int64_t reserve_mib, int32_t device
         if (sched) {
             ggml_backend_sched_reset(sched.get());
         }
+        moe_cache_gen = moe_cache->get_generation();
     }
     return rc;
 }
@@ -5435,6 +5520,7 @@ uint32_t llama_context::moe_cache_prefill_borrow_begin(
     sched.reset();
 
     moe_cache->borrow_begin(total_reserve_mib, floor_mib, out_status);
+    moe_cache_gen = moe_cache->get_generation();
 
     // Verify actual free VRAM covers both the pp graph and runtime MMQ pool scratch (~640 MiB)
     // before reserving; step target_ub down if floor_mib prevented freeing enough VRAM.
@@ -5526,6 +5612,7 @@ int32_t llama_context::moe_cache_prefill_borrow_end(int64_t restore_reserve_mib,
     if (sched) {
         ggml_backend_sched_reset(sched.get());
     }
+    moe_cache_gen = moe_cache->get_generation();
     return rc;
 }
 

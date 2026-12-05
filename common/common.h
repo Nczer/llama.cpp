@@ -421,16 +421,33 @@ struct common_params_speculative {
     }
 
     uint32_t need_n_rs_seq() const {
-        bool needs_rs_seq = std::any_of(types.begin(), types.end(), [&](auto t) {
-            return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP     ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3  ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH  ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK  ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
-                   t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
-        });
-
-        return needs_rs_seq ? draft.n_max : 0u;
+        uint32_t res = 0;
+        for (auto t : types) {
+            switch (t) {
+                case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
+                case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
+                case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
+                case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
+                case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
+                case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
+                    res = std::max<uint32_t>(res, std::max<int32_t>(0, draft.n_max));
+                    break;
+                case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
+                    // keep bounded RS replay coverage for short suffix/n-gram drafts (avoids 70 MiB full checkpoints)
+                    if (ngram_simple.size_m > 0 && ngram_simple.size_m <= 16) {
+                        res = std::max<uint32_t>(res, (uint32_t) ngram_simple.size_m);
+                    }
+                    break;
+                case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
+                    if (ngram_mod.n_max > 0 && ngram_mod.n_max <= 16) {
+                        res = std::max<uint32_t>(res, (uint32_t) ngram_mod.n_max);
+                    }
+                    break;
+                default:
+                    break;
+            }
+        }
+        return res;
     }
 };
 

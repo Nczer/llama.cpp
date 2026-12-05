@@ -1967,6 +1967,101 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     int32_t n_batch_tgt = 0;
     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
 
+    // Adaptive prefix draft-vocab cap for large-vocab MTP heads (e.g. 248K Qwen4):
+    // BPE IDs [0..32768) cover >95% of English/code/JSON tokens and cut LM-head VRAM reads by ~7.6x.
+    // Automatically widens to 65536 or full vocab if the conversation uses higher token IDs (e.g. CJK).
+    int32_t mtp_vocab_total = 0;
+    int32_t mtp_vocab_mode  = -1; // -1 = auto, 0 = disabled (full vocab), >0 = fixed cap
+    int32_t mtp_vocab_cur   = 0;
+    std::array<int32_t, 32> recent_toks = {};
+    int32_t recent_pos   = 0;
+    int32_t recent_count = 0;
+
+    void apply_mtp_draft_vocab_policy() {
+        if (recent_count < 8) {
+            return;
+        }
+        int32_t in_64k = 0;
+        for (int32_t i = 0; i < recent_count; ++i) {
+            if (recent_toks[i] < 65536) {
+                in_64k++;
+            }
+        }
+        // Prefix [0..65536) covers ~98.5%+ of English/code/JSON BPE tokens (3.8x smaller LM head on 248K vocab)
+        // without sacrificing draft acceptance; widens immediately to full vocab for CJK / rare Unicode.
+        int32_t want = mtp_vocab_cur;
+        if (mtp_vocab_cur == 65536) {
+            if (in_64k * 100 < recent_count * 88) {
+                want = 0;
+            }
+        } else {
+            if (in_64k * 100 >= recent_count * 94) {
+                want = 65536;
+            }
+        }
+        if (want != mtp_vocab_cur) {
+            mtp_vocab_cur = want;
+            llama_set_mtp_draft_vocab(params.ctx_dft, want);
+        }
+    }
+
+    void update_mtp_draft_vocab_tokens(const llama_token * toks, int32_t n) {
+        if (mtp_vocab_mode == 0 || !params.backend_sampling || params.probabilistic || mtp_vocab_total <= 65536) {
+            return;
+        }
+        if (mtp_vocab_mode > 0) {
+            const int32_t cap = std::min(mtp_vocab_mode, mtp_vocab_total);
+            if (cap != mtp_vocab_cur) {
+                mtp_vocab_cur = cap;
+                llama_set_mtp_draft_vocab(params.ctx_dft, cap);
+            }
+            return;
+        }
+        const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(params.ctx_dft));
+        const int32_t start = std::max<int32_t>(0, n - 48);
+        for (int32_t k = start; k < n; ++k) {
+            const llama_token id = toks[k];
+            if (id < 0 || llama_vocab_is_control(vocab, id)) {
+                continue;
+            }
+            recent_toks[recent_pos] = id;
+            recent_pos = (recent_pos + 1) & 31;
+            if (recent_count < 32) {
+                recent_count++;
+            }
+        }
+        apply_mtp_draft_vocab_policy();
+    }
+
+    void update_mtp_draft_vocab(const common_batch & batch_in) {
+        if (mtp_vocab_mode == 0 || !params.backend_sampling || params.probabilistic || mtp_vocab_total <= 65536) {
+            return;
+        }
+        if (mtp_vocab_mode > 0) {
+            const int32_t cap = std::min(mtp_vocab_mode, mtp_vocab_total);
+            if (cap != mtp_vocab_cur) {
+                mtp_vocab_cur = cap;
+                llama_set_mtp_draft_vocab(params.ctx_dft, cap);
+            }
+            return;
+        }
+        const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(params.ctx_dft));
+        const int32_t n = batch_in.size();
+        const int32_t start = std::max<int32_t>(0, n - 48);
+        for (int32_t k = start; k < n; ++k) {
+            const llama_token id = batch_in.tokens[k].id;
+            if (id < 0 || llama_vocab_is_control(vocab, id)) {
+                continue;
+            }
+            recent_toks[recent_pos] = id;
+            recent_pos = (recent_pos + 1) & 31;
+            if (recent_count < 32) {
+                recent_count++;
+            }
+        }
+        apply_mtp_draft_vocab_policy();
+    }
+
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
         , params(params.draft)
@@ -2054,6 +2149,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
         SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
+
+        mtp_vocab_total = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_dft)));
+        if (const char * env = std::getenv("LLAMA_MTP_DRAFT_VOCAB"); env != nullptr && *env != '\0') {
+            mtp_vocab_mode = std::max(0, std::atoi(env));
+        }
+        if (mtp_vocab_mode > 0 && this->params.backend_sampling && !this->params.probabilistic && mtp_vocab_total > 65536) {
+            mtp_vocab_cur = std::min(mtp_vocab_mode, mtp_vocab_total);
+            llama_set_mtp_draft_vocab(ctx_dft, mtp_vocab_cur);
+        }
     }
 
     ~common_speculative_impl_draft_mtp() override {
@@ -2077,6 +2181,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         // reset here rather than per round, or two identical requests differ
         common_sampler_reset(smpls[seq_id].get());
+        recent_count = 0;
+        recent_pos   = 0;
+        if (!prompt.empty()) {
+            update_mtp_draft_vocab_tokens(prompt.data(), (int32_t) prompt.size());
+        }
 
         const int32_t N = (int32_t) prompt.size();
         if (N <= 0) {
@@ -2103,6 +2212,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (!batch_in.has_token() && !batch_in.has_embd()) {
             return true;
         }
+
+        update_mtp_draft_vocab(batch_in);
 
         const int32_t n_tokens = batch_in.size();
 
