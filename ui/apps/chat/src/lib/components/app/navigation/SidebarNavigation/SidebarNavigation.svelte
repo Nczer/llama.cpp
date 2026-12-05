@@ -577,6 +577,10 @@
 				openDialog(() => uiStore.openModelsManager());
 
 				break;
+			case SidebarAction.MONITOR:
+				afterMobileClose(() => window.open('/monitor', '_blank', 'noopener'));
+
+				break;
 			// a dialog on a desktop or tablet; on a phone, a sheet
 			case SidebarAction.SETTINGS:
 				openSettingsAt(null);

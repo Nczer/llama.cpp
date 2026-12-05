@@ -430,6 +430,10 @@ struct server_models_routes {
     server_http_context::handler_t get_router_props;
     server_http_context::handler_t proxy_get;
     server_http_context::handler_t proxy_post;
+    // diagnostics routes opened straight from a browser (/monitor, /v1/vram, /v1/status): the page
+    // cannot know the model name, so when exactly one instance is running, route to it
+    server_http_context::handler_t proxy_diag_get;
+    server_http_context::handler_t proxy_diag_post;
     server_http_context::ws_handler_t proxy_ws;
 
     server_http_context::handler_t get_router_models;

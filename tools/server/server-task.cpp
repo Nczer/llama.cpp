@@ -1743,3 +1743,56 @@ json server_task_result_get_lora::to_json() {
 json server_task_result_apply_lora::to_json() {
     return json {{ "success", true }};
 }
+
+//
+// server_task_result_vram (POST/GET /v1/vram response)
+//
+
+json server_task_result_vram::to_json() {
+    json per_device = json::object();
+    int64_t dev_free_mib = -1;
+    for (int32_t i = 0; i < status.n_devices; ++i) {
+        const auto & d = status.devices[i];
+        const int64_t mapped_mib = (int64_t) (d.mapped_bytes / (1024ULL * 1024ULL));
+        const int64_t free_mib   = (int64_t) (d.free_bytes   / (1024ULL * 1024ULL));
+        per_device[std::to_string(d.device_index)] = json {
+            {"mapped_mib", mapped_mib},
+            {"free_mib",   free_mib},
+            {"slots",      d.slots},
+            {"slots_full", d.slots_full},
+        };
+        if (target_device >= 0 && d.device_index == target_device) {
+            dev_free_mib = free_mib;
+        }
+    }
+    json res = {
+        {"status",                "ok"},
+        {"elastic",               elastic},
+        {"reserve_mib",           status.reserve_mib},
+        {"expert_slots",          status.expert_slots},
+        {"expert_slots_full",     status.expert_slots_full},
+        {"expert_cache_mib",      (int64_t) (status.expert_cache_bytes      / (1024ULL * 1024ULL))},
+        {"expert_cache_full_mib", (int64_t) (status.expert_cache_full_bytes / (1024ULL * 1024ULL))},
+        {"vram_free_mib",         (int64_t) (status.vram_free_bytes         / (1024ULL * 1024ULL))},
+        {"borrow_active",         borrow_active},
+        {"borrow_reserve_mib",    borrow_reserve_mib},
+        {"mmproj_on_demand",      mmproj_on_demand},
+        {"mmproj_loaded",         mmproj_loaded},
+        {"per_device",            per_device},
+    };
+    if (target_device >= 0) {
+        res["device"] = target_device;
+        if (dev_free_mib >= 0) {
+            res["vram_free_on_device_mib"] = dev_free_mib;
+        }
+    }
+    return res;
+}
+
+json server_task_result_mmproj_ensure::to_json() {
+    return json {{ "loaded", loaded }};
+}
+
+json server_task_result_status::to_json() {
+    return payload;
+}

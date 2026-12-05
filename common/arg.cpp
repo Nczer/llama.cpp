@@ -2593,6 +2593,33 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples(mmproj_examples).set_env("LLAMA_ARG_MMPROJ_OFFLOAD"));
     add_opt(common_arg(
+        {"--mmproj-on-demand"},
+        "lazy-load mmproj on the first multimodal request and unload after idle timeout (default: disabled)",
+        [](common_params & params) {
+            params.mmproj_on_demand = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MMPROJ_ON_DEMAND"));
+    add_opt(common_arg(
+        {"--mmproj-idle-timeout"}, "SECONDS",
+        string_format("idle seconds without multimodal requests before unloading on-demand mmproj (default: %d, 0 = never unload)", params.mmproj_idle_timeout),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.mmproj_idle_timeout = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MMPROJ_IDLE_TIMEOUT"));
+    add_opt(common_arg(
+        {"--mmproj-vram-reserve"}, "MIB",
+        string_format("VRAM in MiB to free from elastic MoE cache before loading GPU mmproj on demand (default: %d)", params.mmproj_vram_reserve),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.mmproj_vram_reserve = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MMPROJ_VRAM_RESERVE"));
+    add_opt(common_arg(
         // note: "-mmdev" must sort after "--rpc" in the preset map, else RPC devices are not registered yet
         {"-mmdev", "--mmproj-device"}, "DEVICE",
         "device to use for multimodal projector (none = don't offload, default: follows --device)\n"
@@ -2761,15 +2788,32 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_N_CPU_MOE"));
     add_opt(common_arg(
-        {"--moe-cache-mib"}, "N",
-        "GPU cache size in MiB for the MoE experts kept in the CPU. with multiple GPUs, it is split among them like the layers (--tensor-split) (default: 0, disabled)",
+        {"--moe-cache-mib"}, "N|auto",
+        "GPU cache size in MiB for the MoE experts kept in the CPU, or 'auto' to fill free VRAM minus --vram-reserve-mib and the prefill graph margin (default: 0, disabled)",
+        [](common_params & params, const std::string & value) {
+            if (value == "auto") {
+                params.moe_cache_auto = true;
+                params.moe_cache_size = 0;
+                return;
+            }
+            const int v = std::stoi(value);
+            if (v < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.moe_cache_auto = false;
+            params.moe_cache_size = (size_t) v*1024*1024;
+        }
+    ).set_env("LLAMA_ARG_MOE_CACHE_MIB"));
+    add_opt(common_arg(
+        {"--vram-reserve-mib"}, "N",
+        string_format("baseline VRAM in MiB to keep free on GPU for --moe-cache-mib auto and elastic restore (default: %lld)", (long long) params.vram_reserve_mib),
         [](common_params & params, int value) {
             if (value < 0) {
                 throw std::invalid_argument("invalid value");
             }
-            params.moe_cache_size = (size_t) value*1024*1024;
+            params.vram_reserve_mib = value;
         }
-    ).set_env("LLAMA_ARG_MOE_CACHE_MIB"));
+    ).set_env("LLAMA_ARG_VRAM_RESERVE_MIB"));
     add_opt(common_arg(
         {"--moe-cache-cpu-share"}, "F",
         string_format("share of the MoE cache misses that the CPU computes from the host experts instead of uploading them to the GPU once the cache is full, from 0 to 1 (default: %.2f)", (double) params.moe_cache_cpu_share),
@@ -2781,6 +2825,139 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.moe_cache_cpu_share = share;
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
+    add_opt(common_arg(
+        {"--checkpoint-interval"}, "N",
+        string_format("RAM-only periodic mid-prompt checkpoint interval in tokens (e.g. 16384; 0 = disabled, never writes KV to disk, default: %d)", params.checkpoint_interval),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.checkpoint_interval = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CHECKPOINT_INTERVAL"));
+    add_opt(common_arg(
+        {"--moe-cache-profile-load"}, "FILE",
+        "pre-warm MoE expert cache on startup from a saved MCWP1 profile file (read-only)",
+        [](common_params & params, const std::string & value) {
+            params.moe_cache_profile_load = value;
+        }
+    ).set_env("LLAMA_ARG_MOE_CACHE_PROFILE_LOAD"));
+    add_opt(common_arg(
+        {"--moe-cache-profile-save"}, "FILE",
+        "save top hot MoE expert IDs (~100-250 KB) once on clean shutdown for faster warm restarts",
+        [](common_params & params, const std::string & value) {
+            params.moe_cache_profile_save = value;
+        }
+    ).set_env("LLAMA_ARG_MOE_CACHE_PROFILE_SAVE"));
+    add_opt(common_arg(
+        {"--moe-cache-max-batch"}, "N",
+        string_format("max ubatch size using per-slot MoE cache before bulk expert streaming (default: %d)", params.moe_cache_max_batch),
+        [](common_params & params, int value) {
+            if (value < 1) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.moe_cache_max_batch = value;
+        }
+    ).set_env("LLAMA_ARG_MOE_CACHE_MAX_BATCH"));
+    add_opt(common_arg(
+        {"--vram-elastic"},
+        "enable runtime elastic VRAM shrink/grow (POST /v1/vram) for the MoE expert cache (default: disabled)",
+        [](common_params & params) {
+            params.vram_elastic = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_VRAM_ELASTIC"));
+    add_opt(common_arg(
+        {"--vram-segment-mib"}, "N",
+        string_format("elastic VRAM resize granularity in MiB, minimum 64 (default: %d)", params.vram_segment_mib),
+        [](common_params & params, int value) {
+            if (value < 64) {
+                throw std::invalid_argument("minimum --vram-segment-mib is 64");
+            }
+            params.vram_segment_mib = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_VRAM_SEGMENT_MIB"));
+    add_opt(common_arg(
+        {"--prefill-auto-ubatch"},
+        "auto-scale n_ubatch/n_batch up to --prefill-max-ubatch from free VRAM on the offload devices, for high prefill (default: disabled)",
+        [](common_params & params) {
+            params.prefill_auto_ubatch = true;
+        }
+    ).set_env("LLAMA_ARG_PREFILL_AUTO_UBATCH"));
+    add_opt(common_arg(
+        {"--prefill-max-ubatch"}, "N",
+        string_format("maximum ubatch size for --prefill-auto-ubatch (default: %d, max: 32768)", params.prefill_max_ubatch),
+        [](common_params & params, int value) {
+            if (value < 512 || value > 32768) {
+                throw std::invalid_argument("--prefill-max-ubatch must be in [512, 32768]");
+            }
+            params.prefill_max_ubatch = value;
+        }
+    ).set_env("LLAMA_ARG_PREFILL_MAX_UBATCH"));
+    add_opt(common_arg(
+        {"--decode-ubatch"}, "N",
+        "cap the startup/decode compute graph ubatch size to hand freed VRAM to --moe-cache-mib auto (usable standalone or with --prefill-borrow; default: n_ubatch, or 512 with --prefill-borrow)",
+        [](common_params & params, int value) {
+            if (value < 64) {
+                throw std::invalid_argument("--decode-ubatch must be >= 64");
+            }
+            params.decode_ubatch = value;
+        }
+    ).set_env("LLAMA_ARG_DECODE_UBATCH"));
+    add_opt(common_arg(
+        {"--prefill-borrow"},
+        "server-coordinated MoE cache borrowing for long prompts, restoring with bounded sync warm + async trickle-fill for decode (default: disabled)",
+        [](common_params & params) {
+            params.prefill_borrow = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_PREFILL_BORROW"));
+    add_opt(common_arg(
+        {"--prefill-borrow-min-tokens"}, "N",
+        string_format("minimum remaining prompt tokens to trigger --prefill-borrow (default: %d)", params.prefill_borrow_min_tokens),
+        [](common_params & params, int value) {
+            if (value < 512) {
+                throw std::invalid_argument("--prefill-borrow-min-tokens must be >= 512");
+            }
+            params.prefill_borrow_min_tokens = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_PREFILL_BORROW_MIN_TOKENS"));
+    add_opt(common_arg(
+        {"--prefill-borrow-floor-mib"}, "N",
+        string_format("minimum MoE expert cache floor in MiB during --prefill-borrow, segment-aligned (default: %d)", params.prefill_borrow_floor_mib),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--prefill-borrow-floor-mib must be >= 0");
+            }
+            params.prefill_borrow_floor_mib = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_PREFILL_BORROW_FLOOR_MIB"));
+    add_opt(common_arg(
+        {"--prefill-borrow-sync-warm"}, "N",
+        string_format("global max expert slots synchronously re-warmed on borrow restore; remainder async trickle-fills during decode (default: %d, 0 = full)", params.prefill_borrow_sync_warm),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--prefill-borrow-sync-warm must be >= 0");
+            }
+            params.prefill_borrow_sync_warm = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_PREFILL_BORROW_SYNC_WARM"));
+    add_opt(common_arg(
+        {"--spec-adaptive"},
+        "enable adaptive cost-gated speculative decoding (throttles/pauses MTP/DFlash/ngram when acceptance drops)",
+        [](common_params & params) {
+            params.speculative.adaptive_gate = true;
+        }
+    ).set_env("LLAMA_ARG_SPEC_ADAPTIVE"));
+    add_opt(common_arg(
+        {"--spec-adaptive-min-rate"}, "F",
+        string_format("minimum EMA token acceptance rate [0.05..0.90] before --spec-adaptive pauses drafting (default: %.2f)", (double) params.speculative.adaptive_min_rate),
+        [](common_params & params, const std::string & value) {
+            const float rate = std::stof(value);
+            if (rate < 0.05f || rate > 0.90f) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.speculative.adaptive_min_rate = rate;
+        }
+    ).set_env("LLAMA_ARG_SPEC_ADAPTIVE_MIN_RATE"));
     add_opt(common_arg(
         {"-ncffn", "--n-cpu-ffn"}, "N",
         "keep the dense FFN weights of the first N layers in the CPU\n"
@@ -4246,6 +4423,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.speculative.draft.n_ubatch = value;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_UBATCH"));
+    add_opt(common_arg(
+        {"--mtp-window", "--spec-draft-n-ctx"}, "N",
+        string_format("sliding window size in tokens for built-in MTP KV cache to spare VRAM at long context with 0 KLD (default: %d - full target context)", params.speculative.draft.mtp_window),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.speculative.draft.mtp_window = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_MTP_WINDOW"));
     add_opt(common_arg(
         {"--spec-synth-len"}, "L",
         "target mean synthetic acceptance length, including the target token (benchmarking only)",

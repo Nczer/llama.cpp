@@ -13,6 +13,7 @@ export enum ScrollCarouselVariant {
  */
 export enum SidebarAction {
 	MANAGE_MODELS = 'manage-models',
+	MONITOR = 'monitor',
 	NEW_CHAT = 'new-chat',
 	SEARCH = 'search',
 	SETTINGS = 'settings'

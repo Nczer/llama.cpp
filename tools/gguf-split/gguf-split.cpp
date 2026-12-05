@@ -36,6 +36,7 @@ enum split_mode : uint8_t {
     MODE_NONE,
     MODE_TENSOR,
     MODE_SIZE,
+    MODE_DENSE_EXPERTS,
 };
 
 struct split_params {
@@ -48,6 +49,7 @@ struct split_params {
     bool no_tensor_first_split = false;
     bool dry_run = false;
     bool delete_splits = false;
+    uint32_t dense_expert_align = 0; // optional page alignment (e.g. 4096) for --split-dense-experts
 };
 
 static void split_print_usage(const char * executable) {
@@ -64,6 +66,8 @@ static void split_print_usage(const char * executable) {
     printf("  --merge                 merge multiple GGUF to a single GGUF\n");
     printf("  --split-max-tensors     max tensors in each split (default: %d)\n", default_params.n_split_tensors);
     printf("  --split-max-size N(M|G) max size per split\n");
+    printf("  --split-dense-experts   separate dense/attention/router/shared tensors (shard 1) from routed MoE experts (shard 2+)\n");
+    printf("  --dense-expert-align N  override GGUF tensor alignment in bytes for --split-dense-experts (e.g. 4096 for page alignment)\n");
     printf("  --no-tensor-first-split do not add tensors to the first split (disabled by default)\n");
     printf("  --dry-run               only print out a split plan and exit, without writing any new files\n");
     printf("  --delete-splits         delete the split files during merge to free up disk space WARNING: this option is unsafe and will leave you in an unrecoverable state if something fails during the merge\n");
@@ -138,16 +142,35 @@ static void split_params_parse_ex(int argc, const char ** argv, split_params & p
             }
             params.mode = MODE_TENSOR;
             params.n_split_tensors = atoi(argv[arg_idx]);
+        } else if (arg == "--split-dense-experts") {
+            arg_found = true;
+            if (params.mode != MODE_NONE && params.mode != MODE_DENSE_EXPERTS && params.mode != MODE_SIZE) {
+                throw std::invalid_argument("error: --split-dense-experts cannot be combined with --split-max-tensors");
+            }
+            params.mode = MODE_DENSE_EXPERTS;
+        } else if (arg == "--dense-expert-align") {
+            if (++arg_idx >= argc) {
+                invalid_param = true;
+                break;
+            }
+            arg_found = true;
+            int align_val = atoi(argv[arg_idx]);
+            if (align_val < 32 || (align_val & (align_val - 1)) != 0) {
+                throw std::invalid_argument("error: --dense-expert-align must be a power of 2 >= 32 (e.g. 4096)");
+            }
+            params.dense_expert_align = (uint32_t) align_val;
         } else if (arg == "--split-max-size") {
             if (++arg_idx >= argc) {
                 invalid_param = true;
                 break;
             }
             arg_found = true;
-            if (params.mode != MODE_NONE && params.mode != MODE_SIZE) {
+            if (params.mode != MODE_NONE && params.mode != MODE_SIZE && params.mode != MODE_DENSE_EXPERTS) {
                 throw std::invalid_argument("error: either --split-max-tensors or --split-max-size can be specified, but not both");
             }
-            params.mode = MODE_SIZE;
+            if (params.mode != MODE_DENSE_EXPERTS) {
+                params.mode = MODE_SIZE;
+            }
             params.n_bytes_split = split_str_to_n_bytes(argv[arg_idx]);
         } else if (arg == "--delete-splits") {
             arg_found = true;
@@ -253,20 +276,78 @@ struct split_strategy {
             new_ctx_out(true);
         }
 
-        // process tensors one by one
-        size_t curr_tensors_size = 0; // current size by counting only tensors size (without metadata)
-        for (int i = 0; i < n_tensors; ++i) {
-            struct ggml_tensor * t = ggml_get_tensor(ctx_meta, gguf_get_tensor_name(ctx_gguf, i));
-            // calculate the "imaginary" size = the current size + next tensor size
-            size_t n_bytes = GGML_PAD(ggml_nbytes(t), GGUF_DEFAULT_ALIGNMENT);
-            size_t next_tensors_size = curr_tensors_size + n_bytes;
-            if (should_split(i, next_tensors_size)) {
-                new_ctx_out(false);
-                curr_tensors_size = n_bytes;
-            } else {
-                curr_tensors_size = next_tensors_size;
+        const size_t align = (params.mode == MODE_DENSE_EXPERTS && params.dense_expert_align > 0)
+            ? (size_t) params.dense_expert_align
+            : (size_t) gguf_get_alignment(ctx_gguf);
+
+        if (params.mode == MODE_DENSE_EXPERTS) {
+            // Dense/expert split layout: Shard 1 holds all dense/attention/router/shared-expert/MTP tensors (hot, GPU-resident);
+            // Shard 2+ holds all routed MoE expert tensors (*_exps.*) for RAM/mmap/NVMe tiering and page-cache locality.
+            auto is_routed_expert_tensor = [](const char * name) -> bool {
+                return std::strstr(name, "_exps.") != nullptr || std::strstr(name, "_exps_") != nullptr;
+            };
+
+            std::vector<struct ggml_tensor *> dense_tensors;
+            std::vector<struct ggml_tensor *> expert_tensors;
+            dense_tensors.reserve(n_tensors);
+            expert_tensors.reserve(n_tensors);
+
+            for (int i = 0; i < n_tensors; ++i) {
+                const char * name = gguf_get_tensor_name(ctx_gguf, i);
+                struct ggml_tensor * t = ggml_get_tensor(ctx_meta, name);
+                if (is_routed_expert_tensor(name)) {
+                    expert_tensors.push_back(t);
+                } else {
+                    dense_tensors.push_back(t);
+                }
             }
-            gguf_add_tensor(ctx_out, t);
+
+            if (params.dense_expert_align > 0) {
+                gguf_set_val_u32(ctx_out, "general.alignment", params.dense_expert_align);
+            }
+            for (struct ggml_tensor * t : dense_tensors) {
+                gguf_add_tensor(ctx_out, t);
+            }
+
+            if (!expert_tensors.empty()) {
+                new_ctx_out(false);
+                if (params.dense_expert_align > 0) {
+                    gguf_set_val_u32(ctx_out, "general.alignment", params.dense_expert_align);
+                }
+                size_t curr_exp_size = 0;
+                for (size_t i = 0; i < expert_tensors.size(); ++i) {
+                    struct ggml_tensor * t = expert_tensors[i];
+                    size_t n_bytes = GGML_PAD(ggml_nbytes(t), align);
+                    if (params.n_bytes_split > 0 && curr_exp_size > 0 && curr_exp_size + n_bytes > params.n_bytes_split) {
+                        new_ctx_out(false);
+                        if (params.dense_expert_align > 0) {
+                            gguf_set_val_u32(ctx_out, "general.alignment", params.dense_expert_align);
+                        }
+                        curr_exp_size = n_bytes;
+                    } else {
+                        curr_exp_size += n_bytes;
+                    }
+                    gguf_add_tensor(ctx_out, t);
+                }
+            }
+            printf("split-dense-experts: %zu dense tensors (shard 1), %zu routed expert tensors (shard 2+), alignment = %zu bytes\n",
+                   dense_tensors.size(), expert_tensors.size(), align);
+        } else {
+            // process tensors one by one
+            size_t curr_tensors_size = 0; // current size by counting only tensors size (without metadata)
+            for (int i = 0; i < n_tensors; ++i) {
+                struct ggml_tensor * t = ggml_get_tensor(ctx_meta, gguf_get_tensor_name(ctx_gguf, i));
+                // calculate the "imaginary" size = the current size + next tensor size
+                size_t n_bytes = GGML_PAD(ggml_nbytes(t), GGUF_DEFAULT_ALIGNMENT);
+                size_t next_tensors_size = curr_tensors_size + n_bytes;
+                if (should_split(i, next_tensors_size)) {
+                    new_ctx_out(false);
+                    curr_tensors_size = n_bytes;
+                } else {
+                    curr_tensors_size = next_tensors_size;
+                }
+                gguf_add_tensor(ctx_out, t);
+            }
         }
 
         // push the last ctx_out
@@ -345,7 +426,8 @@ struct split_strategy {
 
                 // copy tensor from input to output file
                 copy_file_to_file(f_input, fout, offset, n_bytes);
-                zeros(fout, GGML_PAD(n_bytes, GGUF_DEFAULT_ALIGNMENT) - n_bytes);
+                const size_t out_align = gguf_get_alignment(ctx_out);
+                zeros(fout, GGML_PAD(n_bytes, out_align) - n_bytes);
             }
 
             printf("done\n");

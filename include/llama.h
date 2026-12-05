@@ -406,8 +406,17 @@ extern "C" {
         enum ggml_type type_k; // data type for K cache [EXPERIMENTAL]
         enum ggml_type type_v; // data type for V cache [EXPERIMENTAL]
 
-        size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
-        float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
+        size_t  moe_cache_size;         // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
+        float   moe_cache_cpu_share;    // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
+        int32_t moe_cache_max_batch;    // max ubatch size using per-slot MoE cache before bulk streaming (default: 32)
+        size_t  moe_cache_segment_size; // elastic VRAM resize granularity in bytes (default: 512 MiB, min 64 MiB)
+        bool    moe_cache_auto;         // auto-size MoE cache at startup to fill free VRAM minus vram_reserve_mib
+        int64_t vram_reserve_mib;       // baseline VRAM in MiB to keep free on GPU (default: 700, used by auto cache & restore)
+        const char * moe_cache_profile_load; // optional path to pre-warm MoE expert cache on startup (read-only)
+        const char * moe_cache_profile_save; // optional path to save hot MoE expert IDs once on shutdown (~100-250 KB)
+        bool     prefill_borrow;              // enable server-coordinated MoE cache borrowing for long prompts
+        uint32_t prefill_borrow_decode_ubatch; // startup/decode graph ubatch cap (0 = n_ubatch, or min(n_ubatch, 512) when prefill_borrow is on)
+        uint32_t mtp_n_swa;                   // sliding window size for built-in MTP KV cache (0 = full target ctx)
 
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted
@@ -1228,6 +1237,64 @@ extern "C" {
 
     // The paired context (llama_context_params::ctx_other), e.g. the target context of a draft context; may be nullptr
     LLAMA_API struct llama_context * llama_get_ctx_other(struct llama_context * ctx);
+
+    // Elastic VRAM API for runtime shrinking/growing of llama_moe_cache
+    struct llama_moe_cache_vram_device_info {
+        int32_t device_index;
+        size_t  mapped_bytes;
+        size_t  full_bytes;
+        size_t  free_bytes;
+        size_t  total_bytes;
+        int32_t slots;
+        int32_t slots_full;
+    };
+
+    struct llama_moe_cache_vram_status {
+        bool     active;
+        int64_t  reserve_mib;
+        int32_t  expert_slots;
+        int32_t  expert_slots_full;
+        size_t   expert_cache_bytes;
+        size_t   expert_cache_full_bytes;
+        size_t   vram_free_bytes;
+        uint64_t cache_hits;
+        uint64_t cache_misses;
+        uint64_t cache_cpu;
+        int32_t  n_devices;
+        struct llama_moe_cache_vram_device_info devices[16];
+    };
+
+    // Resize the MoE expert cache to leave at least reserve_mib MiB free on device_idx (-1 = all cache devices).
+    // reserve_mib <= 0 grows the cache back toward its initial full size.
+    // Returns 0 on success, -1 if MoE cache is disabled or device_idx is invalid, -2 on allocation failure.
+    LLAMA_API int32_t llama_moe_cache_vram_resize(
+            struct llama_context * ctx,
+            int64_t reserve_mib,
+            int32_t device_idx,
+            struct llama_moe_cache_vram_status * out_status);
+
+    LLAMA_API bool llama_moe_cache_vram_get_status(
+            const struct llama_context * ctx,
+            struct llama_moe_cache_vram_status * out_status);
+
+    LLAMA_API uint32_t llama_moe_cache_prefill_borrow_begin(
+            struct llama_context * ctx,
+            uint32_t want_ubatch,
+            int64_t total_reserve_mib,
+            int64_t floor_mib,
+            int64_t restore_reserve_mib,
+            int32_t sync_warm_slots,
+            struct llama_moe_cache_vram_status * out_status);
+
+    LLAMA_API int32_t llama_moe_cache_prefill_borrow_end(
+            struct llama_context * ctx,
+            int64_t restore_reserve_mib,
+            int32_t sync_warm_slots,
+            struct llama_moe_cache_vram_status * out_status);
+
+    LLAMA_API size_t llama_moe_cache_trickle_warm(
+            struct llama_context * ctx,
+            size_t max_experts);
 
     //
     // backend sampling API [EXPERIMENTAL]

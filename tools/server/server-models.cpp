@@ -242,7 +242,14 @@ private:
                     int exit_code = it->proc->join();
                     it->proc->stopped.store(true, std::memory_order_release);
                     models.on_child_exit(it->name, it->proc, it->role, exit_code);
-                    SRV_INF("instance name=%s exited with status %d\n", it->name.c_str(), exit_code);
+                    // note: subprocess_join() maps any signal death to EXIT_FAILURE (1), so a crash is
+                    // indistinguishable from a clean error exit here - see vendor/sheredom/subprocess.h
+                    if (exit_code != 0) {
+                        SRV_WRN("instance name=%s exited with status %d (a crash is reported as status 1 too - look at the child's own output, or coredumpctl)\n",
+                                it->name.c_str(), exit_code);
+                    } else {
+                        SRV_INF("instance name=%s exited with status %d\n", it->name.c_str(), exit_code);
+                    }
                     it = children.erase(it);
                 } else {
                     ++it;
@@ -2093,6 +2100,24 @@ static std::optional<server_model_meta> resolve_child_for_conv(
     return std::nullopt;
 }
 
+// the diagnostics page (/monitor) and its own polls carry no model name: if exactly one instance is
+// running, that can only be the target; with none or several, say so instead of guessing
+static std::optional<std::string> router_single_running_model(server_models & models) {
+    std::optional<std::string> name;
+
+    for (const auto & meta : models.get_all_meta()) {
+        if (!meta.is_running()) {
+            continue;
+        }
+        if (name.has_value()) {
+            return std::nullopt;
+        }
+        name = meta.name;
+    }
+
+    return name;
+}
+
 void server_models_routes::init_routes() {
     if (!common_subproc::is_supported()) {
         throw std::runtime_error("subprocess is not enabled on this build");
@@ -2142,6 +2167,70 @@ void server_models_routes::init_routes() {
             models.ensure_model_ready(name, req.should_stop);
         }
         return models.proxy_request(req, method, name, false);
+    };
+
+    this->proxy_diag_get = [this](const server_http_req & req) {
+        std::string name = req.get_param("model");
+        bool autoload = is_autoload(params, req);
+
+        auto error_res = std::make_unique<server_http_res>();
+        if (name.empty()) {
+            const auto single = router_single_running_model(models);
+            if (!single.has_value()) {
+                if (req.path == "/v1/status") {
+                    std::vector<std::string> running_names;
+                    for (const auto & meta : models.get_all_meta()) {
+                        if (meta.is_running()) {
+                            running_names.push_back(meta.name);
+                        }
+                    }
+                    auto res = std::make_unique<server_http_res>();
+                    res_ok(res, server_context::monitor_unloaded_status_json(running_names));
+                    return res;
+                }
+                res_err(error_res, format_error_response(
+                        "model name is missing from the request and cannot be inferred from the running "
+                        "instances (pass ?model=<name>)", ERROR_TYPE_INVALID_REQUEST));
+                return error_res;
+            }
+            name = *single;
+        }
+
+        if (!router_validate_model(name, models, autoload, error_res)) {
+            return error_res;
+        }
+
+        return models.proxy_request(req, "GET", name, false);
+    };
+
+    this->proxy_diag_post = [this](const server_http_req & req) {
+        json body;
+        try {
+            body = json::parse(req.body);
+        } catch (const std::exception &) {
+            body = json::object();
+        }
+
+        std::string name = json_value(body, "model", std::string());
+        bool autoload = is_autoload(params, req);
+
+        auto error_res = std::make_unique<server_http_res>();
+        if (name.empty()) {
+            const auto single = router_single_running_model(models);
+            if (!single.has_value()) {
+                res_err(error_res, format_error_response(
+                        "model name is missing from the request and cannot be inferred from the running "
+                        "instances (add \"model\" to the body)", ERROR_TYPE_INVALID_REQUEST));
+                return error_res;
+            }
+            name = *single;
+        }
+
+        if (!router_validate_model(name, models, autoload, error_res)) {
+            return error_res;
+        }
+
+        return models.proxy_request(req, "POST", name, false);
     };
 
     this->proxy_ws = [this](const server_http_req & req, server_http_context::ws_conn & conn) {

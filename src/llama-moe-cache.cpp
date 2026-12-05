@@ -75,10 +75,12 @@ struct moe_cache_lru {
         head[0] = 0;
         tail[0] = n_slots - 1;
         list_of.assign(n_slots, 0);
+        n_filled = 0;
         crf.assign((size_t) n_layer*n_expert, 0.0f);
         last_use.assign((size_t) n_layer*n_expert, -1);
         clock.assign(n_layer, 0);
         seen.assign(n_expert, 0);
+        seen_gen = 0;
     }
 
     // move slot s to the most recently used end of list c
@@ -335,7 +337,8 @@ struct llama_moe_cache::impl {
         // banks and their views
         ggml_context_ptr ctx;
         ggml_backend_buffer_ptr buf;
-        size_t buf_size = 0;
+        size_t buf_size      = 0;
+        size_t full_buf_size = 0;
     };
 
     // layers of the same device with the same expert tensor layout share the banks and the LRU of a group
@@ -347,8 +350,9 @@ struct llama_moe_cache::impl {
         std::vector<std::array<int64_t, LLAMA_MOE_CACHE_SCALE_COUNT>> scale_rows;
         std::vector<llama_moe_cache_scales> scale_banks;
         size_t n_scalar = 0; // per-tensor scales of all layers
-        size_t host_bytes = 0;
-        int32_t n_slots = 0;
+        size_t  host_bytes   = 0;
+        int32_t n_slots      = 0;
+        int32_t full_n_slots = 0;
         moe_cache_lru lru;
     };
 
@@ -362,6 +366,7 @@ struct llama_moe_cache::impl {
         int32_t n_used = 0;                 // experts selected per token by the graph, set by build_lookup
         std::vector<ggml_tensor *> experts; // host expert tensors, in the order of the banks
         std::vector<std::array<std::vector<float>, LLAMA_MOE_CACHE_SCALE_COUNT>> scales;
+        std::vector<llama_moe_cache_scales> orig_scales;
     };
 
     struct binding {
@@ -378,7 +383,26 @@ struct llama_moe_cache::impl {
         size_t bytes  = 0;
     };
 
-    static constexpr int64_t max_batch = 32;
+    int64_t max_batch = 32;
+    size_t  segment_size = 512ULL * 1024 * 1024;
+    bool    no_alloc_flag = false;
+    bool    auto_sized_flag = false;
+    int64_t current_reserve_mib = 0;
+    bool    borrow_active = false;
+    int32_t borrow_sync_warm_cap = 0;
+    size_t  borrow_sync_warm_remaining = SIZE_MAX;
+    std::string profile_load_path;
+    std::string profile_save_path;
+
+    struct hot_entry {
+        int32_t il;
+        int32_t expert;
+        float   crf;
+    };
+
+    std::vector<std::vector<hot_entry>> borrow_saved_hot;
+    std::vector<std::vector<hot_entry>> borrow_trickle_hot;
+    std::vector<size_t>                 borrow_trickle_pos;
 
     int32_t n_expert_used;
 
@@ -411,7 +435,13 @@ struct llama_moe_cache::impl {
     // views used by copy_experts
     ggml_context_ptr ctx_views;
 
-    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
+    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, int32_t max_batch_in, size_t segment_size_in, const std::string & prof_load, const std::string & prof_save, bool auto_sized_in) :
+            max_batch(max_batch_in > 0 ? max_batch_in : 32),
+            segment_size(segment_size_in >= 64ULL*1024*1024 ? segment_size_in : 512ULL*1024*1024),
+            no_alloc_flag(no_alloc),
+            auto_sized_flag(auto_sized_in),
+            profile_load_path(prof_load),
+            profile_save_path(prof_save),
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
@@ -553,6 +583,7 @@ struct llama_moe_cache::impl {
                 g.n_slots = 0;
                 continue;
             }
+            g.full_n_slots = g.n_slots;
             g.lru.init(model.layers.size(), n_expert, g.n_slots);
             size_t n_scales = 0;
             for (const auto & rows : g.scale_rows) {
@@ -616,6 +647,7 @@ struct llama_moe_cache::impl {
                 l.ig      = (int32_t) ig;
                 std::vector<llama_moe_cache_scales> scales;
                 l.experts = llama_moe_cache_layer_experts(model.layers[il], &model.w_scales, &scales);
+                l.orig_scales = scales;
                 l.scales.resize(l.experts.size());
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                     ggml_tensor * bank   = g.banks[ip];
@@ -671,6 +703,7 @@ struct llama_moe_cache::impl {
                 ggml_backend_buffer_clear(d.buf.get(), 0);
                 d.buf_size = ggml_backend_buffer_get_size(d.buf.get());
             }
+            d.full_buf_size = d.buf_size;
         }
         buf_host = llama_memory_bufs::alloc_buf(ctx_host.get(), buft_host, no_alloc, "MoE cache slot maps");
         if (!no_alloc) {
@@ -711,6 +744,10 @@ struct llama_moe_cache::impl {
             }
         }
         ggml_backend_buffer_set_usage(buf_host.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+        if (!no_alloc && !profile_load_path.empty()) {
+            load_profile(profile_load_path);
+        }
 
         for (size_t id = 0; id < devices.size(); ++id) {
             const device & d = devices[id];
@@ -773,6 +810,9 @@ struct llama_moe_cache::impl {
     }
 
     ~impl() {
+        if (!no_alloc_flag && !profile_save_path.empty()) {
+            save_profile(profile_save_path);
+        }
         log_stats();
         if (trace != nullptr) {
             fclose(trace);
@@ -970,6 +1010,570 @@ struct llama_moe_cache::impl {
         return true;
     }
 
+    size_t alloc_size_for_group(const group & g, int32_t slots) const {
+        const size_t alignment = ggml_backend_buft_get_alignment(devices[g.id].buft);
+        size_t res = 0;
+        for (size_t ip = 0; ip < g.ref.size(); ++ip) {
+            res += GGML_PAD(g.ref[ip]->nb[2]*(slots + n_zero + 1), alignment);
+            for (int64_t rows : g.scale_rows[ip]) {
+                if (rows > 0) {
+                    res += GGML_PAD(rows*sizeof(float)*(slots + n_zero + 1), alignment);
+                }
+            }
+        }
+        res += g.n_scalar*GGML_PAD(sizeof(float), alignment);
+        return res;
+    }
+
+    // Upload up to max_load entries from a sorted list of hot (il, expert, crf) entries into free slots of group g.
+    // When sync_dev is false (used by decode trickle-fill), async H2D copies queue on the compute stream with no host stall.
+    size_t warm_group_experts(size_t ig, const std::vector<hot_entry> & entries, size_t start_idx = 0, size_t max_load = SIZE_MAX, size_t * out_consumed = nullptr, bool sync_dev = true) {
+        group & g = groups[ig];
+        if (g.n_slots <= 0 || no_alloc_flag) {
+            if (out_consumed) { *out_consumed = entries.size(); }
+            return 0;
+        }
+        ggml_backend_t dev_backend = devices[g.id].backend;
+        size_t loaded = 0;
+        size_t idx = start_idx;
+        for (; idx < entries.size(); ++idx) {
+            if (loaded >= max_load || g.lru.n_filled >= g.n_slots) {
+                break;
+            }
+            const auto & e = entries[idx];
+            if (e.il < 0 || (size_t) e.il >= layers.size() || layers[e.il].ig != (int32_t) ig) {
+                continue;
+            }
+            layer & l = layers[e.il];
+            if (l.slot_map == nullptr || e.expert < 0 || e.expert >= l.slot_map->ne[1]) {
+                continue;
+            }
+            int32_t * sm = (int32_t *) l.slot_map->data;
+            if (sm[e.expert] < g.n_slots) {
+                continue; // already placed
+            }
+            // Empty slots stay at the head of list 0 (occupied slots move to the tail of their class).
+            const int32_t slot = g.lru.head[0];
+            if (slot < 0 || g.lru.key_of[slot] >= 0) {
+                break;
+            }
+            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                const ggml_tensor * w = l.experts[ip];
+                ggml_tensor * bank    = g.banks[ip];
+                const size_t exp_sz   = w->nb[2];
+                ggml_backend_tensor_set_async(dev_backend, bank, (const uint8_t *) w->data + e.expert * exp_sz, slot * exp_sz, exp_sz);
+                for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                    if (ggml_tensor * sbank = g.scale_banks[ip][k]) {
+                        const int64_t rows = g.scale_rows[ip][k];
+                        const size_t  ssz  = rows * sizeof(float);
+                        ggml_backend_tensor_set_async(dev_backend, sbank, l.scales[ip][k].data() + e.expert * rows, slot * ssz, ssz);
+                    }
+                }
+            }
+            const int32_t key = g.lru.make_key(e.il, e.expert);
+            sm[e.expert]       = slot;
+            g.lru.key_of[slot] = key;
+            g.lru.crf[key]     = std::max(e.crf, 1.0f);
+            g.lru.last_use[key] = 0;
+            g.lru.n_filled++;
+            g.lru.move(slot, g.lru.class_of(key));
+            loaded++;
+        }
+        if (out_consumed) {
+            *out_consumed = idx;
+        }
+        if (loaded > 0 && sync_dev) {
+            ggml_backend_synchronize(dev_backend);
+        }
+        return loaded;
+    }
+
+    // Compact binary profile ("MCWP1" = MoE Cache Warm Profile): writes ONLY once on shutdown (~100-250 KB total, zero per-request disk I/O)
+    void save_profile(const std::string & path) const {
+        std::vector<hot_entry> all_hot;
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            const group & g = groups[ig];
+            for (int32_t s = 0; s < g.n_slots; ++s) {
+                const int32_t key = g.lru.key_of[s];
+                if (key >= 0) {
+                    all_hot.push_back({ g.lru.key_layer(key), g.lru.key_expert(key), g.lru.crf[key] });
+                }
+            }
+        }
+        if (all_hot.empty()) {
+            return;
+        }
+        std::sort(all_hot.begin(), all_hot.end(), [](const hot_entry & a, const hot_entry & b) {
+            return a.crf > b.crf;
+        });
+        FILE * fp = fopen(path.c_str(), "wb");
+        if (!fp) {
+            LLAMA_LOG_WARN("llama_moe_cache: failed to write expert profile '%s'\n", path.c_str());
+            return;
+        }
+        const uint32_t n_layers_u = (uint32_t) layers.size();
+        const uint32_t n_expert_u = groups.empty() ? 0u : (uint32_t) groups[0].ref[0]->ne[2];
+        const uint32_t n_used_u   = (uint32_t) n_expert_used;
+        const uint32_t count_u    = (uint32_t) all_hot.size();
+        fwrite("MCWP1", 1, 5, fp);
+        fwrite(&n_layers_u, sizeof(uint32_t), 1, fp);
+        fwrite(&n_expert_u, sizeof(uint32_t), 1, fp);
+        fwrite(&n_used_u,   sizeof(uint32_t), 1, fp);
+        fwrite(&count_u,    sizeof(uint32_t), 1, fp);
+        fwrite(all_hot.data(), sizeof(hot_entry), all_hot.size(), fp);
+        fclose(fp);
+        LLAMA_LOG_INFO("llama_moe_cache: saved %u hot experts (%.1f KiB) to '%s'\n",
+            count_u, (21 + all_hot.size() * sizeof(hot_entry)) / 1024.0, path.c_str());
+    }
+
+    void load_profile(const std::string & path) {
+        FILE * fp = fopen(path.c_str(), "rb");
+        if (!fp) {
+            LLAMA_LOG_WARN("llama_moe_cache: expert profile '%s' not found (starting cold)\n", path.c_str());
+            return;
+        }
+        char magic[6] = {};
+        uint32_t n_layers_u = 0, n_expert_u = 0, n_used_u = 0, count_u = 0;
+        const uint32_t expected_experts = groups.empty() ? 0u : (uint32_t) groups[0].ref[0]->ne[2];
+        if (fread(magic, 1, 5, fp) != 5 || std::memcmp(magic, "MCWP1", 5) != 0 ||
+            fread(&n_layers_u, sizeof(uint32_t), 1, fp) != 1 ||
+            fread(&n_expert_u, sizeof(uint32_t), 1, fp) != 1 ||
+            fread(&n_used_u,   sizeof(uint32_t), 1, fp) != 1 ||
+            fread(&count_u,    sizeof(uint32_t), 1, fp) != 1 ||
+            n_layers_u != (uint32_t) layers.size() ||
+            n_expert_u != expected_experts ||
+            n_used_u   != (uint32_t) n_expert_used ||
+            count_u == 0 || count_u > 1000000) {
+            LLAMA_LOG_WARN("llama_moe_cache: ignoring incompatible expert profile '%s' (model geometry mismatch)\n", path.c_str());
+            fclose(fp);
+            return;
+        }
+        std::vector<hot_entry> entries(count_u);
+        if (fread(entries.data(), sizeof(hot_entry), count_u, fp) != count_u) {
+            fclose(fp);
+            return;
+        }
+        fclose(fp);
+        size_t total_warmed = 0;
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            total_warmed += warm_group_experts(ig, entries);
+        }
+        LLAMA_LOG_INFO("llama_moe_cache: pre-warmed %zu hot experts from '%s'\n", total_warmed, path.c_str());
+    }
+
+    bool rebuild_device(size_t dev_id, size_t target_bytes) {
+        device & d = devices[dev_id];
+        if (d.host_bytes == 0 || d.full_buf_size == 0) {
+            return true;
+        }
+
+        std::vector<int32_t> new_slots(groups.size(), 0);
+        size_t n_tensors_dev = 0;
+        bool changed = false;
+
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            const group & g = groups[ig];
+            if (g.id != (int32_t) dev_id || g.full_n_slots == 0) {
+                continue;
+            }
+            const int32_t cap_slots = auto_sized_flag ? (int32_t) (g.layers.size() * g.ref[0]->ne[2]) : g.full_n_slots;
+            const int32_t min_slots = std::min(cap_slots, std::max<int32_t>(n_expert_used * 2, 128));
+            const size_t  g_budget  = (size_t) ((double) target_bytes * (double) g.host_bytes / (double) d.host_bytes);
+            int32_t slots = min_slots;
+            while (slots < cap_slots && alloc_size_for_group(g, slots + 1) <= g_budget) {
+                slots++;
+            }
+            new_slots[ig] = slots;
+            if (slots != g.n_slots) {
+                changed = true;
+            }
+            size_t n_scales = 0;
+            for (const auto & rows : g.scale_rows) {
+                n_scales += std::count_if(rows.begin(), rows.end(), [](int64_t r) { return r > 0; });
+            }
+            n_tensors_dev += (g.ref.size() + n_scales)*(1 + g.layers.size()) + g.n_scalar;
+        }
+
+        if (!changed) {
+            return true;
+        }
+
+        // Snapshot hottest cached experts (sorted by CRF) before freeing so resize preserves hot hit rate
+        std::vector<std::vector<hot_entry>> prev_hot(groups.size());
+        if (!no_alloc_flag) {
+            for (size_t ig = 0; ig < groups.size(); ++ig) {
+                const group & g = groups[ig];
+                if (g.id != (int32_t) dev_id || g.n_slots <= 0) {
+                    continue;
+                }
+                prev_hot[ig].reserve(g.lru.n_filled);
+                for (int32_t s = 0; s < g.n_slots; ++s) {
+                    const int32_t key = g.lru.key_of[s];
+                    if (key >= 0) {
+                        prev_hot[ig].push_back({ g.lru.key_layer(key), g.lru.key_expert(key), g.lru.crf[key] });
+                    }
+                }
+                std::sort(prev_hot[ig].begin(), prev_hot[ig].end(), [](const hot_entry & a, const hot_entry & b) {
+                    return a.crf > b.crf;
+                });
+            }
+        }
+
+        ggml_backend_synchronize(d.backend);
+        d.buf.reset();
+        d.ctx.reset();
+        d.buf_size = 0;
+
+        ggml_init_params ctx_params = {
+            /*.mem_size   =*/ n_tensors_dev * ggml_tensor_overhead(),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        d.ctx.reset(ggml_init(ctx_params));
+        if (!d.ctx) {
+            return false;
+        }
+
+        std::vector<std::pair<ggml_tensor *, const ggml_tensor *>> scalar_scales;
+        ggml_context * ctx = d.ctx.get();
+
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            group & g = groups[ig];
+            if (g.id != (int32_t) dev_id || g.full_n_slots == 0) {
+                continue;
+            }
+            g.n_slots = new_slots[ig];
+            g.banks.clear();
+            g.scale_banks.clear();
+            g.lru.init(layers.size(), g.ref[0]->ne[2], g.n_slots);
+
+            for (size_t ip = 0; ip < g.ref.size(); ++ip) {
+                const ggml_tensor * t = g.ref[ip];
+                ggml_tensor * bank = ggml_new_tensor_3d(ctx, t->type, t->ne[0], t->ne[1], g.n_slots + n_zero + 1);
+                ggml_format_name(bank, "moe_cache.%zu.%s", ig, t->name);
+                g.banks.push_back(bank);
+                llama_moe_cache_scales scale_banks = {};
+                for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                    if (g.scale_rows[ip][k] > 0) {
+                        scale_banks[k] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, g.scale_rows[ip][k], g.n_slots + n_zero + 1);
+                        ggml_format_name(scale_banks[k], "moe_cache.%zu.%s.%s", ig, t->name, k == LLAMA_MOE_CACHE_SCALE_WEIGHT ? "scale" : "input_scale");
+                    }
+                }
+                g.scale_banks.push_back(scale_banks);
+            }
+
+            for (int32_t il : g.layers) {
+                layer & l = layers[il];
+                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                    ggml_tensor * bank   = g.banks[ip];
+                    ggml_tensor * cached = ggml_view_3d(ctx, bank, bank->ne[0], bank->ne[1], g.n_slots + n_zero, bank->nb[1], bank->nb[2], 0);
+                    ggml_format_name(cached, "moe_cache.%s", l.experts[ip]->name);
+                    llama_moe_cache_scales bound = l.orig_scales[ip];
+                    for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                        ggml_tensor * scale      = l.orig_scales[ip][k];
+                        ggml_tensor * scale_bank = g.scale_banks[ip][k];
+                        if (scale_bank == nullptr) {
+                            if (scale != nullptr) {
+                                bound[k] = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+                                ggml_format_name(bound[k], "moe_cache.%s", scale->name);
+                                scalar_scales.emplace_back(bound[k], scale);
+                            }
+                            continue;
+                        }
+                        const int64_t rows = g.scale_rows[ip][k];
+                        bound[k] = rows == 1 ? ggml_view_1d(ctx, scale_bank, g.n_slots + n_zero, 0) :
+                            ggml_view_2d(ctx, scale_bank, rows, g.n_slots + n_zero, scale_bank->nb[1], 0);
+                        ggml_format_name(bound[k], "moe_cache.%s", scale->name);
+                    }
+                    bindings[l.experts[ip]] = { il, (int32_t) ip, cached, bound };
+                }
+            }
+            d.buf_size += alloc_size_for_group(g, g.n_slots);
+        }
+
+        d.buf = llama_memory_bufs::alloc_buf(d.ctx.get(), d.buft, no_alloc_flag, "MoE cache");
+        if (!d.buf) {
+            d.buf_size = 0;
+            if (target_bytes > 0) {
+                LLAMA_LOG_WARN("llama_moe_cache: elastic alloc failed at %.2f MiB, falling back to minimum slot floor\n",
+                    target_bytes / 1048576.0);
+                return rebuild_device(dev_id, 0);
+            }
+            return false;
+        }
+        if (!no_alloc_flag) {
+            ggml_backend_buffer_clear(d.buf.get(), 0);
+            d.buf_size = ggml_backend_buffer_get_size(d.buf.get());
+            if (auto_sized_flag && d.buf_size > d.full_buf_size) {
+                d.full_buf_size = d.buf_size;
+            }
+            ggml_backend_buffer_set_usage(d.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+            for (group & g : groups) {
+                if (g.id != (int32_t) dev_id) {
+                    continue;
+                }
+                if (auto_sized_flag && g.n_slots > g.full_n_slots) {
+                    g.full_n_slots = g.n_slots;
+                }
+                for (const auto & banks : g.scale_banks) {
+                    if (ggml_tensor * bank = banks[LLAMA_MOE_CACHE_SCALE_INPUT]) {
+                        const std::vector<float> ones(ggml_nelements(bank), 1.0f);
+                        ggml_backend_tensor_set(bank, ones.data(), 0, ggml_nbytes(bank));
+                    }
+                }
+                for (int32_t il : g.layers) {
+                    if (layers[il].slot_map != nullptr) {
+                        int32_t * slots = (int32_t *) layers[il].slot_map->data;
+                        std::fill(slots, slots + layers[il].slot_map->ne[1], g.lru.empty);
+                        g.lru.slot_map[il] = slots;
+                    }
+                }
+            }
+            for (const auto & [dst, src] : scalar_scales) {
+                float v;
+                ggml_backend_tensor_get(src, &v, 0, sizeof(v));
+                ggml_backend_tensor_set(dst, &v, 0, sizeof(v));
+            }
+            size_t total_rewarmed = 0;
+            size_t total_trickle  = 0;
+            bool used_borrow_snapshot = false;
+            for (size_t ig = 0; ig < groups.size(); ++ig) {
+                if (groups[ig].id != (int32_t) dev_id) {
+                    continue;
+                }
+                if (!borrow_active && ig < borrow_saved_hot.size() && !borrow_saved_hot[ig].empty()) {
+                    // Two-tier restore: synchronously warm up to borrow_sync_warm_remaining (global total across groups),
+                    // then queue the remaining saved tail for non-blocking trickle-fill across decode steps.
+                    size_t consumed = 0;
+                    const size_t cap = borrow_sync_warm_remaining;
+                    const size_t warmed = cap > 0 ? warm_group_experts(ig, borrow_saved_hot[ig], 0, cap, &consumed, true) : 0;
+                    total_rewarmed += warmed;
+                    if (borrow_sync_warm_remaining != SIZE_MAX) {
+                        borrow_sync_warm_remaining = warmed >= borrow_sync_warm_remaining ? 0 : (borrow_sync_warm_remaining - warmed);
+                    }
+                    if (consumed < borrow_saved_hot[ig].size() && groups[ig].lru.n_filled < groups[ig].n_slots) {
+                        if (borrow_trickle_hot.size() != groups.size()) {
+                            borrow_trickle_hot.assign(groups.size(), {});
+                            borrow_trickle_pos.assign(groups.size(), 0);
+                        }
+                        borrow_trickle_hot[ig].assign(borrow_saved_hot[ig].begin() + (ptrdiff_t) consumed, borrow_saved_hot[ig].end());
+                        borrow_trickle_pos[ig] = 0;
+                        total_trickle += borrow_trickle_hot[ig].size();
+                    }
+                    borrow_saved_hot[ig].clear();
+                    used_borrow_snapshot = true;
+                } else if (!prev_hot[ig].empty()) {
+                    total_rewarmed += warm_group_experts(ig, prev_hot[ig]);
+                }
+            }
+            if (total_rewarmed > 0 || total_trickle > 0) {
+                LLAMA_LOG_INFO("llama_moe_cache: %s %zu hottest experts across elastic resize on %s (%zu queued for trickle-fill)\n",
+                    used_borrow_snapshot ? "restored" : "preserved",
+                    total_rewarmed, ggml_backend_buft_name(d.buft), total_trickle);
+            }
+        }
+
+        LLAMA_LOG_INFO("llama_moe_cache: elastic resize on %s -> %.2f / %.2f MiB\n",
+            ggml_backend_buft_name(d.buft), d.buf_size / 1048576.0, d.full_buf_size / 1048576.0);
+        return true;
+    }
+
+    bool get_vram_status(llama_moe_cache_vram_status * out) const {
+        if (!out) {
+            return false;
+        }
+        *out = {};
+        out->active = !groups.empty();
+        out->reserve_mib = current_reserve_mib;
+        size_t min_free = SIZE_MAX;
+        int32_t n_dev = 0;
+
+        for (size_t id = 0; id < devices.size() && n_dev < 16; ++id) {
+            const device & d = devices[id];
+            if (d.host_bytes == 0) {
+                continue;
+            }
+            size_t free_b = 0, total_b = 0;
+            ggml_backend_dev_memory(ggml_backend_get_device(d.backend), &free_b, &total_b);
+
+            int32_t dev_slots = 0, dev_slots_full = 0;
+            for (const group & g : groups) {
+                if (g.id == (int32_t) id) {
+                    dev_slots      += g.n_slots;
+                    dev_slots_full += g.full_n_slots;
+                }
+            }
+
+            auto & di = out->devices[n_dev++];
+            di.device_index = (int32_t) id;
+            di.mapped_bytes = d.buf_size;
+            di.full_bytes   = d.full_buf_size;
+            di.free_bytes   = free_b;
+            di.total_bytes  = total_b;
+            di.slots        = dev_slots;
+            di.slots_full   = dev_slots_full;
+
+            out->expert_slots            += dev_slots;
+            out->expert_slots_full       += dev_slots_full;
+            out->expert_cache_bytes      += d.buf_size;
+            out->expert_cache_full_bytes += d.full_buf_size;
+            if (free_b < min_free) {
+                min_free = free_b;
+            }
+        }
+        out->n_devices = n_dev;
+        out->vram_free_bytes = (min_free == SIZE_MAX) ? 0 : min_free;
+        out->cache_hits      = (uint64_t) stats_small.hits;
+        out->cache_misses    = (uint64_t) stats_small.misses;
+        out->cache_cpu       = (uint64_t) stats_small.cpu;
+        return out->active;
+    }
+
+    int32_t resize_vram_impl(int64_t reserve_mib, int32_t device_idx, int64_t floor_mib, llama_moe_cache_vram_status * out_status) {
+        if (groups.empty()) {
+            return -1;
+        }
+        if (device_idx >= 0 && (size_t) device_idx >= devices.size()) {
+            return -1;
+        }
+        const int64_t effective_reserve = reserve_mib < 0 ? 0 : reserve_mib;
+        // Keep a 320 MiB floor for CUDA's dynamic VMM scratch pool (ggml_cuda_pool_vmm) so
+        // --vram-reserve-mib 0 and elastic restore (reserve_mib: null) never starve runtime scratch.
+        const size_t  runtime_floor_b   = 320ULL * 1024ULL * 1024ULL;
+        const size_t  reserve_bytes     = std::max<size_t>(runtime_floor_b, (size_t) effective_reserve * 1024ULL * 1024ULL);
+        current_reserve_mib = effective_reserve;
+
+        for (size_t id = 0; id < devices.size(); ++id) {
+            if (device_idx >= 0 && (int32_t) id != device_idx) {
+                continue;
+            }
+            device & d = devices[id];
+            if (d.host_bytes == 0 || d.full_buf_size == 0) {
+                continue;
+            }
+            size_t free_b = 0, total_b = 0;
+            ggml_backend_dev_memory(ggml_backend_get_device(d.backend), &free_b, &total_b);
+
+            size_t max_dev_bytes = d.full_buf_size;
+            if (auto_sized_flag) {
+                size_t host_cap = 0;
+                for (const group & g : groups) {
+                    if (g.id == (int32_t) id && g.full_n_slots > 0) {
+                        host_cap += alloc_size_for_group(g, (int32_t) (g.layers.size() * g.ref[0]->ne[2]));
+                    }
+                }
+                if (host_cap > max_dev_bytes) {
+                    max_dev_bytes = host_cap;
+                }
+            }
+            size_t target_bytes = d.buf_size;
+            if (free_b < reserve_bytes) {
+                const size_t deficit = reserve_bytes - free_b;
+                const size_t release = ((deficit + segment_size - 1) / segment_size) * segment_size;
+                target_bytes = release >= d.buf_size ? 0 : (d.buf_size - release);
+                if (floor_mib > 0) {
+                    // Align floor down to segment_size to preserve the elastic segment grid.
+                    const size_t raw_floor   = std::min<size_t>(d.buf_size, (size_t) floor_mib * 1024ULL * 1024ULL);
+                    const size_t floor_bytes = (raw_floor / segment_size) * segment_size;
+                    if (target_bytes < floor_bytes) {
+                        target_bytes = floor_bytes;
+                    }
+                }
+            } else if (free_b > reserve_bytes && d.buf_size < max_dev_bytes) {
+                const size_t surplus = free_b - reserve_bytes;
+                const size_t grow    = (surplus / segment_size) * segment_size;
+                target_bytes = std::min(max_dev_bytes, d.buf_size + grow);
+            }
+
+            if (!rebuild_device(id, target_bytes)) {
+                return -2;
+            }
+        }
+
+        if (out_status) {
+            get_vram_status(out_status);
+        }
+        return 0;
+    }
+
+    int32_t resize_vram(int64_t reserve_mib, int32_t device_idx, llama_moe_cache_vram_status * out_status) {
+        return resize_vram_impl(reserve_mib, device_idx, 0, out_status);
+    }
+
+    int32_t borrow_begin(int64_t total_reserve_mib, int64_t floor_mib, llama_moe_cache_vram_status * out_status) {
+        if (groups.empty()) {
+            return -1;
+        }
+        if (!borrow_active) {
+            borrow_saved_hot.assign(groups.size(), {});
+            borrow_trickle_hot.clear();
+            borrow_trickle_pos.clear();
+            if (!no_alloc_flag) {
+                for (size_t ig = 0; ig < groups.size(); ++ig) {
+                    const group & g = groups[ig];
+                    if (g.n_slots <= 0) {
+                        continue;
+                    }
+                    borrow_saved_hot[ig].reserve(g.lru.n_filled);
+                    for (int32_t s = 0; s < g.n_slots; ++s) {
+                        const int32_t key = g.lru.key_of[s];
+                        if (key >= 0) {
+                            borrow_saved_hot[ig].push_back({ g.lru.key_layer(key), g.lru.key_expert(key), g.lru.crf[key] });
+                        }
+                    }
+                    std::sort(borrow_saved_hot[ig].begin(), borrow_saved_hot[ig].end(), [](const hot_entry & a, const hot_entry & b) {
+                        return a.crf > b.crf;
+                    });
+                }
+            }
+            borrow_active = true;
+        }
+        return resize_vram_impl(total_reserve_mib, -1, floor_mib, out_status);
+    }
+
+    int32_t borrow_end(int64_t restore_reserve_mib, int32_t sync_warm_slots, llama_moe_cache_vram_status * out_status) {
+        if (groups.empty() || !borrow_active) {
+            return 0;
+        }
+        borrow_active = false;
+        borrow_sync_warm_cap = sync_warm_slots;
+        borrow_sync_warm_remaining = sync_warm_slots > 0 ? (size_t) sync_warm_slots : SIZE_MAX;
+        const int32_t rc = resize_vram_impl(restore_reserve_mib, -1, 0, out_status);
+        borrow_sync_warm_cap = 0;
+        borrow_sync_warm_remaining = SIZE_MAX;
+        for (auto & v : borrow_saved_hot) {
+            v.clear();
+        }
+        return rc;
+    }
+
+    size_t trickle_warm(size_t max_experts) {
+        if (borrow_active || max_experts == 0 || borrow_trickle_hot.empty() || no_alloc_flag) {
+            return 0;
+        }
+        size_t total = 0;
+        for (size_t ig = 0; ig < groups.size() && total < max_experts; ++ig) {
+            if (ig >= borrow_trickle_hot.size() || borrow_trickle_pos[ig] >= borrow_trickle_hot[ig].size()) {
+                continue;
+            }
+            if (groups[ig].lru.n_filled >= groups[ig].n_slots) {
+                borrow_trickle_hot[ig].clear();
+                borrow_trickle_pos[ig] = 0;
+                continue;
+            }
+            size_t consumed = borrow_trickle_pos[ig];
+            // sync_dev = false: async copies queue on the compute stream without stalling the decode loop.
+            total += warm_group_experts(ig, borrow_trickle_hot[ig], borrow_trickle_pos[ig], max_experts - total, &consumed, false);
+            borrow_trickle_pos[ig] = consumed;
+            if (borrow_trickle_pos[ig] >= borrow_trickle_hot[ig].size() || groups[ig].lru.n_filled >= groups[ig].n_slots) {
+                borrow_trickle_hot[ig].clear();
+                borrow_trickle_pos[ig] = 0;
+            }
+        }
+        return total;
+    }
+
     void log_stats() const {
         auto log = [](const char * name, const stats & st) {
             const size_t n = st.hits + st.misses;
@@ -987,8 +1591,8 @@ struct llama_moe_cache::impl {
     }
 };
 
-llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
-    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share)) {
+llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, int32_t max_batch, size_t segment_size, const std::string & profile_load, const std::string & profile_save, bool auto_sized) :
+    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share, max_batch, segment_size, profile_load, profile_save, auto_sized)) {
 }
 
 llama_moe_cache::~llama_moe_cache() = default;
@@ -1098,4 +1702,28 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
         res[ggml_backend_buffer_get_type(pimpl->buf_host.get())] += pimpl->buf_host_size;
     }
     return res;
+}
+
+int32_t llama_moe_cache::resize_vram(int64_t reserve_mib, int32_t device_idx, llama_moe_cache_vram_status * out_status) {
+    return pimpl->resize_vram(reserve_mib, device_idx, out_status);
+}
+
+int32_t llama_moe_cache::borrow_begin(int64_t total_reserve_mib, int64_t floor_mib, llama_moe_cache_vram_status * out_status) {
+    return pimpl->borrow_begin(total_reserve_mib, floor_mib, out_status);
+}
+
+int32_t llama_moe_cache::borrow_end(int64_t restore_reserve_mib, int32_t sync_warm_slots, llama_moe_cache_vram_status * out_status) {
+    return pimpl->borrow_end(restore_reserve_mib, sync_warm_slots, out_status);
+}
+
+size_t llama_moe_cache::trickle_warm(size_t max_experts) {
+    return pimpl->trickle_warm(max_experts);
+}
+
+bool llama_moe_cache::is_borrowed() const {
+    return pimpl->borrow_active;
+}
+
+bool llama_moe_cache::get_vram_status(llama_moe_cache_vram_status * out_status) const {
+    return pimpl->get_vram_status(out_status);
 }

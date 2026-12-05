@@ -353,8 +353,23 @@ llama_context::llama_context(
         cparams.kv_unified = true;
     }
 
-    cparams.moe_cache_size      = params.moe_cache_size;
-    cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+    cparams.moe_cache_size         = params.moe_cache_size;
+    cparams.moe_cache_cpu_share    = params.moe_cache_cpu_share;
+    cparams.moe_cache_max_batch    = params.moe_cache_max_batch > 0 ? params.moe_cache_max_batch : 32;
+    cparams.moe_cache_segment_size = params.moe_cache_segment_size >= 64ULL*1024*1024 ? params.moe_cache_segment_size : 512ULL*1024*1024;
+    cparams.moe_cache_auto         = params.moe_cache_auto;
+    cparams.vram_reserve_mib       = params.vram_reserve_mib >= 0 ? params.vram_reserve_mib : 700;
+    cparams.moe_cache_profile_load = params.moe_cache_profile_load ? params.moe_cache_profile_load : "";
+    cparams.moe_cache_profile_save = params.moe_cache_profile_save ? params.moe_cache_profile_save : "";
+    cparams.prefill_borrow         = params.prefill_borrow;
+    cparams.mtp_n_swa              = params.mtp_n_swa;
+    if (params.prefill_borrow_decode_ubatch > 0) {
+        cparams.prefill_borrow_decode_ubatch = std::min<uint32_t>(cparams.n_ubatch, params.prefill_borrow_decode_ubatch);
+    } else if (cparams.prefill_borrow) {
+        cparams.prefill_borrow_decode_ubatch = std::min<uint32_t>(cparams.n_ubatch, 512u);
+    } else {
+        cparams.prefill_borrow_decode_ubatch = cparams.n_ubatch;
+    }
 
     // resolved after flash attention, see resolve_fused_ops()
     {
@@ -593,8 +608,64 @@ llama_context::llama_context(
             LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
         }
 
+        if (cparams.moe_cache_auto && cparams.moe_cache_size == 0 && model.hparams.n_expert > 0) {
+            // Auto-fill available GPU VRAM minus vram_reserve_mib and a margin for the compute graphs.
+            // this runs after the weights and the KV buffer are allocated, so the graphs are all that is
+            // still missing - and the pp graph grows with n_ubatch. measured on a RTX 4090 for a ~30B
+            // MoE (iq3 weights + fa + q8_0 cache), CUDA0 "compute" column of the memory breakdown:
+            //   n_ubatch   2048     4096     6144     8192    16384
+            //   compute  ~1871     2851     4050     5441    11036 MiB   (i.e. ~0.4 GiB + ~0.68 MiB / token)
+            // pricing below that curve is not a slowdown but a CUDA OOM: 0.6 MiB / token under-priced
+            // n_ubatch = 16384 by ~300 MiB and the first pp chunk died in cuMemCreate
+            // Always keep at least 320 MiB free for CUDA's dynamic VMM scratch pool (ggml_cuda_pool_vmm
+            // allocates ~236 MiB on first large prefill), so --vram-reserve-mib 0 stays safe without OOMing.
+            const size_t reserve_b = std::max<size_t>(
+                    320ULL * 1024ULL * 1024ULL,
+                    (size_t) std::max<int64_t>(0, cparams.vram_reserve_mib) * 1024ULL * 1024ULL);
+            // Use prefill_borrow_decode_ubatch (usable standalone via --decode-ubatch or with --prefill-borrow)
+            // and floor at 1152 MiB so a 512-tok compute buffer (~1011 MiB measured) never OOMs against the arena.
+            // qwen4exp has wider hyper-connection activations (~1192 / 2688 / 4171 MiB at ub=512/2048/4096).
+            const uint32_t startup_ubatch = cparams.prefill_borrow_decode_ubatch;
+            const size_t compute_margin_b = model.arch == LLM_ARCH_QWEN4EXP
+                ? std::max<size_t>(
+                        1216ULL * 1024ULL * 1024ULL,
+                        850ULL * 1024ULL * 1024ULL
+                            + (size_t) std::max<uint32_t>(startup_ubatch, 512u) * 1024ULL * 1024ULL * 90ULL / 100ULL)
+                : std::max<size_t>(
+                        1152ULL * 1024ULL * 1024ULL,
+                        400ULL * 1024ULL * 1024ULL
+                            + (size_t) std::max<uint32_t>(startup_ubatch, 512u) * 1024ULL * 1024ULL * 68ULL / 100ULL);
+            size_t auto_bytes = 0;
+            for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+                ggml_backend_dev_t dev = ggml_backend_get_device(backend_ptrs[i]);
+                const auto dtype = ggml_backend_dev_type(dev);
+                if (dtype != GGML_BACKEND_DEVICE_TYPE_GPU && dtype != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                    continue;
+                }
+                size_t free_b = 0, total_b = 0;
+                ggml_backend_dev_memory(dev, &free_b, &total_b);
+                if (free_b > reserve_b + compute_margin_b) {
+                    auto_bytes += free_b - reserve_b - compute_margin_b;
+                }
+            }
+            if (auto_bytes >= 64ULL * 1024ULL * 1024ULL) {
+                cparams.moe_cache_size = auto_bytes;
+                LLAMA_LOG_INFO("%s: moe-cache-mib auto sized to %.2f MiB (reserve = %lld MiB + %.0f MiB compute margin for n_ubatch = %u)\n",
+                        __func__, auto_bytes / (1024.0 * 1024.0), (long long) cparams.vram_reserve_mib,
+                        compute_margin_b / (1024.0 * 1024.0), cparams.n_ubatch);
+            } else {
+                LLAMA_LOG_WARN("%s: moe-cache-mib auto found insufficient free VRAM (reserve = %lld MiB), MoE cache disabled\n",
+                        __func__, (long long) cparams.vram_reserve_mib);
+            }
+        }
+
         if (cparams.moe_cache_size > 0) {
-            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
+            moe_cache = std::make_unique<llama_moe_cache>(
+                    model, model.no_alloc(), backend_ptrs, backend_buft,
+                    cparams.moe_cache_size, cparams.moe_cache_cpu_share,
+                    cparams.moe_cache_max_batch, cparams.moe_cache_segment_size,
+                    cparams.moe_cache_profile_load, cparams.moe_cache_profile_save,
+                    cparams.moe_cache_auto);
         }
 
         sched_reserve();
@@ -780,7 +851,16 @@ void llama_context::sched_reserve() {
     const int64_t t_start_us = ggml_time_us();
 
     const uint32_t n_seqs = cparams.n_seq_max;
-    const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+    uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+    if (moe_cache && moe_cache->is_borrowed() && sched_reserved_ubatch > cparams.prefill_borrow_decode_ubatch) {
+        // an active prefill borrow shrank the arena to fit exactly this pp graph; a reserve request
+        // arriving mid-prefill (e.g. the DFlash layer-input taps on the target) must keep the
+        // borrowed size, or the rest of the prompt is stranded in decode-sized ubatches
+        n_tokens = sched_reserved_ubatch;
+    } else if (moe_cache && n_tokens > cparams.prefill_borrow_decode_ubatch) {
+        n_tokens = cparams.prefill_borrow_decode_ubatch;
+    }
+    sched_reserved_ubatch = n_tokens;
 
     const size_t max_nodes = this->graph_max_nodes();
 
@@ -2285,8 +2365,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     llama_memory_context_ptr mctx;
 
+    const uint32_t eff_ubatch = (moe_cache && sched_reserved_ubatch > 0)
+        ? std::min(cparams.n_ubatch, sched_reserved_ubatch)
+        : cparams.n_ubatch;
+
     while (true) {
-        mctx = memory->init_batch(*balloc, cparams.n_ubatch, embd_all);
+        mctx = memory->init_batch(*balloc, eff_ubatch, embd_all);
         if (!mctx) {
             return -2;
         }
@@ -4482,6 +4566,15 @@ llama_context_params llama_context_default_params() {
         /*.type_v                      =*/ GGML_TYPE_F16,
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
+        /*.moe_cache_max_batch         =*/ 32,
+        /*.moe_cache_segment_size      =*/ 512ULL * 1024 * 1024,
+        /*.moe_cache_auto              =*/ false,
+        /*.vram_reserve_mib            =*/ 700,
+        /*.moe_cache_profile_load      =*/ nullptr,
+        /*.moe_cache_profile_save      =*/ nullptr,
+        /*.prefill_borrow              =*/ false,
+        /*.prefill_borrow_decode_ubatch=*/ 0,
+        /*.mtp_n_swa                   =*/ 0,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,
@@ -5229,4 +5322,201 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {
     return ctx->get_cparams().ctx_other;
+}
+
+int32_t llama_context::moe_cache_vram_resize(int64_t reserve_mib, int32_t device_idx, llama_moe_cache_vram_status * out_status) {
+    if (!moe_cache) {
+        return -1;
+    }
+    synchronize();
+    const int32_t rc = moe_cache->resize_vram(reserve_mib, device_idx, out_status);
+    if (rc == 0) {
+        // resizing the arena rebuilds every cache tensor in a new ggml_context (see
+        // llama_moe_cache::rebuild_device) - any graph result built before the resize now holds
+        // dangling tensors, and graph_compute() would happily reuse them (llm_graph_result::can_reuse
+        // does not know about the arena). same invalidation as graph_reserve() does when it resets the
+        // scheduler: drop the cached graphs first, so the next decode rebuilds them from the new arena
+        for (auto & res : gf_res_prev) {
+            res->reset();
+        }
+        gf_res_prev_active = nullptr;
+        gf_res_reserve->reset();
+
+        if (sched) {
+            ggml_backend_sched_reset(sched.get());
+        }
+    }
+    return rc;
+}
+
+bool llama_context::moe_cache_vram_get_status(llama_moe_cache_vram_status * out_status) const {
+    if (!moe_cache) {
+        return false;
+    }
+    return moe_cache->get_vram_status(out_status);
+}
+
+uint32_t llama_context::moe_cache_prefill_borrow_begin(
+        uint32_t want_ubatch, int64_t total_reserve_mib, int64_t floor_mib,
+        int64_t restore_reserve_mib, int32_t sync_warm_slots, llama_moe_cache_vram_status * out_status) {
+    if (!moe_cache || !cparams.prefill_borrow) {
+        return 0;
+    }
+    const uint32_t min_ub = cparams.prefill_borrow_decode_ubatch;
+    const uint32_t max_ub = std::min(cparams.n_ctx, cparams.n_ubatch);
+    uint32_t target_ub = std::clamp(want_ubatch, min_ub, max_ub);
+    if (target_ub <= sched_reserved_ubatch || target_ub <= min_ub) {
+        return 0;
+    }
+
+    synchronize();
+    for (auto & res : gf_res_prev) {
+        res->reset();
+    }
+    gf_res_prev_active = nullptr;
+    gf_res_reserve->reset();
+    sched.reset();
+
+    moe_cache->borrow_begin(total_reserve_mib, floor_mib, out_status);
+
+    // Verify actual free VRAM covers both the pp graph and runtime MMQ pool scratch (~640 MiB)
+    // before reserving; step target_ub down if floor_mib prevented freeing enough VRAM.
+    // Match the startup auto-sizer curve: qwen4exp needs ~850 + 0.90 MiB/tok (+640 MiB scratch).
+    const bool is_qwen4exp = model.arch == LLM_ARCH_QWEN4EXP;
+    auto pp_total_mib = [is_qwen4exp](uint32_t chunk) -> int64_t {
+        const size_t c = std::max<uint32_t>(chunk, 512u);
+        const size_t bytes = is_qwen4exp
+            ? (1490ULL * 1024ULL * 1024ULL + c * 1024ULL * 1024ULL * 90ULL / 100ULL)
+            : (1040ULL * 1024ULL * 1024ULL + c * 1024ULL * 1024ULL * 68ULL / 100ULL);
+        return (int64_t) ((bytes + 1048575ULL) / 1048576ULL);
+    };
+    llama_moe_cache_vram_status st_after = {};
+    if (moe_cache->get_vram_status(&st_after) && st_after.vram_free_bytes > 0) {
+        const int64_t free_mib = (int64_t) (st_after.vram_free_bytes / (1024ULL * 1024ULL));
+        while (target_ub > min_ub && pp_total_mib(target_ub) > free_mib) {
+            target_ub = std::max(min_ub, (target_ub > 2048u ? target_ub - 2048u : target_ub / 2u));
+        }
+    }
+
+    if (target_ub <= min_ub) {
+        LLAMA_LOG_WARN("%s: insufficient free VRAM after floor clamp, aborting borrow cleanly\n", __func__);
+        moe_cache_prefill_borrow_end(restore_reserve_mib, sync_warm_slots, out_status);
+        return 0;
+    }
+
+    while (true) {
+        sched_new({
+            /*.max_nodes  =*/ this->graph_max_nodes(),
+            /*.parallel   =*/ cparams.pipeline_parallel,
+            /*.op_offload =*/ cparams.op_offload,
+        });
+        llama_memory_context_ptr mctx_full = memory ? memory->init_full() : nullptr;
+        const uint32_t n_outputs_res = std::min(target_ub, cparams.n_outputs_max);
+        if (graph_reserve(target_ub, cparams.n_seq_max, n_outputs_res, mctx_full.get()) != nullptr) {
+            sched_reserved_ubatch = target_ub;
+            if (out_status) {
+                moe_cache->get_vram_status(out_status);
+            }
+            return target_ub;
+        }
+        if (target_ub <= min_ub) {
+            LLAMA_LOG_ERROR("%s: failed to reserve borrowed graph, restoring arena cleanly\n", __func__);
+            moe_cache_prefill_borrow_end(restore_reserve_mib, sync_warm_slots, out_status);
+            return 0;
+        }
+        target_ub = std::max(min_ub, target_ub / 2u);
+        LLAMA_LOG_WARN("%s: pp graph reserve failed, stepping borrowed chunk down to %u\n", __func__, target_ub);
+        sched.reset();
+    }
+}
+
+int32_t llama_context::moe_cache_prefill_borrow_end(int64_t restore_reserve_mib, int32_t sync_warm_slots, llama_moe_cache_vram_status * out_status) {
+    if (!moe_cache || !moe_cache->is_borrowed()) {
+        return 0;
+    }
+    synchronize();
+    for (auto & res : gf_res_prev) {
+        res->reset();
+    }
+    gf_res_prev_active = nullptr;
+    gf_res_reserve->reset();
+    sched.reset();
+
+    // Reserve the compact decode graph FIRST while the arena is still shrunk so ggml_gallocr
+    // holds its ~1 GiB CUDA compute buffer before borrow_end grows the arena into the remaining VRAM.
+    const uint32_t dec_ub = cparams.prefill_borrow_decode_ubatch;
+    sched_new({
+        /*.max_nodes  =*/ this->graph_max_nodes(),
+        /*.parallel   =*/ cparams.pipeline_parallel,
+        /*.op_offload =*/ cparams.op_offload,
+    });
+    llama_memory_context_ptr mctx_full = memory ? memory->init_full() : nullptr;
+    const uint32_t n_outputs_res = std::min(dec_ub, cparams.n_outputs_max);
+    if (graph_reserve(dec_ub, cparams.n_seq_max, n_outputs_res, mctx_full.get()) != nullptr) {
+        sched_reserved_ubatch = dec_ub;
+    } else {
+        LLAMA_LOG_ERROR("%s: failed to reserve decode graph (%u tok) before borrow_end\n", __func__, dec_ub);
+    }
+
+    // Grow the arena into the remaining free VRAM, then drop cached graph tensor pointers (keeping
+    // the allocated gallocr compute buffer) so the next decode binds fresh arena bank tensors.
+    const int32_t rc = moe_cache->borrow_end(restore_reserve_mib, sync_warm_slots, out_status);
+    for (auto & res : gf_res_prev) {
+        res->reset();
+    }
+    gf_res_prev_active = nullptr;
+    gf_res_reserve->reset();
+    if (sched) {
+        ggml_backend_sched_reset(sched.get());
+    }
+    return rc;
+}
+
+size_t llama_context::moe_cache_trickle_warm(size_t max_experts) {
+    return moe_cache ? moe_cache->trickle_warm(max_experts) : 0;
+}
+
+int32_t llama_moe_cache_vram_resize(
+        struct llama_context * ctx,
+        int64_t reserve_mib,
+        int32_t device_idx,
+        struct llama_moe_cache_vram_status * out_status) {
+    if (!ctx) {
+        return -1;
+    }
+    return ctx->moe_cache_vram_resize(reserve_mib, device_idx, out_status);
+}
+
+bool llama_moe_cache_vram_get_status(
+        const struct llama_context * ctx,
+        struct llama_moe_cache_vram_status * out_status) {
+    if (!ctx) {
+        return false;
+    }
+    return ctx->moe_cache_vram_get_status(out_status);
+}
+
+uint32_t llama_moe_cache_prefill_borrow_begin(
+        struct llama_context * ctx,
+        uint32_t want_ubatch,
+        int64_t total_reserve_mib,
+        int64_t floor_mib,
+        int64_t restore_reserve_mib,
+        int32_t sync_warm_slots,
+        struct llama_moe_cache_vram_status * out_status) {
+    return ctx ? ctx->moe_cache_prefill_borrow_begin(want_ubatch, total_reserve_mib, floor_mib, restore_reserve_mib, sync_warm_slots, out_status) : 0;
+}
+
+int32_t llama_moe_cache_prefill_borrow_end(
+        struct llama_context * ctx,
+        int64_t restore_reserve_mib,
+        int32_t sync_warm_slots,
+        struct llama_moe_cache_vram_status * out_status) {
+    return ctx ? ctx->moe_cache_prefill_borrow_end(restore_reserve_mib, sync_warm_slots, out_status) : -1;
+}
+
+size_t llama_moe_cache_trickle_warm(
+        struct llama_context * ctx,
+        size_t max_experts) {
+    return ctx ? ctx->moe_cache_trickle_warm(max_experts) : 0;
 }

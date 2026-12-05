@@ -1778,8 +1778,78 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.type_k = params.cache_type_k;
     cparams.type_v = params.cache_type_v;
 
-    cparams.moe_cache_size      = params.moe_cache_size;
-    cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+    cparams.moe_cache_size         = params.moe_cache_size;
+    cparams.moe_cache_cpu_share    = params.moe_cache_cpu_share;
+    cparams.moe_cache_max_batch    = params.moe_cache_max_batch;
+    cparams.moe_cache_segment_size = (size_t) std::max<int32_t>(64, params.vram_segment_mib) * 1024ULL * 1024ULL;
+    cparams.moe_cache_auto         = params.moe_cache_auto;
+    cparams.vram_reserve_mib       = params.vram_reserve_mib;
+    cparams.moe_cache_profile_load = params.moe_cache_profile_load.empty() ? nullptr : params.moe_cache_profile_load.c_str();
+    cparams.moe_cache_profile_save = params.moe_cache_profile_save.empty() ? nullptr : params.moe_cache_profile_save.c_str();
+    cparams.prefill_borrow         = params.prefill_borrow;
+    cparams.prefill_borrow_decode_ubatch = params.decode_ubatch > 0 ? (uint32_t) params.decode_ubatch : 0u;
+
+    // Auto prefill chunk sizing: scale n_ubatch (and n_batch) up to prefill_max_ubatch based on free GPU VRAM
+    if (params.prefill_auto_ubatch && !params.embedding) {
+        // measure only the devices this run offloads to. scanning every GPU / IGPU device counts
+        // unused iGPU shared memory as headroom (e.g. 32 GiB on an AM5 APU) and picks a tier the
+        // discrete GPU can never satisfy
+        std::vector<ggml_backend_dev_t> probe_devs = params.devices;
+
+        if (probe_devs.empty()) {
+            ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+
+            if (!dev) {
+                dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
+            }
+
+            if (dev) {
+                probe_devs.push_back(dev);
+            }
+        }
+
+        // each device in the run allocates its own pp graph, so the tightest one is the limit
+        size_t max_free_vram = 0;
+        bool   have_dev      = false;
+
+        for (auto dev : probe_devs) {
+            const auto dtype = ggml_backend_dev_type(dev);
+
+            if (dtype != GGML_BACKEND_DEVICE_TYPE_GPU && dtype != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                continue;
+            }
+
+            size_t free_b = 0, total_b = 0;
+            ggml_backend_dev_memory(dev, &free_b, &total_b);
+
+            max_free_vram = have_dev ? std::min(max_free_vram, free_b) : free_b;
+            have_dev      = true;
+        }
+        const int32_t cap = std::clamp<int32_t>(params.prefill_max_ubatch, 512, 32768);
+        int32_t picked = (int32_t) cparams.n_ubatch;
+        if (max_free_vram >= 20ULL * 1024 * 1024 * 1024) {
+            picked = std::min(cap, 16384);
+        } else if (max_free_vram >= 10ULL * 1024 * 1024 * 1024) {
+            picked = std::min(cap, 8192);
+        } else if (max_free_vram >= 4ULL * 1024 * 1024 * 1024) {
+            picked = std::min(cap, 4096);
+        } else if (max_free_vram >= 2ULL * 1024 * 1024 * 1024) {
+            picked = std::min(cap, 2048);
+        }
+        if (cparams.n_ctx > 0 && picked > (int32_t) cparams.n_ctx) {
+            picked = (int32_t) cparams.n_ctx;
+        }
+        if (picked > (int32_t) cparams.n_ubatch) {
+            cparams.n_ubatch = (uint32_t) picked;
+            if (cparams.n_batch < cparams.n_ubatch) {
+                cparams.n_batch = cparams.n_ubatch;
+            }
+            LOG_INF("%s: prefill-auto-ubatch selected n_ubatch = %u, n_batch = %u"
+                    " (free VRAM = %.2f GiB on %zu offload device(s), measured before weights land)\n",
+                    __func__, cparams.n_ubatch, cparams.n_batch, max_free_vram / (1024.0 * 1024.0 * 1024.0),
+                    probe_devs.size());
+        }
+    }
 
     return cparams;
 }
