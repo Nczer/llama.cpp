@@ -3283,19 +3283,36 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
 
     auto & st = lctx->copy_experts;
 
+    auto copy_strided_fallback = [&]() -> bool {
+        // Ashlar strided host tensor -> compact device copy fallback when node isn't MUL_MAT_ID
+        if (src->nb[2] != dst->nb[2] && src->ne[3] == 1 && ggml_are_same_shape(src, dst) &&
+            src->nb[0] == dst->nb[0] && src->nb[1] == dst->nb[1] && src->data != nullptr) {
+            const size_t src_stride = src->nb[2];
+            const size_t dst_stride = dst->nb[2];
+            for (int64_t e = 0; e < src->ne[2]; ++e) {
+                ggml_backend_tensor_set_async(backend, dst,
+                    (const uint8_t *) src->data + (size_t) e * src_stride,
+                    (size_t) e * dst_stride,
+                    dst_stride);
+            }
+            return true;
+        }
+        return false;
+    };
+
     // the ids must be computed before the split starts, so only the first node of the split is considered
     if (ggml_graph_n_nodes(graph) == 0) {
-        return false;
+        return copy_strided_fallback();
     }
     const ggml_tensor * node = ggml_graph_node(graph, 0);
     if (node->op != GGML_OP_MUL_MAT_ID || node->src[0] != dst) {
-        return false;
+        return copy_strided_fallback();
     }
 
     // Later loop passes can select different experts from the same device copy.
     // TODO: copy only the experts needed by each pass (see #32807 and #32809).
     if (lctx->model.arch == LLM_ARCH_INKLING2_LOOP) {
-        return false;
+        return copy_strided_fallback();
     }
 
     const ggml_tensor * ids = node->src[2];
@@ -3303,8 +3320,36 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         return true;
     }
 
-    const int64_t n_expert    = src->ne[2];
-    const size_t  expert_size = src->nb[2];
+    const int64_t n_expert        = src->ne[2];
+    const size_t  src_expert_size = src->nb[2];
+    const size_t  dst_expert_size = dst->nb[2];
+    const size_t  tight_size      = (size_t) dst->ne[1] * dst->nb[1];
+    const size_t  dst_nbytes      = ggml_nbytes(dst);
+    const bool    strided_experts = (src_expert_size != tight_size) || (dst_expert_size != tight_size);
+
+    auto upload_range = [&](int64_t from, int64_t count, size_t pad) {
+        if (count <= 0) {
+            return;
+        }
+        if (!strided_experts) {
+            const size_t offset = (size_t) from * dst_expert_size;
+            const size_t size   = std::min((size_t) count * dst_expert_size + pad, dst_nbytes - offset);
+            if (size > 0) {
+                ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
+            }
+        } else {
+            for (int64_t k = 0; k < count; ++k) {
+                const int64_t idx     = from + k;
+                const size_t  dst_off = (size_t) idx * dst_expert_size;
+                const size_t  src_off = (size_t) idx * src_expert_size;
+                const size_t  want    = tight_size + (k == count - 1 ? pad : 0);
+                const size_t  sz      = std::min(want, dst_nbytes - dst_off);
+                if (sz > 0) {
+                    ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + src_off, dst_off, sz);
+                }
+            }
+        }
+    };
 
     if (ids != st.ids || (int64_t) st.used.size() != n_expert) {
         st.ids_data.resize(ggml_nbytes(ids)/sizeof(int32_t));
@@ -3343,18 +3388,23 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                 continue;
             }
             if (next < e) {
-                ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
+                upload_range(next, e - next, 0);
             }
             e   += n;
             next = e;
         }
 
         // copy a bit extra to ensure there are no NaNs in the padding of the last expert, this is necessary for MMQ in the CUDA backend
-        const size_t offset  = next*expert_size;
-        const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
-        const size_t size    = (last + 1 - next)*expert_size + padding;
-        if (size > 0) {
-            ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
+        const size_t padding = last < n_expert - 1 ? std::min<size_t>(tight_size, 512) : 0;
+        if (next <= last) {
+            upload_range(next, last + 1 - next, padding);
+        } else if (padding > 0) {
+            const size_t offset  = (size_t) last * dst_expert_size + tight_size;
+            const size_t src_off = (size_t) last * src_expert_size + tight_size;
+            const size_t sz      = offset < dst_nbytes ? std::min(padding, dst_nbytes - offset) : 0;
+            if (sz > 0) {
+                ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + src_off, offset, sz);
+            }
         }
 
         first = last + 1;
@@ -5386,7 +5436,7 @@ uint32_t llama_context::moe_cache_prefill_borrow_begin(
     auto pp_total_mib = [is_qwen4exp](uint32_t chunk) -> int64_t {
         const size_t c = std::max<uint32_t>(chunk, 512u);
         const size_t bytes = is_qwen4exp
-            ? (1490ULL * 1024ULL * 1024ULL + c * 1024ULL * 1024ULL * 90ULL / 100ULL)
+            ? (1750ULL * 1024ULL * 1024ULL + c * 1024ULL * 1024ULL * 90ULL / 100ULL)
             : (1040ULL * 1024ULL * 1024ULL + c * 1024ULL * 1024ULL * 68ULL / 100ULL);
         return (int64_t) ((bytes + 1048575ULL) / 1048576ULL);
     };
