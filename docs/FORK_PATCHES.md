@@ -53,6 +53,8 @@
 - **Files:** `include/llama.h`, `src/llama-moe-cache.{h,cpp}`, `src/llama-context.{h,cpp}`, `tools/server/server-monitor.hpp`, `tools/server/server.cpp`, `tools/server/server-context.h`, `tools/server/server-context.cpp`, `tools/server/server-models.h`, `tools/server/server-models.cpp`, `ui/apps/chat/...`, `scripts/ui-assets.cmake`
 - **What it adds:** `GET /v1/vram`, `POST /v1/vram`, `GET /v1/status` (including sampled `experts_map` via `llama_moe_cache_sample_map()`), standalone Mountain Fuji `/monitor` dashboard with live hexagonal expert-residency/LRFU-heat honeycomb (including router mode), and **Monitor** shortcut in the WebUI sidebar.
 
-### H. Dense / Expert GGUF Splitter (`gguf-split`)
-- **Files:** `tools/gguf-split/gguf-split.cpp`
-- **What it adds:** `llama-gguf-split --split-dense-experts [--dense-expert-align N]`.
+### H. Dense / Expert GGUF Splitter (`gguf-split`) & Benchmark/Calibration Harness
+- **Files:** `tools/gguf-split/gguf-split.cpp`, `scripts/ashlar_bench.py`
+- **What it adds:**
+  - `llama-gguf-split --split-dense-experts [--dense-expert-align N]`.
+  - `scripts/ashlar_bench.py`: Reusable speed, speculative-acceptance, and greedy-parity harness (`--config`/`--preset`, `--url`, `--quick`, `--save`/`--compare`, and `--calibrate [spec|full]` to auto-tune speculative/borrow knobs and emit a `config.ini` snippet).
