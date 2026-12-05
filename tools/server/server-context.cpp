@@ -1070,7 +1070,7 @@ public:
     // note: video_params.ffmpeg_bin_dir points into params_base, which outlives this struct
     mtmd_helper_init_opt init_opt = mtmd_helper_init_opt_default();
 
-    // Strata-ported on-demand mmproj & elastic VRAM state
+    // On-demand mmproj & elastic VRAM state
     std::string          mmproj_path_saved;
     mtmd_context_params  mparams_saved           = mtmd_context_params_default();
     bool                 mmproj_loaded_on_gpu    = false;
@@ -4678,12 +4678,13 @@ private:
                     && llama_model_meta_val_str(model_tgt, "general.architecture", arch_buf, sizeof(arch_buf)) > 0
                     && std::strcmp(arch_buf, "qwen4exp") == 0;
                 const size_t pp_bytes = is_qwen4exp
-                    ? (1490ULL * 1024ULL * 1024ULL + (size_t) want_ub * 1024ULL * 1024ULL * 90ULL / 100ULL)
+                    ? (1750ULL * 1024ULL * 1024ULL + (size_t) want_ub * 1024ULL * 1024ULL * 90ULL / 100ULL)
                     : (1040ULL * 1024ULL * 1024ULL + (size_t) want_ub * 1024ULL * 1024ULL * 68ULL / 100ULL);
                 const int64_t pp_mib  = (int64_t) ((pp_bytes + 1048575ULL) / 1048576ULL);
                 const int64_t restore_res = active_vram_reserve_mib.load(std::memory_order_acquire)
                                           + mmproj_vram_held_mib.load(std::memory_order_acquire);
-                borrow_vram_reserve_mib.store(pp_mib, std::memory_order_release);
+                // Add 128 MiB headroom above pp_mib so segment-aligned rebuild_device reliably lands free_mib >= pp_mib
+                borrow_vram_reserve_mib.store(pp_mib + 128, std::memory_order_release);
                 llama_moe_cache_vram_status st = {};
                 const uint32_t got_ub = llama_moe_cache_prefill_borrow_begin(
                         ctx_tgt, want_ub, effective_vram_reserve_mib(), params_base.prefill_borrow_floor_mib,

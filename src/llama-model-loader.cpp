@@ -11,6 +11,9 @@
 #include <cinttypes>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <future>
 #include <regex>
 #include <unordered_set>
@@ -759,6 +762,106 @@ llama_model_loader::llama_model_loader(
         if (files.size() > 1) {
             LLAMA_LOG_INFO("%s: additional %zu GGUFs metadata loaded.\n", __func__, files.size() - 1);
         }
+
+        // Ashlar exclusive-blobs support: register strided [gate|up|down] MoE experts from model.experts.blobs
+        bool ashlar_exclusive = false;
+        get_key("ashlar.exclusive_blobs", ashlar_exclusive, false);
+        if (ashlar_exclusive) {
+            std::string blobs_rel  = "model.experts.blobs";
+            std::string layout_rel = "model.experts.layout";
+            get_key("ashlar.blobs_file",  blobs_rel,  false);
+            get_key("ashlar.layout_file", layout_rel, false);
+
+            const std::filesystem::path base_dir = std::filesystem::path(fname).parent_path();
+            const std::string blobs_path  = (base_dir / blobs_rel).string();
+            const std::string layout_path = (base_dir / layout_rel).string();
+
+            std::ifstream fl(layout_path);
+            if (!fl) {
+                throw std::runtime_error(format("%s: failed to open Ashlar layout '%s'", __func__, layout_path.c_str()));
+            }
+
+            std::string header;
+            if (!std::getline(fl, header) || header.rfind("# ashlar experts v1:", 0) != 0) {
+                throw std::runtime_error(format("%s: unsupported Ashlar layout header in '%s'", __func__, layout_path.c_str()));
+            }
+            int64_t n_expert_blob = 0;
+            {
+                const size_t pos = header.find("n_expert=");
+                if (pos != std::string::npos) {
+                    n_expert_blob = std::stoll(header.substr(pos + 9));
+                }
+            }
+            if (n_expert_blob <= 0) {
+                throw std::runtime_error(format("%s: invalid n_expert in '%s'", __func__, layout_path.c_str()));
+            }
+
+            struct ashlar_proj_rec {
+                std::string name;
+                int32_t     type_id;
+                int64_t     ne0;
+                int64_t     ne1;
+                size_t      layer_offs;
+                size_t      sub_offs;
+                size_t      blob_bytes;
+                size_t      proj_bytes;
+            };
+            std::vector<ashlar_proj_rec> recs;
+            std::string line;
+            while (std::getline(fl, line)) {
+                if (line.empty() || line[0] == '#') {
+                    continue;
+                }
+                std::istringstream iss(line);
+                int32_t il = 0, n_projs = 0;
+                size_t blob_bytes = 0, layer_offs = 0;
+                if (!(iss >> il >> blob_bytes >> layer_offs >> n_projs)) {
+                    throw std::runtime_error(format("%s: malformed Ashlar layout line in '%s'", __func__, layout_path.c_str()));
+                }
+                for (int32_t p = 0; p < n_projs; ++p) {
+                    ashlar_proj_rec rec;
+                    rec.layer_offs = layer_offs;
+                    rec.blob_bytes = blob_bytes;
+                    if (!(iss >> rec.name >> rec.type_id >> rec.ne0 >> rec.ne1 >> rec.sub_offs >> rec.proj_bytes)) {
+                        throw std::runtime_error(format("%s: malformed Ashlar projection entry in '%s'", __func__, layout_path.c_str()));
+                    }
+                    recs.push_back(std::move(rec));
+                }
+            }
+
+            files.emplace_back(new llama_file(blobs_path.c_str(), "rb", use_direct_io));
+            const uint16_t blob_file_idx = (uint16_t) (files.size() - 1);
+            ashlar_blob_file_idx = (int32_t) blob_file_idx;
+
+            ggml_init_params ashlar_ctx_params = {
+                /*.mem_size   =*/ (recs.size() + 1) * ggml_tensor_overhead(),
+                /*.mem_buffer =*/ nullptr,
+                /*.no_alloc   =*/ true,
+            };
+            ggml_context * ashlar_ctx = ggml_init(ashlar_ctx_params);
+            if (!ashlar_ctx) {
+                throw std::runtime_error(format("%s: failed to create Ashlar metadata context", __func__));
+            }
+            contexts.emplace_back(ashlar_ctx);
+
+            for (const auto & rec : recs) {
+                if (weights_map.find(rec.name) != weights_map.end()) {
+                    throw std::runtime_error(format("%s: Ashlar tensor '%s' duplicates a GGUF tensor", __func__, rec.name.c_str()));
+                }
+                // Keep metadata tensor compact so n_bytes/size_data reflect true per-projection bytes;
+                // load_all_data() applies strided nb[2] = blob_bytes on mmap-backed host tensors.
+                ggml_tensor * cur = ggml_new_tensor_3d(ashlar_ctx, (ggml_type) rec.type_id, rec.ne0, rec.ne1, n_expert_blob);
+                ggml_set_name(cur, rec.name.c_str());
+
+                weights_map.emplace(rec.name, llama_tensor_weight(
+                    files.back().get(), blob_file_idx, rec.layer_offs, rec.sub_offs, rec.blob_bytes, rec.proj_bytes, cur));
+                n_tensors++;
+                n_elements += ggml_nelements(cur);
+                n_bytes    += ggml_nbytes(cur);
+            }
+            LLAMA_LOG_INFO("%s: loaded Ashlar exclusive blobs '%s' (%zu tensors, n_expert = %lld, %.2f GiB)\n",
+                __func__, blobs_path.c_str(), recs.size(), (long long) n_expert_blob, files.back()->size() / 1073741824.0);
+        }
     } else if (file != nullptr) {
         struct ggml_context * ctx = NULL;
         struct gguf_init_params params = {
@@ -1440,6 +1543,16 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             n_tensors_moved++;
         }
 
+        if (use_mmap && buft != nullptr) {
+            const auto * aw = get_weight(t_meta->name);
+            if (aw && aw->ashlar_blob_bytes > 0 && ggml_backend_buft_is_host(buft)) {
+                auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+                if (cpu_dev) {
+                    buft = ggml_backend_dev_buffer_type(cpu_dev);
+                }
+            }
+        }
+
         if (is_matmul_weight) {
             matmul_weight_bufts[tn.str()] = buft;
         }
@@ -1609,8 +1722,9 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
 
             const size_t prefetch_size = prefetch && use_mmap ? -1 : 0;
 
+            const bool writable_private = (int32_t) idx == ashlar_blob_file_idx;
             std::unique_ptr<llama_mmap> mapping = std::make_unique<llama_mmap>(file.get(), prefetch_size, is_numa,
-                    lazy.for_file(idx));
+                    lazy.for_file(idx), writable_private);
             mmaps_used.emplace_back(mapping->size(), 0);
             if (mlock_mmaps) {
                 std::unique_ptr<llama_mlock> mlock_mmap(new llama_mlock());
@@ -1683,7 +1797,7 @@ std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_r
             continue;
         }
         own.insert(weight);
-        own_ranges.push_back({ weight->offs, weight->offs + ggml_nbytes(tensor) });
+        own_ranges.push_back({ weight->file_span_start(), weight->file_span_end() });
     }
 
     for (const auto & it : ctx_map) {
@@ -1693,10 +1807,10 @@ std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_r
 
         for (ggml_tensor * tensor = ggml_get_first_tensor(it.second.get()); tensor; tensor = ggml_get_next_tensor(it.second.get(), tensor)) {
             const auto * weight = get_weight(ggml_get_name(tensor));
-            if (!weight || weight->idx != idx || own.count(weight)) {
+            if (!weight || weight->idx != idx || own.count(weight) || weight->ashlar_blob_bytes > 0) {
                 continue;
             }
-            other.push_back({ weight->offs, weight->offs + ggml_nbytes(tensor) });
+            other.push_back({ weight->file_span_start(), weight->file_span_end() });
         }
     }
 
@@ -1704,7 +1818,7 @@ std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_r
 }
 
 void llama_model_loader::unmap_weight(const llama_tensor_weight & w) const {
-    if (!use_mmap) { return; }
+    if (!use_mmap || w.ashlar_blob_bytes > 0) { return; }
     mappings.at(w.idx)->unmap_fragment(w.offs, w.offs + ggml_nbytes(w.tensor));
 }
 
@@ -1885,42 +1999,97 @@ bool llama_model_loader::load_all_data(
             const auto & mapping = mappings.at(weight->idx);
             uint8_t * data = (uint8_t *) mapping->addr() + weight->offs;
 
+            const size_t span_start = weight->file_span_start();
+            const size_t span_end   = weight->file_span_end();
+            const uint8_t * span_ptr = (uint8_t *) mapping->addr() + span_start;
+            const size_t    span_len = span_end - span_start;
+
             // the tensors of a file can be spread across several buffers - find the one containing this tensor's data
             ggml_backend_buffer_t buf_mmap = nullptr;
             for (const auto & buf : bufs) {
                 const uint8_t * base = (const uint8_t *) ggml_backend_buffer_get_base(buf);
-                if (base && base <= data && data + n_size <= base + ggml_backend_buffer_get_size(buf)) {
+                if (base && base <= span_ptr && span_ptr + span_len <= base + ggml_backend_buffer_get_size(buf)) {
                     buf_mmap = buf;
                     break;
                 }
             }
 
             if (check_tensors) {
-                validation_result.emplace_back(std::async(std::launch::async, [cur, data, n_size] {
-                    return std::make_pair(cur, ggml_validate_row_data(cur->type, data, n_size));
-                }));
+                if (weight->ashlar_blob_bytes > 0) {
+                    const size_t blob_b = weight->ashlar_blob_bytes;
+                    const size_t proj_b = weight->ashlar_proj_bytes;
+                    const int64_t n_exp = cur->ne[2];
+                    validation_result.emplace_back(std::async(std::launch::async, [cur, data, blob_b, proj_b, n_exp] {
+                        for (int64_t e = 0; e < n_exp; ++e) {
+                            if (!ggml_validate_row_data(cur->type, data + (size_t) e * blob_b, proj_b)) {
+                                return std::make_pair(cur, false);
+                            }
+                        }
+                        return std::make_pair(cur, true);
+                    }));
+                } else {
+                    validation_result.emplace_back(std::async(std::launch::async, [cur, data, n_size] {
+                        return std::make_pair(cur, ggml_validate_row_data(cur->type, data, n_size));
+                    }));
+                }
             }
 
             GGML_ASSERT(buf_mmap || cur->data); // either we have a buffer to allocate the tensor in, or it is already allocated
             if (buf_mmap && cur->data == nullptr) {
                 ggml_backend_tensor_alloc(buf_mmap, cur, data);
+                if (weight->ashlar_blob_bytes > 0) {
+                    // Restore strided expert layout pointing directly into mmap'd Ashlar blob
+                    cur->nb[2] = weight->ashlar_blob_bytes;
+                    cur->nb[3] = cur->nb[2] * cur->ne[2];
+                }
 
                 // locking a lazy tensor would fault all of it in, which is what lazy avoids
                 if (lmlocks && !lazy.has(cur)) {
                     const auto & lmlock = lmlocks->at(weight->idx);
-                    lmlock->grow_to(weight->offs + n_size);
+                    lmlock->grow_to(span_end);
                 }
 
                 auto & mmap_used = mmaps_used[weight->idx];
-                mmap_used.first  = std::min(mmap_used.first,  weight->offs);
-                mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
+                mmap_used.first  = std::min(mmap_used.first,  span_start);
+                mmap_used.second = std::max(mmap_used.second, span_end);
+            } else if (weight->ashlar_blob_bytes > 0) {
+                // Non-mmap target buffer (e.g. direct GPU offload or CPU_REPACK): de-interleave into compact buffer then set once
+                const size_t blob_b = weight->ashlar_blob_bytes;
+                const size_t proj_b = weight->ashlar_proj_bytes;
+                std::vector<uint8_t> tmp(n_size);
+                for (int64_t e = 0; e < cur->ne[2]; ++e) {
+                    std::memcpy(tmp.data() + (size_t) e * cur->nb[2], data + (size_t) e * blob_b, proj_b);
+                }
+                ggml_backend_tensor_set(cur, tmp.data(), 0, n_size);
             } else {
                 ggml_backend_tensor_set(cur, data, 0, n_size);
             }
         } else {
             const auto & file = files.at(weight->idx);
 
-            if (ggml_backend_buffer_is_host(cur->buffer)) {
+            if (weight->ashlar_blob_bytes > 0) {
+                const size_t blob_b = weight->ashlar_blob_bytes;
+                const size_t proj_b = weight->ashlar_proj_bytes;
+                if (ggml_backend_buffer_is_host(cur->buffer)) {
+                    uint8_t * dst_p = (uint8_t *) cur->data;
+                    for (int64_t e = 0; e < cur->ne[2]; ++e) {
+                        file->seek(weight->offs + (size_t) e * blob_b, SEEK_SET);
+                        file->read_raw(dst_p + (size_t) e * cur->nb[2], proj_b);
+                    }
+                    if (check_tensors) {
+                        validation_result.emplace_back(std::async(std::launch::async, [cur, n_size] {
+                            return std::make_pair(cur, ggml_validate_row_data(cur->type, cur->data, n_size));
+                        }));
+                    }
+                } else {
+                    std::vector<uint8_t> tmp(n_size);
+                    for (int64_t e = 0; e < cur->ne[2]; ++e) {
+                        file->seek(weight->offs + (size_t) e * blob_b, SEEK_SET);
+                        file->read_raw(tmp.data() + (size_t) e * cur->nb[2], proj_b);
+                    }
+                    ggml_backend_tensor_set(cur, tmp.data(), 0, n_size);
+                }
+            } else if (ggml_backend_buffer_is_host(cur->buffer)) {
                 file->seek(weight->offs, SEEK_SET);
                 file->read_raw(cur->data, n_size);
                 if (check_tensors) {
