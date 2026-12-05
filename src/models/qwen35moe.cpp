@@ -718,6 +718,8 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
     GGML_ASSERT(head_w && "QWEN35MOE MTP: missing LM head (nextn.shared_head_head or model.output)");
     if (model.d2t) {
         GGML_ASSERT(head_w->ne[1] == model.d2t->ne[0] && "QWEN MTP: selected LM head output dimension must match d2t draft vocabulary size");
+    } else if (!samplers.empty() && cparams.mtp_draft_vocab > 0 && cparams.mtp_draft_vocab < head_w->ne[1]) {
+        head_w = ggml_view_2d(ctx0, head_w, head_w->ne[0], cparams.mtp_draft_vocab, head_w->nb[1], 0);
     }
     cur = build_lora_mm(head_w, cur);
     cb(cur, "result_output", -1);
