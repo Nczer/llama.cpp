@@ -2597,6 +2597,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "lazy-load mmproj on the first multimodal request and unload after idle timeout (default: disabled)",
         [](common_params & params) {
             params.mmproj_on_demand = true;
+            if (!params.vram_elastic_set) {
+                params.vram_elastic = true;
+            }
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MMPROJ_ON_DEMAND"));
     add_opt(common_arg(
@@ -2794,6 +2797,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             if (value == "auto") {
                 params.moe_cache_auto = true;
                 params.moe_cache_size = 0;
+                if (!params.vram_elastic_set) {
+                    params.vram_elastic = true;
+                }
                 return;
             }
             const int v = std::stoi(value);
@@ -2861,11 +2867,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_MOE_CACHE_MAX_BATCH"));
     add_opt(common_arg(
         {"--vram-elastic"},
-        "enable runtime elastic VRAM shrink/grow (POST /v1/vram) for the MoE expert cache (default: disabled)",
+        "enable runtime elastic VRAM shrink/grow (POST /v1/vram) for the MoE expert cache (auto-enabled by --moe-cache-mib auto, --prefill-borrow, or --mmproj-on-demand)",
         [](common_params & params) {
-            params.vram_elastic = true;
+            params.vram_elastic     = true;
+            params.vram_elastic_set = true;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_VRAM_ELASTIC"));
+    add_opt(common_arg(
+        {"--no-vram-elastic"},
+        "disable runtime elastic VRAM resize even when --moe-cache-mib auto / --prefill-borrow / --mmproj-on-demand is set",
+        [](common_params & params) {
+            params.vram_elastic     = false;
+            params.vram_elastic_set = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--vram-segment-mib"}, "N",
         string_format("elastic VRAM resize granularity in MiB, minimum 64 (default: %d)", params.vram_segment_mib),
@@ -2895,7 +2910,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_PREFILL_MAX_UBATCH"));
     add_opt(common_arg(
         {"--decode-ubatch"}, "N",
-        "cap the startup/decode compute graph ubatch size to hand freed VRAM to --moe-cache-mib auto (usable standalone or with --prefill-borrow; default: n_ubatch, or 512 with --prefill-borrow)",
+        "cap the startup/decode compute graph ubatch size to hand freed VRAM to --moe-cache-mib auto (usable standalone or with --prefill-borrow; default: n_ubatch, or 1024 with --prefill-borrow)",
         [](common_params & params, int value) {
             if (value < 64) {
                 throw std::invalid_argument("--decode-ubatch must be >= 64");
@@ -2908,6 +2923,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "server-coordinated MoE cache borrowing for long prompts, restoring with bounded sync warm + async trickle-fill for decode (default: disabled)",
         [](common_params & params) {
             params.prefill_borrow = true;
+            if (!params.vram_elastic_set) {
+                params.vram_elastic = true;
+            }
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_PREFILL_BORROW"));
     add_opt(common_arg(
