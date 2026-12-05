@@ -3816,6 +3816,8 @@ private:
                     const auto sys = server_monitor::collect_sys_telemetry();
                     llama_moe_cache_vram_status vram_st = {};
                     const bool vram_ok = llama_moe_cache_vram_get_status(ctx_tgt, &vram_st);
+                    llama_moe_cache_expert_map exp_map = {};
+                    const bool exp_map_ok = llama_moe_cache_sample_map(ctx_tgt, 480, &exp_map);
 
                     int32_t slots_processing = 0;
                     const server_slot * active_slot = nullptr;
@@ -3933,6 +3935,27 @@ private:
                         ? *params_base.model_alias.begin()
                         : params_base.model.get_name();
 
+                    json exp_map_json = nullptr;
+                    if (exp_map_ok && exp_map.n_sampled > 0) {
+                        json tier_arr = json::array();
+                        json heat_arr = json::array();
+                        json miss_arr = json::array();
+                        for (uint32_t i = 0; i < exp_map.n_sampled; ++i) {
+                            tier_arr.push_back(exp_map.tier[i]);
+                            heat_arr.push_back(exp_map.heat[i]);
+                            miss_arr.push_back(exp_map.miss[i]);
+                        }
+                        exp_map_json = json {
+                            {"total",   exp_map.n_total},
+                            {"vram",    exp_map.n_vram},
+                            {"ram",     exp_map.n_ram},
+                            {"sampled", exp_map.n_sampled},
+                            {"tier",    std::move(tier_arr)},
+                            {"heat",    std::move(heat_arr)},
+                            {"miss",    std::move(miss_arr)},
+                        };
+                    }
+
                     res->payload = json {
                         {"status", "ok"},
                         {"model", {
@@ -4013,6 +4036,7 @@ private:
                             {"total",      (int32_t) slots.size()},
                         }},
                         {"requests", reqs_json},
+                        {"experts_map", exp_map_json},
                     };
                     queue_results.send(std::move(res));
                 } break;

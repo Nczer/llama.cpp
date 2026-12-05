@@ -375,6 +375,8 @@ static constexpr const char * SERVER_MONITOR_HTML = R"HTML(<!doctype html>
   --st-info: #4d5f74;    --st-info-tint: #ebeef2;   --st-info-text: #42536a;
   --st-warn: #6f5a37;    --st-warn-tint: #f2efe8;   --st-warn-text: #5d4b2d;
   --st-danger: #7d5456;  --st-danger-tint: #f2ecec; --st-danger-text: #6b4749;
+  --st-ember: #c45a23;
+  --st-hex-ram: #b8bfc8;
   --st-sh-card: 0 1px 2px rgba(0,0,0,.05), 0 1px 1px rgba(0,0,0,.04);
   color-scheme: light;
 }
@@ -397,6 +399,8 @@ static constexpr const char * SERVER_MONITOR_HTML = R"HTML(<!doctype html>
   --st-info: #a5b4cb;    --st-info-tint: rgba(165,180,203,.14);   --st-info-text: #b5c2d4;
   --st-warn: #c6a679;    --st-warn-tint: rgba(198,166,121,.14);   --st-warn-text: #ceb188;
   --st-danger: #ac8a8c;  --st-danger-tint: rgba(172,138,140,.14); --st-danger-text: #c49ea0;
+  --st-ember: #f07b3f;
+  --st-hex-ram: #49525c;
   --st-sh-card: 0 1px 2px rgba(0,0,0,.4);
   color-scheme: dark;
 }
@@ -564,11 +568,32 @@ a:hover { text-decoration: underline; }
 .model-card__facts .mf-v { text-align: right; font-variant-numeric: tabular-nums; color: var(--st-ink-soft); }
 .model-card__facts .mf-k--wide { grid-column: 1 / -1; }
 
-/* Monitor row: Context gauge + Recent requests */
+/* Monitor row: Context gauge + Expert honeycomb */
 .monitor-row {
-  display: grid; grid-template-columns: minmax(min(280px, 100%), 1fr) minmax(0, 2.35fr);
+  display: grid; grid-template-columns: minmax(min(280px, 100%), 1fr) minmax(0, 1.9fr);
   gap: var(--st-s-4);
 }
+.exp-card { display: flex; flex-direction: column; gap: var(--st-s-3); min-width: 0; }
+.exp-head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--st-s-3); flex-wrap: wrap; }
+.exp-leg { display: flex; align-items: center; gap: var(--st-s-4); flex-wrap: wrap; font-size: var(--st-fs-sm); font-variant-numeric: tabular-nums; }
+.exp-leg > span { display: inline-flex; align-items: center; gap: 7px; color: var(--st-ink-muted); }
+.exp-leg b { color: var(--st-ink); font-weight: var(--st-fw-bold); }
+.exp-swatch { width: 10px; height: 10px; border-radius: 2px; background: var(--sw); display: inline-block; flex: none; }
+.exp-map { position: relative; flex: 1; min-height: 220px; width: 100%; }
+.exp-map svg { position: absolute; inset: 0; display: block; }
+.exp-map polygon { fill-opacity: .32; stroke: transparent; stroke-width: 1.3; }
+.exp-map.eased polygon { transition: fill .55s ease, fill-opacity .85s ease, stroke .35s ease; }
+.exp-map polygon.flat { fill-opacity: .84; }
+.exp-map polygon.t0 { fill: var(--st-accent); }
+.exp-map polygon.t1 { fill: var(--st-hex-ram); }
+.exp-map polygon.t2 { fill: var(--st-warn); }
+.exp-map polygon.miss { stroke: var(--st-ember); }
+.exp-map polygon.off { fill: none; stroke: var(--st-line); stroke-width: .9; fill-opacity: 1; }
+.exp-foot {
+  display: flex; justify-content: space-between; gap: var(--st-s-3); flex-wrap: wrap;
+  font-size: var(--st-fs-xs); color: var(--st-ink-muted); font-variant-numeric: tabular-nums;
+}
+.exp-foot i { font-style: normal; color: var(--st-ember); font-weight: var(--st-fw-medium); }
 .ctx-card { display: flex; flex-direction: column; gap: var(--st-s-2); }
 .ctx-gauge {
   position: relative; width: 150px; max-width: 100%; aspect-ratio: 1;
@@ -691,7 +716,7 @@ a:hover { text-decoration: underline; }
   <!-- 8-card Metrics Grid -->
   <section class="metrics" id="metrics"></section>
 
-  <!-- Context Fill + Recent Requests -->
+  <!-- Context Fill + Expert Honeycomb -->
   <section class="monitor-row">
     <div class="st-card ctx-card">
       <span class="card-title">Context fill</span>
@@ -730,32 +755,42 @@ a:hover { text-decoration: underline; }
       <div class="bar-row"><span>Multimodal (mmproj)</span><span class="muted" id="mm-text">&ndash;</span></div>
     </div>
 
-    <div class="st-card req-card">
-      <div class="req-head">
-        <span class="card-title">Recent requests</span>
-        <button class="st-btn st-btn--secondary" id="req-all" type="button" hidden>Show all</button>
+    <div class="st-card exp-card">
+      <div class="exp-head">
+        <span class="card-title" id="exp-title">Experts</span>
+        <div class="exp-leg" id="exp-leg"></div>
       </div>
-      <div class="table-wrap" id="req-wrap">
-        <table class="st-table">
-          <thead>
-            <tr>
-              <th>Time</th>
-              <th>Status</th>
-              <th class="num">Prompt</th>
-              <th class="num">Reused</th>
-              <th class="num">Output</th>
-              <th class="num" title="New prompt tokens per second, excluding reused KV cache tokens">Prefill t/s</th>
-              <th class="num">Decode t/s</th>
-              <th class="num" id="req-hit" title="Share of routed decode experts already resident in VRAM">VRAM hit</th>
-              <th class="num" id="req-spec" title="Speculative decoding draft acceptance rate">Spec</th>
-              <th class="num">Duration</th>
-            </tr>
-          </thead>
-          <tbody id="req-body"><tr><td colspan="10" class="muted">No requests yet</td></tr></tbody>
-        </table>
-      </div>
-      <p class="muted req-totals" id="req-totals"></p>
+      <div class="exp-map" id="exp-map"></div>
+      <div class="exp-foot" id="exp-foot"><span>Waiting for telemetry&hellip;</span></div>
     </div>
+  </section>
+
+  <!-- Recent Requests -->
+  <section class="st-card req-card">
+    <div class="req-head">
+      <span class="card-title">Recent requests</span>
+      <button class="st-btn st-btn--secondary" id="req-all" type="button" hidden>Show all</button>
+    </div>
+    <div class="table-wrap" id="req-wrap">
+      <table class="st-table">
+        <thead>
+          <tr>
+            <th>Time</th>
+            <th>Status</th>
+            <th class="num">Prompt</th>
+            <th class="num">Reused</th>
+            <th class="num">Output</th>
+            <th class="num" title="New prompt tokens per second, excluding reused KV cache tokens">Prefill t/s</th>
+            <th class="num">Decode t/s</th>
+            <th class="num" id="req-hit" title="Share of routed decode experts already resident in VRAM">VRAM hit</th>
+            <th class="num" id="req-spec" title="Speculative decoding draft acceptance rate">Spec</th>
+            <th class="num">Duration</th>
+          </tr>
+        </thead>
+        <tbody id="req-body"><tr><td colspan="10" class="muted">No requests yet</td></tr></tbody>
+      </table>
+    </div>
+    <p class="muted req-totals" id="req-totals"></p>
   </section>
 
   <!-- Elastic VRAM + GPUs -->
@@ -862,6 +897,123 @@ const MAX_PTS = 90;
 const hist = { speed: [], prefill: [], gpu: [], vram: [], temp: [], power: [], pcie: [], cpu: [] };
 let hwStats = { key: '', tempSum: 0, tempN: 0, tempMax: 0, pwrSum: 0, pwrN: 0, pwrMax: 0 };
 let reqShowAll = false;
+let lastStatus = null;
+let hexMapKey = '';
+
+function hexLayout(N, W, H, g = 2.2) {
+  let best = null;
+  for (let c = 8; c <= 64; c++) {
+    const w = W / (c + 0.5) - g;
+    const r = Math.ceil(N / c);
+    const h = w * 1.1547;
+    const need = r * (h * 0.75 + g * 0.87) + h * 0.25;
+    if (w > 4 && need <= H && (!best || w > best.w)) best = { c, r, w, h };
+  }
+  return best || { c: 30, r: Math.ceil(N / 30), w: 9, h: 10.4 };
+}
+
+function buildHexMap(N) {
+  const el = $('exp-map');
+  if (!el) return false;
+  const W = el.clientWidth, H = el.clientHeight;
+  if (!W || !H) return false;
+  const key = `${N}|${W}x${H}`;
+  if (key === hexMapKey) return true;
+  hexMapKey = key;
+  const { c, r, w, h } = hexLayout(N, W, H), g = 2.2;
+  const sx = w + g, sy = h * 0.75 + g * 0.87;
+  const usedW = c * sx + sx * 0.5 - g, usedH = r * sy + h * 0.25;
+  const ox = (W - usedW) * 0.5, oy = (H - usedH) * 0.5;
+  const pts = (cx, cy) => [0, 1, 2, 3, 4, 5].map((k) => {
+    const a = (Math.PI / 3) * k - Math.PI / 2;
+    return `${(cx + Math.cos(a) * h * 0.5).toFixed(1)},${(cy + Math.sin(a) * h * 0.5).toFixed(1)}`;
+  }).join(' ');
+  let polys = '';
+  for (let i = 0; i < N; i++) {
+    const row = Math.floor(i / c), col = i % c;
+    polys += `<polygon points="${pts(ox + w * 0.5 + col * sx + (row % 2 ? sx * 0.5 : 0), oy + h * 0.5 + row * sy)}"/>`;
+  }
+  el.classList.remove('eased');
+  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" aria-hidden="true">${polys}</svg>`;
+  requestAnimationFrame(() => requestAnimationFrame(() => el.classList.add('eased')));
+  return true;
+}
+
+function paintHexMap(cls, op) {
+  if (!buildHexMap(cls.length)) return;
+  const polys = $('exp-map').querySelectorAll('polygon');
+  for (let i = 0; i < polys.length; i++) {
+    const p = polys[i];
+    if (p.getAttribute('class') !== cls[i]) p.setAttribute('class', cls[i]);
+    if (p.style.fillOpacity !== op[i]) p.style.fillOpacity = op[i];
+  }
+}
+
+function renderExperts(d) {
+  const em   = d && d.experts_map;
+  const vram = (d && d.vram) || {};
+  const leg  = $('exp-leg');
+  const foot = $('exp-foot');
+  const mapEl = $('exp-map');
+
+  if (d && d.status === 'unloaded') {
+    $('exp-title').textContent = 'Experts';
+    leg.innerHTML = '';
+    foot.innerHTML = '<span>No model loaded</span>';
+    const cls = Array(240).fill('off');
+    paintHexMap(cls, cls.map(() => ''));
+    mapEl.title = 'Load a model to inspect live expert cache residency.';
+    return;
+  }
+
+  if (em && Array.isArray(em.tier) && em.tier.length > 0) {
+    $('exp-title').textContent = 'Experts';
+    const tot = em.total || em.tier.length;
+    const vramPct = tot > 0 ? (100 * (em.vram || 0)) / tot : 0;
+    const ramPct  = tot > 0 ? (100 * (em.ram  || 0)) / tot : 0;
+    const hitPct  = vram.hit_rate != null ? (100 * vram.hit_rate) : null;
+    leg.innerHTML =
+      `<span><i class="exp-swatch" style="--sw:var(--st-accent)"></i>VRAM <b>${vramPct.toFixed(1)}%</b></span>` +
+      `<span><i class="exp-swatch" style="--sw:var(--st-hex-ram)"></i>RAM <b>${ramPct.toFixed(1)}%</b></span>` +
+      (hitPct != null ? `<span>Decode hit <b>${hitPct.toFixed(1)}%</b></span>` : '');
+    const cls = em.tier.map((t, i) => `t${t <= 2 ? t : 1}${em.miss && em.miss[i] ? ' miss' : ''}`);
+    const op  = em.tier.map((t, i) => {
+      const h = (em.heat && em.heat[i]) || 0;
+      if (t === 0) return (0.28 + 0.70 * (h / 15)).toFixed(2);
+      return (0.24 + 0.56 * (h / 15)).toFixed(2);
+    });
+    paintHexMap(cls, op);
+    const missCount = em.miss ? em.miss.reduce((a, b) => a + (b ? 1 : 0), 0) : 0;
+    foot.innerHTML =
+      `<span>${fmt(em.sampled)} of ${fmt(tot)} experts sampled (${fmt(em.vram)} in VRAM)</span>` +
+      `<span>Bright: hot (LRFU) &middot; <i>Outline</i>: recent PCIe upload${missCount ? ` (${missCount})` : ''}</span>`;
+    mapEl.title = `Each hexagon is one sampled expert (${fmt(em.sampled)} of ${fmt(tot)}). Teal: resident in VRAM. Slate: in host RAM. Brightness: LRFU heat. Ember outline: recently fetched from RAM over PCIe.`;
+    return;
+  }
+
+  // Dense model or MoE model fully resident on GPU (no MoE cache active)
+  $('exp-title').textContent = vram.active ? 'Experts' : 'Model residency';
+  const N = 240;
+  const gpus = (d && d.gpus) || [];
+  const gpuUsed = gpus.reduce((a, g) => a + (g.vram_used_bytes || 0), 0);
+  if (gpuUsed > 0) {
+    leg.innerHTML = `<span><i class="exp-swatch" style="--sw:var(--st-accent)"></i>GPU VRAM <b>100%</b></span>`;
+    const cls = Array(N).fill('t0 flat');
+    paintHexMap(cls, cls.map(() => ''));
+    foot.innerHTML = `<span>All active layers resident on GPU (${gb(gpuUsed)} GB VRAM)</span><span>No host expert cache needed</span>`;
+    mapEl.title = 'All weights resident in GPU VRAM.';
+  } else {
+    leg.innerHTML = '';
+    const cls = Array(N).fill('off');
+    paintHexMap(cls, cls.map(() => ''));
+    foot.innerHTML = '<span>No MoE cache active</span>';
+    mapEl.title = '';
+  }
+}
+
+if (typeof ResizeObserver !== 'undefined') {
+  new ResizeObserver(() => { hexMapKey = ''; if (lastStatus) renderExperts(lastStatus); }).observe($('exp-map'));
+}
 
 function pushHist(k, v) {
   const a = hist[k];
@@ -1118,8 +1270,10 @@ async function poll() {
     pushHist('cpu', cpuPct);
     drawSpark('sp-cpu', hist.cpu, 100);
 
-    // Context fill + bars
+    // Context fill + Expert honeycomb + bars
+    lastStatus = d;
     renderContext(live, model);
+    renderExperts(d);
 
     const cacheBytes = (vram.expert_cache_mib || 0) * 1048576;
     $('slots-text').textContent = vram.active

@@ -48,8 +48,8 @@
 - **What it adds:** `--mmproj-on-demand`, `--mmproj-idle-timeout SECONDS`, `--mmproj-vram-reserve MIB`. Lazy-loads GPU `mmproj` on first multimodal request across `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/infill`, and `/tokenize` / `count_tokens`, shrinking the elastic MoE cache when needed and unloading after idle timeout.
 
 ### G. Live Telemetry Dashboard (`/monitor`, `/v1/status`, `/v1/vram`) & WebUI Integration
-- **Files:** `tools/server/server-monitor.hpp`, `tools/server/server.cpp`, `tools/server/server-context.h`, `tools/server/server-context.cpp`, `tools/server/server-models.h`, `tools/server/server-models.cpp`, `ui/apps/chat/...`, `scripts/ui-assets.cmake`
-- **What it adds:** `GET /v1/vram`, `POST /v1/vram`, `GET /v1/status`, standalone Mountain Fuji `/monitor` dashboard (including router mode), and **Monitor** shortcut in WebUI sidebar.
+- **Files:** `include/llama.h`, `src/llama-moe-cache.{h,cpp}`, `src/llama-context.{h,cpp}`, `tools/server/server-monitor.hpp`, `tools/server/server.cpp`, `tools/server/server-context.h`, `tools/server/server-context.cpp`, `tools/server/server-models.h`, `tools/server/server-models.cpp`, `ui/apps/chat/...`, `scripts/ui-assets.cmake`
+- **What it adds:** `GET /v1/vram`, `POST /v1/vram`, `GET /v1/status` (including sampled `experts_map` via `llama_moe_cache_sample_map()`), standalone Mountain Fuji `/monitor` dashboard with live hexagonal expert-residency/LRFU-heat honeycomb (including router mode), and **Monitor** shortcut in the WebUI sidebar.
 
 ### H. Dense / Expert GGUF Splitter (`gguf-split`)
 - **Files:** `tools/gguf-split/gguf-split.cpp`
