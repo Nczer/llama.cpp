@@ -2,6 +2,7 @@
 #include "http.h"
 #include "server-models.h"
 #include "server-context.h"
+#include "server-monitor-store.hpp"
 #include "server-stream.h"
 
 #include "build-info.h"
@@ -2186,6 +2187,26 @@ void server_models_routes::init_routes() {
                     }
                     auto res = std::make_unique<server_http_res>();
                     res_ok(res, server_context::monitor_unloaded_status_json(running_names));
+                    return res;
+                }
+                if (req.path == "/v1/monitor/requests") {
+                    auto res = std::make_unique<server_http_res>();
+                    res_ok(res, json{
+                        {"total",    0},
+                        {"active",   0},
+                        {"errors",   0},
+                        {"requests", json::array()},
+                    });
+                    return res;
+                }
+                if (req.path == "/v1/monitor/logs") {
+                    uint64_t since = 0;
+                    const std::string s = req.get_param("since");
+                    if (!s.empty()) {
+                        try { since = std::stoull(s); } catch (...) {}
+                    }
+                    auto res = std::make_unique<server_http_res>();
+                    res_ok(res, monitor_store::global_log_ring().snapshot_json(since));
                     return res;
                 }
                 res_err(error_res, format_error_response(

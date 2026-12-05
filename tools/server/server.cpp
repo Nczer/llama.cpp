@@ -1,5 +1,6 @@
 #include "server-connect.h"
 #include "server-context.h"
+#include "server-monitor-store.hpp"
 #include "server-http.h"
 #include "server-models.h"
 #include "server-cors-proxy.h"
@@ -231,6 +232,8 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     ctx_http.post("/v1/vram",                  ex_wrapper(routes.post_vram));
     ctx_http.get ("/v1/status",                ex_wrapper(routes.get_status));
     ctx_http.get ("/monitor",                  ex_wrapper(routes.get_monitor));
+    ctx_http.get ("/v1/monitor/requests",      ex_wrapper(routes.get_monitor_requests));
+    ctx_http.get ("/v1/monitor/logs",          ex_wrapper(routes.get_monitor_logs));
     // Save & load slots
     ctx_http.get ("/slots",                    ex_wrapper(routes.get_slots));
     ctx_http.post("/slots/:id_slot",           ex_wrapper(routes.post_slots));
@@ -598,6 +601,8 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
     routes.get_vram                    = models_routes->proxy_diag_get;
     routes.post_vram                   = models_routes->proxy_diag_post;
     routes.get_status                  = models_routes->proxy_diag_get;
+    routes.get_monitor_requests        = models_routes->proxy_diag_get;
+    routes.get_monitor_logs            = models_routes->proxy_diag_get;
     routes.get_monitor                 = [](const server_http_req &) {
         auto res = std::make_unique<server_http_res>();
         res->content_type = "text/html; charset=utf-8";
@@ -902,6 +907,7 @@ static int server_run(common_params & params, int argc, char ** argv, server_rol
     }
 
     const server_role_type role_type = server_role_detect(params, role);
+    monitor_store::install_log_sink();
 
     // only an instance loads a model; the others must not touch the GPU, so skip the
     // device enumeration for them and the CUDA primary context stays uncreated

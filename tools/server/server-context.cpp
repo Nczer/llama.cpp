@@ -1,5 +1,6 @@
 #include "server-context.h"
 #include "server-monitor.hpp"
+#include "server-monitor-store.hpp"
 #include <atomic>
 #include <thread>
 #include "base64.hpp"
@@ -2846,6 +2847,18 @@ private:
                 }
             }
             monitor_requests_total++;
+            monitor_store::global_transcripts().update_metrics_by_task_id(
+                rec.id,
+                rec.prompt_tokens,
+                rec.reused,
+                rec.output_tokens,
+                rec.prefill_tps,
+                rec.decode_tps,
+                rec.duration_s,
+                rec.has_hit_rate,
+                rec.hit_rate,
+                rec.draft_tokens,
+                rec.draft_accepted);
             monitor_recent_requests.push_front(std::move(rec));
             if (monitor_recent_requests.size() > 50) {
                 monitor_recent_requests.pop_back();
@@ -6157,6 +6170,20 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
     int32_t sse_ping_interval = params.sse_ping_interval;
 
+    const bool mon_stream_req = json_value(data, "stream", false);
+    const std::string mon_api = [&]() -> std::string {
+        if (type == SERVER_TASK_TYPE_INFILL) return "infill";
+        switch (res_type) {
+            case TASK_RESPONSE_TYPE_OAI_CHAT:  return "openai-chat";
+            case TASK_RESPONSE_TYPE_OAI_CMPL:  return "openai-cmpl";
+            case TASK_RESPONSE_TYPE_OAI_RESP:  return "openai-resp";
+            case TASK_RESPONSE_TYPE_ANTHROPIC: return "anthropic";
+            default:                           return "completion";
+        }
+    }();
+    const uint64_t mon_id = monitor_store::global_transcripts().begin_request(
+        mon_api, req.path, meta ? meta->model_name : "", mon_stream_req, req.body);
+
     try {
         std::vector<server_task> tasks;
 
@@ -6208,6 +6235,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             server_task task = server_task(type);
 
             task.id = rd.get_new_id();
+            if (i == 0) {
+                monitor_store::global_transcripts().bind_task_id(mon_id, task.id);
+            }
 
             task.tokens = std::move(inputs[i]);
             task.params = server_schema::eval_llama_cmpl_schema(
@@ -6239,6 +6269,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
         rd.post_tasks(std::move(tasks), chat_session);
     } catch (const std::exception & e) {
+        monitor_store::global_transcripts().finish_stream(mon_id, "error", e.what(), 400);
         res->error(format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST));
         return res;
     }
@@ -6249,9 +6280,12 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         // non-stream, wait for the results
         auto all_results = rd.wait_for_all(req.should_stop);
         if (all_results.is_terminated) {
+            monitor_store::global_transcripts().finish_stream(mon_id, "cancelled", "client disconnected", 499);
             return res; // connection is closed
         } else if (all_results.error) {
-            res->error(all_results.error->to_json());
+            const json err_j = all_results.error->to_json();
+            monitor_store::global_transcripts().finish_non_stream(mon_id, err_j, 500);
+            res->error(err_j);
             return res;
         } else {
             json arr = json::array();
@@ -6262,6 +6296,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             GGML_ASSERT(!arr.empty() && "empty results");
             if (arr.size() == 1) {
                 // if single request, return single object instead of array
+                monitor_store::global_transcripts().finish_non_stream(mon_id, arr[0], 200);
                 res->ok(arr[0]);
             } else if (res_type == TASK_RESPONSE_TYPE_OAI_CHAT || res_type == TASK_RESPONSE_TYPE_OAI_CMPL) {
                 // if multiple results in OAI format, we need to re-format them
@@ -6279,9 +6314,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 usage["completion_tokens"] = n_completion_tokens;
                 usage["total_tokens"]      = usage["prompt_tokens"].get<int64_t>() + n_completion_tokens;
 
+                monitor_store::global_transcripts().finish_non_stream(mon_id, arr[0], 200);
                 res->ok(arr[0]);
             } else {
                 // multi-results, non-OAI compat
+                monitor_store::global_transcripts().finish_non_stream(mon_id, arr, 200);
                 res->ok(arr);
             }
         }
@@ -6292,11 +6329,14 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         auto first_result = rd.next(req.should_stop);
         if (first_result == nullptr) {
             GGML_ASSERT(req.should_stop());
+            monitor_store::global_transcripts().finish_stream(mon_id, "cancelled", "client disconnected", 499);
             return res; // connection is closed
         }
 
         if (first_result->is_error()) {
-            res->error(first_result->to_json());
+            const json err_j = first_result->to_json();
+            monitor_store::global_transcripts().finish_non_stream(mon_id, err_j, 500);
+            res->error(err_j);
             return res;
         }
 
@@ -6308,6 +6348,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         // next responses are streamed
         // to be sent immediately
         json first_result_json = first_result->to_json();
+        monitor_store::global_transcripts().append_stream_chunk(mon_id, first_result_json);
         if (first_result_json == nullptr) {
             res->data = ""; // simply send HTTP headers and status code
         } else if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC) {
@@ -6319,7 +6360,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         }
         res->status = 200;
         res->content_type = "text/event-stream";
-        res->set_next([res_this = res.get(), res_type, sse_ping_interval](std::string & output) -> bool {
+        res->set_next([res_this = res.get(), res_type, sse_ping_interval, mon_id](std::string & output) -> bool {
             static auto format_error = [](task_response_type res_type, const json & res_json) {
                 if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC) {
                     return format_anthropic_sse({
@@ -6338,6 +6379,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             try {
                 if (effective_should_stop()) {
                     SRV_DBG("%s", "stopping streaming due to should_stop condition\n");
+                    monitor_store::global_transcripts().finish_stream(mon_id, "cancelled", "", 499);
                     return false; // should_stop condition met
                 }
 
@@ -6364,6 +6406,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                             break;
                     }
                     SRV_DBG("%s", "all results received, terminating stream\n");
+                    monitor_store::global_transcripts().finish_stream(mon_id, "done", "", 200);
                     return false; // no more data, terminate
                 }
 
@@ -6390,6 +6433,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 if (result == nullptr) {
                     SRV_DBG("%s", "stopping streaming due to should_stop condition\n");
                     GGML_ASSERT(effective_should_stop());
+                    monitor_store::global_transcripts().finish_stream(mon_id, "cancelled", "", 499);
                     return false; // should_stop condition met
                 }
 
@@ -6398,6 +6442,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     json res_json = result->to_json();
                     output = format_error(res_type, res_json);
                     SRV_DBG("%s", "error received during streaming, terminating stream\n");
+                    monitor_store::global_transcripts().finish_stream(mon_id, "error", res_json.dump(), 500);
                     return false; // terminate on error
                 } else {
                     GGML_ASSERT(
@@ -6405,6 +6450,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                         || dynamic_cast<server_task_result_cmpl_final*>(result.get()) != nullptr
                     );
                     json res_json = result->to_json();
+                    monitor_store::global_transcripts().append_stream_chunk(mon_id, res_json);
                     if (res_type == TASK_RESPONSE_TYPE_ANTHROPIC) {
                         output = format_anthropic_sse(res_json);
                     } else if (res_type == TASK_RESPONSE_TYPE_OAI_RESP) {
@@ -6420,6 +6466,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             } catch (const std::exception & e) {
                 json error_json = format_error_response(e.what(), ERROR_TYPE_SERVER);
                 output = format_error(res_type, error_json);
+                monitor_store::global_transcripts().finish_stream(mon_id, "error", e.what(), 500);
 
                 // terminate on exception
                 return false;
@@ -7635,6 +7682,41 @@ void server_routes::init_routes() {
         res->status = 200;
         res->content_type = "text/html; charset=utf-8";
         res->data = server_monitor::SERVER_MONITOR_HTML;
+        return res;
+    };
+
+    this->get_monitor_requests = [](const server_http_req & req) {
+        auto res = std::make_unique<server_http_res>();
+        res->status = 200;
+        res->content_type = "application/json; charset=utf-8";
+        const std::string id_str = req.get_param("id");
+        const std::string tid_str = req.get_param("task_id");
+        if (!id_str.empty() || !tid_str.empty()) {
+            uint64_t id = 0;
+            int task_id = -1;
+            if (!id_str.empty()) {
+                try { id = std::stoull(id_str); } catch (...) {}
+            }
+            if (!tid_str.empty()) {
+                try { task_id = std::stoi(tid_str); } catch (...) {}
+            }
+            res->data = safe_json_to_str(monitor_store::global_transcripts().detail_json(id, task_id));
+        } else {
+            res->data = safe_json_to_str(monitor_store::global_transcripts().list_json());
+        }
+        return res;
+    };
+
+    this->get_monitor_logs = [](const server_http_req & req) {
+        auto res = std::make_unique<server_http_res>();
+        res->status = 200;
+        res->content_type = "application/json; charset=utf-8";
+        uint64_t since = 0;
+        const std::string s = req.get_param("since");
+        if (!s.empty()) {
+            try { since = std::stoull(s); } catch (...) {}
+        }
+        res->data = safe_json_to_str(monitor_store::global_log_ring().snapshot_json(since));
         return res;
     };
 }
