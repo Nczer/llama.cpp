@@ -90,7 +90,7 @@ QUICK_CASES = ["short2k", "warm_fu", "struct"]
 # Short llama-server flags that take a single dash in CLI form
 _SINGLE_DASH_KEYS = {
     "a", "m", "mm", "md", "c", "b", "ub", "np", "fa", "ctk", "ctv", "ctkd", "ctvd",
-    "ngl", "t", "tb", "dev", "sm", "ts", "hf", "lv", "v",
+    "ngl", "t", "tb", "dev", "sm", "ts", "hf", "lv", "v", "kvu",
 }
 # Keys that are router-only or benchmark-managed and should not be forwarded verbatim
 _SKIP_INI_KEYS = {
