@@ -191,6 +191,9 @@ private:
 
     FILE * file;
 
+    common_log_sink_fn sink_fn = nullptr;
+    void *             sink_ud = nullptr;
+
     bool stdo;
     bool colors;
     bool prefix;
@@ -207,6 +210,9 @@ private:
     bool print_entry(const common_log_entry & e) const {
         if (e.is_end) return true;
 
+        if (sink_fn) {
+            sink_fn(e.level, e.timestamp, e.msg.data(), sink_ud);
+        }
         if (stdo) {
             e.print();
         }
@@ -451,6 +457,13 @@ public:
 
         this->timestamps = timestamps;
     }
+
+    void set_sink(common_log_sink_fn fn, void * ud) {
+        std::lock_guard<std::mutex> lock(mtx);
+
+        this->sink_fn = fn;
+        this->sink_ud = ud;
+    }
 };
 
 //
@@ -543,6 +556,10 @@ void common_log_set_timestamps(struct common_log * log, bool timestamps) {
 void common_log_flush(struct common_log * log) {
     log->pause();
     log->resume();
+}
+
+void common_log_set_sink(struct common_log * log, common_log_sink_fn fn, void * user_data) {
+    log->set_sink(fn, user_data);
 }
 
 int common_log_get_verbosity(enum ggml_log_level level) {

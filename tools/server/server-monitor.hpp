@@ -652,12 +652,199 @@ a:hover { text-decoration: underline; }
 @media (max-width: 1000px) {
   .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .monitor-row, .bottom-row { grid-template-columns: minmax(0, 1fr); }
+  .insp-layout { grid-template-columns: minmax(0, 1fr); height: auto; }
+  .insp-list { max-height: 260px; }
 }
 @media (max-width: 640px) {
   .st-header { padding: 0 var(--st-s-3); gap: var(--st-s-2); }
   .monitor { padding: var(--st-s-3); gap: var(--st-s-4); }
   .metrics { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* Pro-grade header tabs, footer log ticker, Request Inspector & Logs viewer */
+body { padding-bottom: 34px; }
+.nav-tabs {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 3px; border-radius: 9px; background: var(--st-surface-2); border: 1px solid var(--st-line-soft);
+}
+.nav-tab {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 5px 12px; border: 0; border-radius: 7px; background: transparent;
+  color: var(--st-ink-muted); font: inherit; font-size: var(--st-fs-sm); font-weight: var(--st-fw-medium);
+  cursor: pointer; transition: background .15s, color .15s;
+}
+.nav-tab:hover { color: var(--st-ink); }
+.nav-tab.is-active { background: var(--st-surface); color: var(--st-ink); box-shadow: 0 1px 2px rgba(0,0,0,.18); }
+.nav-cnt {
+  font-size: 11px; padding: 1px 6px; border-radius: 999px;
+  background: var(--st-surface-2); color: var(--st-ink-muted); font-variant-numeric: tabular-nums;
+}
+.nav-cnt.live { background: color-mix(in srgb, var(--st-accent) 22%, transparent); color: var(--st-accent); }
+.nav-cnt.warn { background: color-mix(in srgb, var(--st-warn) 22%, transparent); color: var(--st-warn-text); }
+.nav-cnt.err  { background: color-mix(in srgb, var(--st-ember) 22%, transparent); color: var(--st-danger-text); }
+
+.tab-panel { display: none; }
+.tab-panel.is-active { display: flex; flex-direction: column; gap: var(--st-s-4); }
+
+.st-table tbody tr.clickable { cursor: pointer; }
+.st-table tbody tr.clickable:hover td { background: color-mix(in srgb, var(--st-accent) 9%, var(--st-surface-2)); }
+
+/* Request Transcript Inspector */
+.insp-layout {
+  display: grid; grid-template-columns: 330px minmax(0, 1fr); gap: var(--st-s-4);
+  height: calc(100vh - 132px); min-height: 520px;
+}
+.insp-side { display: flex; flex-direction: column; gap: var(--st-s-2); min-height: 0; padding: var(--st-s-3); }
+.insp-filters { display: flex; gap: 4px; flex-wrap: wrap; }
+.pill-btn {
+  padding: 4px 9px; border-radius: 6px; border: 1px solid var(--st-line-soft);
+  background: transparent; color: var(--st-ink-muted); font: inherit; font-size: var(--st-fs-xs);
+  font-weight: var(--st-fw-medium); cursor: pointer;
+}
+.pill-btn:hover { color: var(--st-ink); border-color: var(--st-line); }
+.pill-btn.is-active { background: color-mix(in srgb, var(--st-accent) 16%, transparent); border-color: var(--st-accent); color: var(--st-ink); }
+.insp-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; padding-right: 2px; }
+.req-item {
+  display: flex; flex-direction: column; gap: 4px; padding: 9px 10px; border-radius: 8px;
+  border: 1px solid var(--st-line-soft); background: var(--st-bg); cursor: pointer; text-align: left;
+  transition: border-color .12s, background .12s;
+}
+.req-item:hover { border-color: var(--st-line); background: var(--st-surface-2); }
+.req-item.is-selected { border-color: var(--st-accent); background: color-mix(in srgb, var(--st-accent) 10%, var(--st-surface)); }
+.req-item__top { display: flex; align-items: center; gap: 6px; font-size: var(--st-fs-xs); }
+.req-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--st-ink-muted); }
+.req-dot.done { background: var(--st-accent); }
+.req-dot.active { background: var(--st-info); box-shadow: 0 0 0 3px color-mix(in srgb, var(--st-info) 25%, transparent); animation: pulse-dot 1.2s infinite; }
+.req-dot.error { background: var(--st-ember); }
+.req-dot.cancelled { background: var(--st-warn); }
+@keyframes pulse-dot { 0%,100% { opacity: 1; } 50% { opacity: .35; } }
+.api-tag {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; font-weight: 600;
+  padding: 1px 5px; border-radius: 4px; background: var(--st-surface-2); color: var(--st-ink-soft);
+  text-transform: uppercase; letter-spacing: .03em;
+}
+.req-item__prev {
+  font-size: var(--st-fs-xs); color: var(--st-ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.req-item__meta {
+  display: flex; justify-content: space-between; gap: 6px; font-size: 11px; color: var(--st-ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.insp-main { display: flex; flex-direction: column; min-height: 0; padding: 0; overflow: hidden; }
+.insp-head {
+  display: flex; flex-direction: column; gap: var(--st-s-2); padding: var(--st-s-3) var(--st-s-4);
+  border-bottom: 1px solid var(--st-line-soft); background: var(--st-surface);
+}
+.insp-head__top { display: flex; align-items: center; justify-content: space-between; gap: var(--st-s-2); flex-wrap: wrap; }
+.insp-metrics {
+  display: flex; gap: 14px; flex-wrap: wrap; font-size: var(--st-fs-xs); color: var(--st-ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+.insp-metrics b { color: var(--st-ink); font-weight: var(--st-fw-medium); }
+.insp-subbar {
+  display: flex; align-items: center; justify-content: space-between; gap: var(--st-s-2);
+  padding: 6px var(--st-s-4); border-bottom: 1px solid var(--st-line-soft); background: var(--st-surface-2);
+}
+.insp-subtabs { display: flex; gap: 4px; }
+.insp-body { flex: 1; overflow-y: auto; padding: var(--st-s-4); display: flex; flex-direction: column; gap: var(--st-s-3); }
+.turn {
+  border: 1px solid var(--st-line-soft); border-radius: 9px; overflow: hidden; background: var(--st-bg);
+}
+.turn__head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 6px 12px; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .05em;
+  border-bottom: 1px solid var(--st-line-soft); background: var(--st-surface-2); color: var(--st-ink-soft);
+}
+.turn--system .turn__head    { border-left: 3px solid var(--st-ink-muted); }
+.turn--user .turn__head      { border-left: 3px solid var(--st-info); color: var(--st-ink); }
+.turn--assistant .turn__head { border-left: 3px solid var(--st-accent); color: var(--st-ink); }
+.turn--tool .turn__head      { border-left: 3px solid var(--st-warn); }
+.turn__body {
+  padding: 10px 12px; font-size: var(--st-fs-sm); line-height: 1.55; white-space: pre-wrap;
+  word-break: break-word; color: var(--st-ink);
+}
+.turn__body.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+.turn__think {
+  margin: 8px 12px 0; border: 1px dashed var(--st-line); border-radius: 7px;
+  background: color-mix(in srgb, var(--st-surface-2) 60%, transparent);
+}
+.turn__think summary {
+  cursor: pointer; padding: 6px 10px; font-size: var(--st-fs-xs); color: var(--st-ink-muted);
+  font-weight: var(--st-fw-medium); user-select: none;
+}
+.turn__think pre {
+  margin: 0; padding: 8px 10px 10px; border-top: 1px dashed var(--st-line-soft);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 1.5;
+  white-space: pre-wrap; word-break: break-word; color: var(--st-ink-soft);
+}
+.tool-call-box {
+  margin: 8px 12px 10px; border: 1px solid var(--st-line); border-radius: 7px; overflow: hidden;
+  background: var(--st-surface);
+}
+.tool-call-box__head {
+  padding: 5px 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
+  font-weight: 600; background: var(--st-surface-2); color: var(--st-warn-text);
+  display: flex; justify-content: space-between;
+}
+.tool-call-box pre {
+  margin: 0; padding: 8px 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px; line-height: 1.45; white-space: pre-wrap; word-break: break-word; color: var(--st-ink-soft);
+}
+.caret { display: inline-block; width: 7px; height: 14px; background: var(--st-accent); vertical-align: -2px; margin-left: 2px; animation: pulse-dot .85s infinite; }
+.fold-btn {
+  margin-top: 6px; padding: 3px 8px; font-size: 11px; border-radius: 5px;
+  border: 1px solid var(--st-line); background: var(--st-surface); color: var(--st-ink-soft); cursor: pointer;
+}
+.json-pre {
+  margin: 0; padding: 12px; border-radius: 8px; border: 1px solid var(--st-line-soft);
+  background: var(--st-bg); font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; color: var(--st-ink-soft);
+}
+.tool-schema { border: 1px solid var(--st-line-soft); border-radius: 9px; overflow: hidden; background: var(--st-bg); }
+.tool-schema__head {
+  padding: 8px 12px; background: var(--st-surface-2); border-bottom: 1px solid var(--st-line-soft);
+  display: flex; flex-direction: column; gap: 3px;
+}
+.tool-schema__name { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; font-weight: 600; color: var(--st-ink); }
+.tool-schema__desc { font-size: var(--st-fs-xs); color: var(--st-ink-muted); }
+.req-badge { font-size: 10px; padding: 1px 5px; border-radius: 4px; background: color-mix(in srgb, var(--st-ember) 18%, transparent); color: var(--st-danger-text); font-weight: 600; }
+
+/* Live Logs Tab */
+.logs-card { display: flex; flex-direction: column; gap: var(--st-s-2); height: calc(100vh - 132px); min-height: 500px; }
+.logs-toolbar { display: flex; align-items: center; justify-content: space-between; gap: var(--st-s-2); flex-wrap: wrap; }
+.logs-stream {
+  flex: 1; overflow-y: auto; border: 1px solid var(--st-line-soft); border-radius: 8px;
+  background: var(--st-bg); padding: 6px 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px; line-height: 1.48;
+}
+.log-row {
+  display: grid; grid-template-columns: 74px 40px minmax(0, 1fr); gap: 8px;
+  padding: 2px 10px; border-bottom: 1px solid color-mix(in srgb, var(--st-line-soft) 45%, transparent);
+}
+.log-row:hover { background: var(--st-surface-2); }
+.log-row.lvl-WRN { background: color-mix(in srgb, var(--st-warn) 7%, transparent); }
+.log-row.lvl-ERR { background: color-mix(in srgb, var(--st-ember) 10%, transparent); }
+.log-ts  { color: var(--st-ink-muted); font-variant-numeric: tabular-nums; }
+.log-lvl { font-weight: 700; text-align: center; border-radius: 4px; font-size: 10px; line-height: 18px; height: 18px; }
+.log-lvl.INF { color: var(--st-accent); }
+.log-lvl.DBG { color: var(--st-ink-muted); }
+.log-lvl.OUT { color: var(--st-info); }
+.log-lvl.WRN { color: var(--st-warn-text); background: color-mix(in srgb, var(--st-warn) 18%, transparent); }
+.log-lvl.ERR { color: var(--st-danger-text); background: color-mix(in srgb, var(--st-ember) 18%, transparent); }
+.log-msg { white-space: pre-wrap; word-break: break-word; color: var(--st-ink-soft); }
+
+/* Persistent Live Log Footer Ticker */
+.log-ticker {
+  position: fixed; left: 0; right: 0; bottom: 0; height: 30px; z-index: 40;
+  display: flex; align-items: center; gap: 10px; padding: 0 var(--st-s-4);
+  background: var(--st-surface); border-top: 1px solid var(--st-line);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px;
+  color: var(--st-ink-muted); cursor: pointer; user-select: none;
+}
+.log-ticker:hover { background: var(--st-surface-2); color: var(--st-ink); }
+.log-ticker__msg { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--st-ink-soft); }
+.log-ticker__cue { flex: none; font-size: 11px; color: var(--st-ink-muted); }
 </style>
 <script>
 // Follow the chat UI theme setting (localStorage "LlamaUi.config".theme) so /monitor matches
@@ -685,6 +872,11 @@ a:hover { text-decoration: underline; }
       <path d="M240 392H0L199.602 46.0254C216.032 17.5463 246.411 3.25756e-05 279.29 0H466.154L240 392Z" fill="currentColor"/>
     </svg>
   </a>
+  <nav class="nav-tabs" role="tablist" aria-label="Monitor views">
+    <button class="nav-tab is-active" data-tab="overview" type="button">Overview</button>
+    <button class="nav-tab" data-tab="requests" type="button">Requests <span class="nav-cnt" id="tab-req-cnt">0</span></button>
+    <button class="nav-tab" data-tab="logs" type="button">Logs <span class="nav-cnt" id="tab-log-cnt">0</span></button>
+  </nav>
   <span class="st-header__spacer"></span>
   <span class="st-pill" id="pill" data-state="idle">
     <span class="st-pill__dot"></span>
@@ -693,6 +885,7 @@ a:hover { text-decoration: underline; }
 </header>
 
 <main class="monitor">
+  <div class="tab-panel is-active" id="panel-overview">
   <!-- Model state -->
   <section class="st-card state-card">
     <div class="state-card__head">
@@ -821,7 +1014,90 @@ a:hover { text-decoration: underline; }
       </div>
     </div>
   </section>
+  </div><!-- /panel-overview -->
+
+  <!-- API Request Transcript Inspector -->
+  <div class="tab-panel" id="panel-requests">
+    <div class="insp-layout">
+      <aside class="st-card insp-side">
+        <div class="req-head">
+          <span class="card-title">API Transcripts</span>
+          <span class="muted small" id="insp-count">0 calls</span>
+        </div>
+        <input class="st-input" id="insp-search" type="search" placeholder="Search prompts, models, APIs (/)">
+        <div class="insp-filters" id="insp-filters">
+          <button class="pill-btn is-active" data-f="all" type="button">All</button>
+          <button class="pill-btn" data-f="active" type="button">Active</button>
+          <button class="pill-btn" data-f="error" type="button">Errors</button>
+          <button class="pill-btn" data-f="tools" type="button">Tools</button>
+        </div>
+        <div class="insp-list" id="insp-list">
+          <div class="muted small" style="padding:12px">Waiting for API requests&hellip;</div>
+        </div>
+      </aside>
+
+      <section class="st-card insp-main">
+        <div class="insp-head">
+          <div class="insp-head__top">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <strong id="insp-title">Select a request</strong>
+              <span class="api-tag" id="insp-api" hidden></span>
+              <span class="st-badge" id="insp-status" hidden></span>
+            </div>
+            <span class="muted small" id="insp-time"></span>
+          </div>
+          <div class="insp-metrics" id="insp-metrics"></div>
+        </div>
+        <div class="insp-subbar">
+          <div class="insp-subtabs" id="insp-subtabs">
+            <button class="pill-btn is-active" data-sub="transcript" type="button">Transcript <span class="muted">1</span></button>
+            <button class="pill-btn" data-sub="tools" type="button">Tools <span class="muted" id="insp-tools-cnt">2</span></button>
+            <button class="pill-btn" data-sub="req" type="button">Request JSON <span class="muted">3</span></button>
+            <button class="pill-btn" data-sub="resp" type="button">Response JSON <span class="muted">4</span></button>
+          </div>
+          <button class="pill-btn" id="insp-copy" type="button" title="Copy current pane (c)">Copy</button>
+        </div>
+        <div class="insp-body" id="insp-body">
+          <div class="muted">Send a chat or agent request to inspect live transcripts, tool schemas, and raw JSON.</div>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <!-- Live Server Logs -->
+  <div class="tab-panel" id="panel-logs">
+    <section class="st-card logs-card">
+      <div class="logs-toolbar">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <span class="card-title">Server logs</span>
+          <div class="insp-filters" id="log-filters">
+            <button class="pill-btn is-active" data-lvl="ALL" type="button">All</button>
+            <button class="pill-btn" data-lvl="INF" type="button">INFO</button>
+            <button class="pill-btn" data-lvl="WRN" type="button">WARN</button>
+            <button class="pill-btn" data-lvl="ERR" type="button">ERR</button>
+            <button class="pill-btn" data-lvl="DBG" type="button">DBG</button>
+          </div>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+          <input class="st-input" id="log-search" type="search" placeholder="Filter logs…" style="width:200px">
+          <button class="pill-btn is-active" id="log-follow" type="button">Auto-scroll</button>
+          <button class="pill-btn" id="log-copy" type="button">Copy</button>
+          <button class="pill-btn" id="log-clear" type="button">Clear view</button>
+        </div>
+      </div>
+      <div class="logs-stream" id="log-stream">
+        <div class="muted small" style="padding:10px">Connecting to server log ring&hellip;</div>
+      </div>
+    </section>
+  </div>
 </main>
+
+<div class="log-ticker" id="log-ticker" title="Click to open Server Logs">
+  <span class="log-lvl INF" id="ticker-lvl">INF</span>
+  <span class="log-ts" id="ticker-ts">--:--:--</span>
+  <span class="log-ticker__msg" id="ticker-msg">Waiting for server logs&hellip;</span>
+  <span class="log-ticker__cue" id="ticker-cue">Logs &#x2197;</span>
+</div>
 
 <script>
 const $ = (id) => document.getElementById(id);
@@ -1314,7 +1590,7 @@ async function poll() {
         const t = x.time_s ? new Date(x.time_s * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '–';
         const hitStr  = x.hit_rate == null ? '–' : `${(x.hit_rate * 100).toFixed(1)}%`;
         const specStr = x.draft_tokens > 0 ? `${((100 * x.draft_accepted) / x.draft_tokens).toFixed(0)}%` : '–';
-        return `<tr>
+        return `<tr class="clickable" data-tid="${x.id || -1}" title="Click to inspect full transcript">
           <td>${esc(t)}</td>
           <td><span class="st-badge ${cls}">${esc(txt)}</span></td>
           <td class="num">${fmt(x.prompt_tokens)}</td>
@@ -1327,6 +1603,9 @@ async function poll() {
           <td class="num">${fmt(x.duration_s, 1)} s</td>
         </tr>`;
       }).join('');
+      for (const tr of $('req-body').querySelectorAll('tr.clickable')) {
+        tr.onclick = () => openRequestByTaskId(parseInt(tr.dataset.tid || '-1', 10));
+      }
     }
     const allBtn = $('req-all');
     allBtn.hidden = reqs.length <= 12;
@@ -1398,8 +1677,428 @@ $('btnShrink').onclick  = () => sendVram(parseInt($('reserveInput').value || '0'
 $('btnRestore').onclick = () => sendVram(null);
 $('req-all').onclick = () => { reqShowAll = !reqShowAll; poll(); };
 
+// ---------------------------------------------------------------------------
+// Top-level Navigation Tabs (Overview | Requests | Logs)
+// ---------------------------------------------------------------------------
+let activeTab = 'overview';
+function switchTab(tab) {
+  activeTab = tab;
+  for (const b of document.querySelectorAll('.nav-tab')) b.classList.toggle('is-active', b.dataset.tab === tab);
+  for (const p of document.querySelectorAll('.tab-panel')) p.classList.toggle('is-active', p.id === 'panel-' + tab);
+  if (tab === 'requests') { pollRequests(true); }
+  if (tab === 'logs')     { renderLogs(); if (logFollow) { const s = $('log-stream'); s.scrollTop = s.scrollHeight; } }
+}
+for (const b of document.querySelectorAll('.nav-tab')) b.onclick = () => switchTab(b.dataset.tab);
+$('log-ticker').onclick = () => switchTab('logs');
+
+// ---------------------------------------------------------------------------
+// API Request Transcript Inspector (/v1/monitor/requests)
+// ---------------------------------------------------------------------------
+let reqList = [];
+let selectedReqId = null;
+let selectedDetail = null;
+let inspFilter = 'all';
+let inspSub = 'transcript';
+const expandedTurns = new Set();
+
+function apiShort(api) {
+  return ({ 'openai-chat': 'OAI', 'anthropic': 'ANTH', 'openai-resp': 'RESP', 'openai-cmpl': 'CMPL', 'infill': 'INF' }[api]) || (api || 'API').toUpperCase();
+}
+function fmtClock(ms) {
+  if (!ms) return '–';
+  return new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+
+function filteredRequests() {
+  const q = ($('insp-search').value || '').trim().toLowerCase();
+  return reqList.filter((r) => {
+    if (inspFilter === 'active' && r.status !== 'active') return false;
+    if (inspFilter === 'error'  && r.status !== 'error')  return false;
+    if (inspFilter === 'tools'  && !(r.n_tools > 0 || r.n_tool_calls > 0)) return false;
+    if (!q) return true;
+    return ((r.preview || '') + ' ' + (r.model || '') + ' ' + (r.path || '') + ' ' + (r.api || '') + ' #' + r.id).toLowerCase().includes(q);
+  });
+}
+
+function renderReqList() {
+  const items = filteredRequests();
+  $('insp-count').textContent = `${items.length} / ${reqList.length} calls`;
+  if (!items.length) {
+    $('insp-list').innerHTML = `<div class="muted small" style="padding:12px">${reqList.length ? 'No matching requests' : 'No API requests captured yet'}</div>`;
+    return;
+  }
+  $('insp-list').innerHTML = items.map((r) => `
+    <button class="req-item${r.id === selectedReqId ? ' is-selected' : ''}" data-id="${r.id}" type="button">
+      <div class="req-item__top">
+        <span class="req-dot ${esc(r.status)}"></span>
+        <span class="api-tag">${esc(apiShort(r.api))}</span>
+        <span style="font-weight:600;color:var(--st-ink)">#${r.id}</span>
+        <span class="muted" style="margin-left:auto">${esc(fmtClock(r.t_start_ms))}</span>
+      </div>
+      <div class="req-item__prev">${esc(r.preview || r.path || '(empty prompt)')}</div>
+      <div class="req-item__meta">
+        <span>${r.prompt_tokens ? fmt(r.prompt_tokens) + '→' + fmt(r.output_tokens) + ' tok' : (r.status === 'active' ? 'streaming…' : '–')}</span>
+        <span>${r.decode_tps > 0 ? fmt(r.decode_tps, 1) + ' t/s' : (r.duration_s > 0 ? fmt(r.duration_s, 1) + 's' : '')}${r.n_tools ? ' · ' + r.n_tools + 'T' : ''}</span>
+      </div>
+    </button>
+  `).join('');
+  for (const el of $('insp-list').querySelectorAll('.req-item')) {
+    el.onclick = () => selectRequest(parseInt(el.dataset.id, 10));
+  }
+}
+
+function extractTurns(detail) {
+  const turns = [];
+  const req = detail.request || {};
+  // Anthropic top-level system
+  if (req.system) {
+    const sysTxt = typeof req.system === 'string' ? req.system : (Array.isArray(req.system) ? req.system.map((x) => x.text || JSON.stringify(x)).join('\n') : JSON.stringify(req.system));
+    if (sysTxt) turns.push({ role: 'system', text: sysTxt });
+  }
+  if (Array.isArray(req.messages)) {
+    for (const m of req.messages) {
+      if (!m || typeof m !== 'object') continue;
+      const role = m.role || 'user';
+      let text = '', think = '';
+      const tcalls = [];
+      if (typeof m.content === 'string') {
+        text = m.content;
+      } else if (Array.isArray(m.content)) {
+        for (const p of m.content) {
+          if (!p || typeof p !== 'object') continue;
+          if (p.type === 'text' && p.text) text += (text ? '\n' : '') + p.text;
+          else if (p.type === 'thinking' && p.thinking) think += (think ? '\n' : '') + p.thinking;
+          else if (p.type === 'tool_use') tcalls.push({ id: p.id || '', function: { name: p.name || '', arguments: JSON.stringify(p.input || {}, null, 2) } });
+          else if (p.type === 'tool_result') text += (text ? '\n' : '') + `[tool_result ${p.tool_use_id || ''}]\n` + (typeof p.content === 'string' ? p.content : JSON.stringify(p.content, null, 2));
+          else if (p.type === 'image_url' || p.type === 'image') text += (text ? '\n' : '') + '[image attachment]';
+        }
+      }
+      if (Array.isArray(m.tool_calls)) {
+        for (const tc of m.tool_calls) tcalls.push(tc);
+      }
+      turns.push({ role, text, think, tool_calls: tcalls, tool_name: m.name || m.tool_call_id || '' });
+    }
+  } else if (typeof req.prompt === 'string') {
+    turns.push({ role: 'user', text: req.prompt });
+  } else if (req.input != null) {
+    turns.push({ role: 'user', text: typeof req.input === 'string' ? req.input : JSON.stringify(req.input, null, 2) });
+  }
+
+  // Live or completed assistant reply
+  turns.push({
+    role: 'assistant',
+    live: detail.status === 'active',
+    text: detail.content || '',
+    think: detail.thinking || '',
+    tool_calls: Array.isArray(detail.tool_calls) ? detail.tool_calls : [],
+    error: detail.error || '',
+  });
+  return turns;
+}
+
+function prettyMaybeJson(str) {
+  if (typeof str !== 'string') return JSON.stringify(str, null, 2);
+  try { return JSON.stringify(JSON.parse(str), null, 2); } catch (e) { return str; }
+}
+
+function renderToolsPane(req) {
+  const tools = Array.isArray(req && req.tools) ? req.tools : [];
+  if (!tools.length) return '<div class="muted">No tools were supplied in this request.</div>';
+  return tools.map((t) => {
+    const fn = t.function || t;
+    const name = fn.name || '(unnamed)';
+    const desc = fn.description || '';
+    const schema = fn.parameters || t.input_schema || {};
+    const props = schema.properties || {};
+    const reqSet = new Set(Array.isArray(schema.required) ? schema.required : []);
+    const keys = Object.keys(props);
+    return `
+      <div class="tool-schema">
+        <div class="tool-schema__head">
+          <span class="tool-schema__name">${esc(name)}</span>
+          ${desc ? `<span class="tool-schema__desc">${esc(desc)}</span>` : ''}
+        </div>
+        ${keys.length ? `
+          <div class="table-wrap">
+            <table class="st-table">
+              <thead><tr><th>Parameter</th><th>Type</th><th>Req</th><th>Description</th></tr></thead>
+              <tbody>
+                ${keys.map((k) => {
+                  const p = props[k] || {};
+                  const typ = Array.isArray(p.type) ? p.type.join('|') : (p.type || (p.enum ? 'enum' : 'any'));
+                  return `<tr>
+                    <td style="font-family:ui-monospace,monospace;color:var(--st-ink)">${esc(k)}</td>
+                    <td class="muted">${esc(typ)}</td>
+                    <td>${reqSet.has(k) ? '<span class="req-badge">REQ</span>' : ''}</td>
+                    <td style="white-space:normal">${esc(p.description || (p.enum ? 'enum: ' + p.enum.join(', ') : ''))}</td>
+                  </tr>`;
+                }).join('')}
+              </tbody>
+            </table>
+          </div>` : '<div class="muted small" style="padding:10px 12px">No parameters</div>'}
+      </div>`;
+  }).join('');
+}
+
+function renderDetail() {
+  const d = selectedDetail;
+  if (!d || d.error === 'request not found') {
+    $('insp-title').textContent = 'Select a request';
+    $('insp-api').hidden = true;
+    $('insp-status').hidden = true;
+    $('insp-time').textContent = '';
+    $('insp-metrics').innerHTML = '';
+    $('insp-body').innerHTML = '<div class="muted">Select a request on the left to inspect its transcript, tools, and raw JSON.</div>';
+    return;
+  }
+  $('insp-title').textContent = `#${d.id} · ${d.model || 'model'}`;
+  $('insp-api').hidden = false;
+  $('insp-api').textContent = `${apiShort(d.api)} · ${d.path || ''}${d.stream ? ' · SSE' : ''}`;
+  const stEl = $('insp-status');
+  stEl.hidden = false;
+  stEl.textContent = d.status;
+  stEl.className = 'st-badge ' + (d.status === 'active' ? 'st-badge--generating' : d.status === 'error' ? 'st-badge--error' : d.status === 'cancelled' ? 'st-badge--queued' : '');
+  $('insp-time').textContent = fmtClock(d.t_start_ms);
+
+  const m = [];
+  if (d.ttft_ms >= 0)     m.push(`<span>TTFT <b>${fmt(d.ttft_ms, 0)} ms</b></span>`);
+  if (d.prefill_tps > 0)  m.push(`<span>Prefill <b>${fmt(d.prefill_tps, 0)} t/s</b></span>`);
+  if (d.decode_tps > 0)   m.push(`<span>Decode <b>${fmt(d.decode_tps, 1)} t/s</b></span>`);
+  if (d.prompt_tokens)    m.push(`<span>Tokens <b>${fmt(d.prompt_tokens)}</b> in (${fmt(d.reused_tokens)} cached) → <b>${fmt(d.output_tokens)}</b> out</span>`);
+  if (d.hit_rate != null) m.push(`<span>VRAM hit <b>${(d.hit_rate * 100).toFixed(1)}%</b></span>`);
+  if (d.spec_acc != null) m.push(`<span>Spec <b>${(d.spec_acc * 100).toFixed(0)}%</b></span>`);
+  if (d.duration_s > 0)   m.push(`<span>Dur <b>${fmt(d.duration_s, 2)}s</b></span>`);
+  $('insp-metrics').innerHTML = m.join('');
+  $('insp-tools-cnt').textContent = d.n_tools ? `(${d.n_tools})` : '2';
+
+  const body = $('insp-body');
+  if (inspSub === 'req') {
+    body.innerHTML = `<pre class="json-pre">${esc(JSON.stringify(d.request || {}, null, 2))}</pre>`;
+  } else if (inspSub === 'resp') {
+    body.innerHTML = `<pre class="json-pre">${esc(JSON.stringify(d.response || {}, null, 2))}</pre>`;
+  } else if (inspSub === 'tools') {
+    body.innerHTML = renderToolsPane(d.request || {});
+  } else {
+    const turns = extractTurns(d);
+    body.innerHTML = turns.map((t, idx) => {
+      const key = `${d.id}:${idx}`;
+      const longTxt = (t.text || '').length > 900 && !t.live && !expandedTurns.has(key);
+      const shownTxt = longTxt ? t.text.slice(0, 900) + '…' : (t.text || '');
+      const roleCls = ['system', 'user', 'assistant', 'tool'].includes(t.role) ? t.role : 'user';
+      const thinkHtml = t.think ? `
+        <details class="turn__think"${t.live ? ' open' : ''}>
+          <summary>Thinking (${fmt(t.think.length)} chars)</summary>
+          <pre>${esc(t.think)}${t.live && !t.text ? '<span class="caret"></span>' : ''}</pre>
+        </details>` : '';
+      const tcHtml = (t.tool_calls || []).map((tc) => {
+        const fn = tc.function || tc;
+        return `<div class="tool-call-box">
+          <div class="tool-call-box__head"><span>&#x2699; ${esc(fn.name || 'tool_call')}</span><span class="muted">${esc(tc.id || '')}</span></div>
+          <pre>${esc(prettyMaybeJson(fn.arguments || fn.input || '{}'))}</pre>
+        </div>`;
+      }).join('');
+      const errHtml = t.error ? `<div class="turn__body" style="color:var(--st-danger-text)">Error: ${esc(t.error)}</div>` : '';
+      return `
+        <article class="turn turn--${roleCls}">
+          <div class="turn__head">
+            <span>${esc(t.role)}${t.tool_name ? ' · ' + esc(t.tool_name) : ''}${t.live ? ' · LIVE' : ''}</span>
+            <span class="muted">${t.text ? fmt(t.text.length) + ' chars' : ''}</span>
+          </div>
+          ${thinkHtml}
+          ${(shownTxt || t.live) ? `<div class="turn__body${roleCls === 'tool' ? ' mono' : ''}">${esc(shownTxt)}${t.live ? '<span class="caret"></span>' : ''}${longTxt ? `<div><button class="fold-btn" data-fold="${key}" type="button">Show full (${fmt(t.text.length)} chars)</button></div>` : ''}</div>` : ''}
+          ${tcHtml}
+          ${errHtml}
+        </article>`;
+    }).join('');
+    for (const btn of body.querySelectorAll('.fold-btn')) {
+      btn.onclick = () => { expandedTurns.add(btn.dataset.fold); renderDetail(); };
+    }
+  }
+}
+
+async function selectRequest(id) {
+  selectedReqId = id;
+  renderReqList();
+  try {
+    const r = await fetch(`/v1/monitor/requests?id=${id}`, { cache: 'no-store' });
+    if (r.ok) {
+      selectedDetail = await r.json();
+      renderDetail();
+    }
+  } catch (e) {}
+}
+
+async function openRequestByTaskId(tid) {
+  switchTab('requests');
+  await pollRequests(true);
+  const found = reqList.find((x) => x.task_id === tid);
+  if (found) {
+    selectRequest(found.id);
+  } else if (tid >= 0) {
+    try {
+      const r = await fetch(`/v1/monitor/requests?task_id=${tid}`, { cache: 'no-store' });
+      if (r.ok) {
+        const d = await r.json();
+        if (d && d.id) { selectedReqId = d.id; selectedDetail = d; renderReqList(); renderDetail(); }
+      }
+    } catch (e) {}
+  }
+}
+
+async function pollRequests(forceDetail = false) {
+  try {
+    const r = await fetch('/v1/monitor/requests', { cache: 'no-store' });
+    if (!r.ok) return;
+    const j = await r.json();
+    reqList = j.requests || [];
+    const cntEl = $('tab-req-cnt');
+    cntEl.textContent = j.active > 0 ? `${j.active} live` : String(j.total || 0);
+    cntEl.className = 'nav-cnt' + (j.active > 0 ? ' live' : j.errors > 0 ? ' err' : '');
+    if (activeTab !== 'requests') return;
+    if (selectedReqId == null && reqList.length) {
+      selectedReqId = reqList[0].id;
+      forceDetail = true;
+    }
+    renderReqList();
+    const cur = reqList.find((x) => x.id === selectedReqId);
+    if (selectedReqId != null && (forceDetail || (cur && cur.status === 'active') || !selectedDetail || selectedDetail.id !== selectedReqId || (cur && selectedDetail.status === 'active' && cur.status !== 'active'))) {
+      const dr = await fetch(`/v1/monitor/requests?id=${selectedReqId}`, { cache: 'no-store' });
+      if (dr.ok) { selectedDetail = await dr.json(); renderDetail(); }
+    }
+  } catch (e) {}
+}
+
+$('insp-search').oninput = () => renderReqList();
+for (const b of $('insp-filters').querySelectorAll('.pill-btn')) {
+  b.onclick = () => {
+    inspFilter = b.dataset.f;
+    for (const x of $('insp-filters').querySelectorAll('.pill-btn')) x.classList.toggle('is-active', x === b);
+    renderReqList();
+  };
+}
+for (const b of $('insp-subtabs').querySelectorAll('.pill-btn')) {
+  b.onclick = () => {
+    inspSub = b.dataset.sub;
+    for (const x of $('insp-subtabs').querySelectorAll('.pill-btn')) x.classList.toggle('is-active', x === b);
+    renderDetail();
+  };
+}
+$('insp-copy').onclick = () => {
+  if (!selectedDetail) return;
+  const txt = inspSub === 'req' ? JSON.stringify(selectedDetail.request || {}, null, 2)
+            : inspSub === 'resp' ? JSON.stringify(selectedDetail.response || {}, null, 2)
+            : (selectedDetail.thinking ? `<think>\n${selectedDetail.thinking}\n</think>\n` : '') + (selectedDetail.content || '');
+  navigator.clipboard?.writeText(txt);
+  $('insp-copy').textContent = 'Copied!';
+  setTimeout(() => { $('insp-copy').textContent = 'Copy'; }, 1000);
+};
+
+// Vim-like keyboard shortcuts inside Requests inspector
+addEventListener('keydown', (e) => {
+  if (activeTab !== 'requests') return;
+  const tag = (document.activeElement && document.activeElement.tagName) || '';
+  if (tag === 'INPUT' || tag === 'TEXTAREA') {
+    if (e.key === 'Escape') document.activeElement.blur();
+    return;
+  }
+  if (e.key === '/') { e.preventDefault(); $('insp-search').focus(); }
+  else if (e.key === 'j' || e.key === 'k') {
+    const items = filteredRequests();
+    if (!items.length) return;
+    const idx = items.findIndex((x) => x.id === selectedReqId);
+    const next = e.key === 'j' ? Math.min(items.length - 1, idx + 1) : Math.max(0, idx - 1);
+    selectRequest(items[next].id);
+  } else if (e.key >= '1' && e.key <= '4') {
+    const map = ['transcript', 'tools', 'req', 'resp'];
+    inspSub = map[parseInt(e.key, 10) - 1];
+    for (const x of $('insp-subtabs').querySelectorAll('.pill-btn')) x.classList.toggle('is-active', x.dataset.sub === inspSub);
+    renderDetail();
+  } else if (e.key === 'c') {
+    $('insp-copy').click();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Live Server Logs Tab & Persistent Footer Ticker (/v1/monitor/logs)
+// ---------------------------------------------------------------------------
+let logEntries = [];
+let logSince = 0;
+let logLvlFilter = 'ALL';
+let logFollow = true;
+
+function renderLogs() {
+  if (activeTab !== 'logs') return;
+  const q = ($('log-search').value || '').trim().toLowerCase();
+  const rows = logEntries.filter((e) => {
+    if (logLvlFilter !== 'ALL' && e.lvl !== logLvlFilter) return false;
+    if (q && !e.msg.toLowerCase().includes(q)) return false;
+    return true;
+  });
+  const el = $('log-stream');
+  if (!rows.length) {
+    el.innerHTML = '<div class="muted small" style="padding:10px">No matching log entries.</div>';
+    return;
+  }
+  el.innerHTML = rows.map((e) => `
+    <div class="log-row lvl-${esc(e.lvl)}">
+      <span class="log-ts">${esc(fmtClock(e.ts))}</span>
+      <span class="log-lvl ${esc(e.lvl)}">${esc(e.lvl)}</span>
+      <span class="log-msg">${esc(e.msg)}</span>
+    </div>`).join('');
+  if (logFollow) el.scrollTop = el.scrollHeight;
+}
+
+async function pollLogs() {
+  try {
+    const r = await fetch(`/v1/monitor/logs?since=${logSince}`, { cache: 'no-store' });
+    if (!r.ok) return;
+    const j = await r.json();
+    const added = j.entries || [];
+    if (added.length) {
+      for (const e of added) logEntries.push(e);
+      if (logEntries.length > 1000) logEntries = logEntries.slice(-1000);
+      logSince = j.next_seq || logEntries[logEntries.length - 1].seq;
+      const last = logEntries[logEntries.length - 1];
+      const tl = $('ticker-lvl');
+      tl.textContent = last.lvl;
+      tl.className = 'log-lvl ' + last.lvl;
+      $('ticker-ts').textContent = fmtClock(last.ts);
+      $('ticker-msg').textContent = last.msg;
+      renderLogs();
+    }
+    const lc = $('tab-log-cnt');
+    if (j.err_total > 0)       { lc.textContent = `${j.err_total} err`;  lc.className = 'nav-cnt err'; }
+    else if (j.warn_total > 0) { lc.textContent = `${j.warn_total} wrn`; lc.className = 'nav-cnt warn'; }
+    else                       { lc.textContent = String(j.total || 0);  lc.className = 'nav-cnt'; }
+  } catch (e) {}
+}
+
+for (const b of $('log-filters').querySelectorAll('.pill-btn')) {
+  b.onclick = () => {
+    logLvlFilter = b.dataset.lvl;
+    for (const x of $('log-filters').querySelectorAll('.pill-btn')) x.classList.toggle('is-active', x === b);
+    renderLogs();
+  };
+}
+$('log-search').oninput = () => renderLogs();
+$('log-follow').onclick = () => {
+  logFollow = !logFollow;
+  $('log-follow').classList.toggle('is-active', logFollow);
+  if (logFollow) { const s = $('log-stream'); s.scrollTop = s.scrollHeight; }
+};
+$('log-clear').onclick = () => { logEntries = []; renderLogs(); };
+$('log-copy').onclick = () => {
+  navigator.clipboard?.writeText(logEntries.map((e) => `${fmtClock(e.ts)} [${e.lvl}] ${e.msg}`).join('\n'));
+  $('log-copy').textContent = 'Copied!';
+  setTimeout(() => { $('log-copy').textContent = 'Copy'; }, 1000);
+};
+
 poll();
+pollRequests();
+pollLogs();
 setInterval(poll, 1000);
+setInterval(pollRequests, 900);
+setInterval(pollLogs, 750);
 </script>
 </body>
 </html>

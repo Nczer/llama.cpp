@@ -153,6 +153,8 @@ struct server_routes {
     server_http_context::handler_t post_vram;
     server_http_context::handler_t get_status;
     server_http_context::handler_t get_monitor;
+    server_http_context::handler_t get_monitor_requests;
+    server_http_context::handler_t get_monitor_logs;
 
     // to be used in router mode
     json get_model_info() const;
