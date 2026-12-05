@@ -80,6 +80,7 @@ public:
     size_t  trickle_warm(size_t max_experts);
     bool    is_borrowed() const;
     bool    get_vram_status(llama_moe_cache_vram_status * out_status) const;
+    bool    sample_expert_map(uint32_t max_cells, llama_moe_cache_expert_map * out_map) const;
 
 private:
     struct impl;

@@ -26,7 +26,12 @@ set(SRC_DIST_DIR "${UI_SOURCE_DIR}/dist")
 # Llama UI that it compiles next to it in lib/ui (see ui/apps/chat/scripts/llama-ui.js),
 # and those of Llama Voice, the harness and Llama Hugging Face in lib/voice, lib/harness and
 # lib/huggingface (see ui/apps/chat/vite.config.ts).
-set(STAGE_DIR    "${UI_BINARY_DIR}/ui-src")
+if(UNIX)
+    string(MD5 _ui_stage_hash "${UI_BINARY_DIR}")
+    set(STAGE_DIR "/tmp/llama-ui-stage-${_ui_stage_hash}")
+else()
+    set(STAGE_DIR "${UI_BINARY_DIR}/ui-src")
+endif()
 set(WORK_DIR     "${STAGE_DIR}/apps/chat")
 set(UI_LIB_DIR   "${UI_SOURCE_DIR}/../../lib/ui")
 set(UI_VOICE_DIR "${UI_SOURCE_DIR}/../../lib/voice")
@@ -387,7 +392,11 @@ function(stage_sources)
         DESTINATION "${WORK_DIR}"
         NO_SOURCE_PERMISSIONS
         PATTERN "node_modules" EXCLUDE
+        PATTERN ".svelte-kit" EXCLUDE
     )
+    if(UNIX AND NOT EXISTS "${WORK_DIR}/node_modules" AND EXISTS "${UI_BINARY_DIR}/ui-src/apps/chat/node_modules")
+        file(CREATE_LINK "${UI_BINARY_DIR}/ui-src/apps/chat/node_modules" "${WORK_DIR}/node_modules" SYMBOLIC)
+    endif()
 
     # what the app reads of the packages: Llama UI's sources and dependency list,
     # and the harness's sources

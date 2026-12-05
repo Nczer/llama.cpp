@@ -1296,6 +1296,23 @@ extern "C" {
             struct llama_context * ctx,
             size_t max_experts);
 
+    // Sampled per-expert residency/activity snapshot for live MoE cache honeycomb visualization
+    #define LLAMA_MOE_CACHE_MAP_MAX_CELLS 640
+    struct llama_moe_cache_expert_map {
+        uint32_t n_total;      // total routed experts across all cached MoE layers
+        uint32_t n_vram;       // experts currently resident in VRAM slots
+        uint32_t n_ram;        // experts currently only in host RAM
+        uint32_t n_sampled;    // number of sampled cells populated (<= LLAMA_MOE_CACHE_MAP_MAX_CELLS)
+        uint8_t  tier[LLAMA_MOE_CACHE_MAP_MAX_CELLS]; // 0 = VRAM, 1 = RAM, 2 = CPU-routed miss
+        uint8_t  heat[LLAMA_MOE_CACHE_MAP_MAX_CELLS]; // 0..15 normalized LRFU activity/recency
+        uint8_t  miss[LLAMA_MOE_CACHE_MAP_MAX_CELLS]; // 1 if recently uploaded/missed from RAM
+    };
+
+    LLAMA_API bool llama_moe_cache_sample_map(
+            const struct llama_context * ctx,
+            uint32_t max_cells,
+            struct llama_moe_cache_expert_map * out_map);
+
     //
     // backend sampling API [EXPERIMENTAL]
     // note: use only if the llama_context was created with at least one llama_sampler_seq_config

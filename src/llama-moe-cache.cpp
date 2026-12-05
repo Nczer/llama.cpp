@@ -50,9 +50,10 @@ struct moe_cache_lru {
     std::vector<int8_t>  list_of; // [n_slots] class list of the slot
     int32_t n_filled = 0;         // slots that hold an expert
 
-    std::vector<float>   crf;      // [n_layer*n_expert]
-    std::vector<int64_t> last_use; // [n_layer*n_expert] layer clock at the last use, -1 if not used
-    std::vector<int64_t> clock;    // [n_layer] tokens seen by the layer (as added by plan() for each ubatch)
+    std::vector<float>   crf;             // [n_layer*n_expert]
+    std::vector<int64_t> last_use;        // [n_layer*n_expert] layer clock at the last use, -1 if not used
+    std::vector<int64_t> last_miss_clock; // [n_layer*n_expert] layer clock at the last RAM miss/upload, -1 if never missed
+    std::vector<int64_t> clock;           // [n_layer] tokens seen by the layer (as added by plan() for each ubatch)
 
     std::vector<uint32_t> seen; // [n_expert] seen[e] == seen_gen if expert e is selected by the current plan()
     uint32_t seen_gen = 0;
@@ -83,6 +84,7 @@ struct moe_cache_lru {
         n_filled = 0;
         crf.assign((size_t) n_layer*n_expert, 0.0f);
         last_use.assign((size_t) n_layer*n_expert, -1);
+        last_miss_clock.assign((size_t) n_layer*n_expert, -1);
         clock.assign(n_layer, 0);
         seen.assign(n_expert, 0);
         seen_gen = 0;
@@ -268,6 +270,7 @@ struct moe_cache_lru {
                     }
                 }
                 slots[e] = n_slots + z;
+                last_miss_clock[make_key(il, e)] = clock[il];
                 cpu.push_back({ e, n_slots + z });
                 i++;
             }
@@ -287,6 +290,7 @@ struct moe_cache_lru {
             const int32_t key = make_key(il, e);
             key_of[s] = key;
             slots[e]  = s;
+            last_miss_clock[key] = clock[il];
             move(s, class_of(key));
             fills.push_back({ e, s });
         }
@@ -1892,6 +1896,94 @@ struct llama_moe_cache::impl {
         return out->active;
     }
 
+    bool sample_expert_map(uint32_t max_cells, llama_moe_cache_expert_map * out) const {
+        if (!out || groups.empty() || max_cells == 0) {
+            return false;
+        }
+        *out = {};
+
+        struct cached_layer_span {
+            int32_t  il;
+            int32_t  ig;
+            uint32_t offset;
+            uint32_t n_exp;
+        };
+        std::vector<cached_layer_span> spans;
+        spans.reserve(layers.size());
+
+        uint32_t total = 0;
+        uint32_t vram  = 0;
+        for (int32_t il = 0; il < (int32_t) layers.size(); ++il) {
+            const layer & l = layers[il];
+            if (l.ig < 0 || l.slot_map == nullptr) {
+                continue;
+            }
+            const group & g = groups[l.ig];
+            const uint32_t n_exp = (uint32_t) l.slot_map->ne[1];
+            const int32_t * sm = (const int32_t *) l.slot_map->data;
+            for (uint32_t e = 0; e < n_exp; ++e) {
+                if (sm[e] < g.n_slots) {
+                    vram++;
+                }
+            }
+            spans.push_back({ il, l.ig, total, n_exp });
+            total += n_exp;
+        }
+        if (total == 0) {
+            return false;
+        }
+
+        const uint32_t n_cells = std::min<uint32_t>(total, std::min<uint32_t>(max_cells, LLAMA_MOE_CACHE_MAP_MAX_CELLS));
+        out->n_total   = total;
+        out->n_vram    = vram;
+        out->n_ram     = total > vram ? (total - vram) : 0;
+        out->n_sampled = n_cells;
+
+        size_t si = 0;
+        for (uint32_t i = 0; i < n_cells; ++i) {
+            const uint32_t flat = (uint32_t) (((uint64_t) i * (uint64_t) total) / (uint64_t) n_cells);
+            while (si + 1 < spans.size() && flat >= spans[si].offset + spans[si].n_exp) {
+                si++;
+            }
+            const auto & sp = spans[si];
+            const int32_t il = sp.il;
+            const int32_t e  = (int32_t) (flat - sp.offset);
+            const group & g  = groups[sp.ig];
+            const int32_t * sm = (const int32_t *) layers[il].slot_map->data;
+            const int32_t slot = sm[e];
+
+            uint8_t tier = 1; // RAM
+            if (slot < g.n_slots) {
+                tier = 0; // VRAM
+            } else if (slot < g.n_slots + n_zero) {
+                tier = 2; // CPU miss
+            }
+
+            uint8_t heat = 0;
+            uint8_t miss = 0;
+            const int32_t key = g.lru.make_key(il, e);
+            if (key >= 0 && (size_t) key < g.lru.last_use.size()) {
+                if (g.lru.last_use[key] >= 0) {
+                    const float score = g.lru.decayed_crf(il, key);
+                    const float norm  = 1.0f - std::exp(-std::max(0.0f, score) / 2.2f);
+                    heat = (uint8_t) std::clamp<int>((int) std::lround(norm * 14.0f) + 1, 1, 15);
+                }
+                if ((size_t) key < g.lru.last_miss_clock.size() && g.lru.last_miss_clock[key] >= 0) {
+                    const int64_t age = g.lru.clock[il] - g.lru.last_miss_clock[key];
+                    if (age >= 0 && age <= 32) {
+                        miss = 1;
+                    }
+                }
+            }
+
+            out->tier[i] = tier;
+            out->heat[i] = heat;
+            out->miss[i] = miss;
+        }
+
+        return true;
+    }
+
     int32_t resize_vram_impl(int64_t reserve_mib, int32_t device_idx, int64_t floor_mib, llama_moe_cache_vram_status * out_status) {
         if (groups.empty()) {
             return -1;
@@ -2188,4 +2280,8 @@ bool llama_moe_cache::is_borrowed() const {
 
 bool llama_moe_cache::get_vram_status(llama_moe_cache_vram_status * out_status) const {
     return pimpl->get_vram_status(out_status);
+}
+
+bool llama_moe_cache::sample_expert_map(uint32_t max_cells, llama_moe_cache_expert_map * out_map) const {
+    return pimpl->sample_expert_map(max_cells, out_map);
 }
