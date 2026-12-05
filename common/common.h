@@ -646,21 +646,22 @@ struct common_params {
 
     size_t  moe_cache_size         = 0;                 // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
     bool    moe_cache_auto         = false;             // auto-size MoE cache at startup to fill free VRAM minus vram_reserve_mib
-    int64_t vram_reserve_mib       = 700;               // baseline VRAM in MiB to keep free on GPU (default: 700)
+    int64_t vram_reserve_mib       = 0;                 // baseline VRAM in MiB to keep free on GPU (default: 0; internal 320 MiB CUDA VMM floor always enforced)
     float   moe_cache_cpu_share    = 0.0f;              // share of the MoE cache misses computed on the CPU instead of uploaded
     int32_t moe_cache_max_batch    = 32;                // max ubatch using per-slot MoE cache before bulk streaming
-    bool    vram_elastic           = false;             // enable runtime elastic VRAM resize (POST /v1/vram) for MoE cache
-    int32_t vram_segment_mib       = 512;               // elastic VRAM resize granularity in MiB (default: 512, min: 64)
+    bool    vram_elastic           = false;             // enable runtime elastic VRAM resize (POST /v1/vram) for MoE cache (auto-on with auto/borrow/on-demand)
+    bool    vram_elastic_set       = false;             // true if user explicitly passed --vram-elastic or --no-vram-elastic
+    int32_t vram_segment_mib       = 64;                // elastic VRAM resize granularity in MiB (default: 64, min: 64)
     bool    mmproj_on_demand       = false;             // lazy-load mmproj on first media request and unload when idle
     int32_t mmproj_idle_timeout    = 120;               // seconds of inactivity before unloading on-demand mmproj (default: 120)
     int32_t mmproj_vram_reserve    = 2048;              // MiB to free from elastic MoE cache before loading GPU mmproj (default: 2048)
     bool    prefill_auto_ubatch    = false;             // auto-scale n_ubatch/n_batch from free VRAM for high prefill
     int32_t prefill_max_ubatch     = 8192;              // max ubatch size for --prefill-auto-ubatch (default: 8192, up to 32768)
     bool    prefill_borrow         = false;             // server-coordinated MoE cache borrowing for long prompts
-    int32_t decode_ubatch          = 0;                 // startup/decode compute graph ubatch cap (0 = n_ubatch, or min(n_ubatch, 512) with --prefill-borrow)
-    int32_t prefill_borrow_min_tokens = 4096;           // minimum remaining prompt tokens to enter prefill borrow
+    int32_t decode_ubatch          = 0;                 // startup/decode compute graph ubatch cap (0 = n_ubatch, or min(n_ubatch, 1024) with --prefill-borrow)
+    int32_t prefill_borrow_min_tokens = 4096;           // minimum remaining prompt tokens to trigger prefill borrow
     int32_t prefill_borrow_floor_mib  = 2048;           // minimum MoE cache floor in MiB during prefill borrow (segment-aligned)
-    int32_t prefill_borrow_sync_warm  = 512;            // global max slots synchronously re-warmed on restore before async trickle-fill
+    int32_t prefill_borrow_sync_warm  = 256;            // global max slots synchronously re-warmed on restore before async trickle-fill
     int32_t checkpoint_interval    = 0;                 // RAM-only periodic mid-prompt checkpoint interval in tokens (e.g. 16384; 0 = disabled, zero disk writes)
     std::string moe_cache_profile_load;                 // path to pre-warm MoE cache on startup
     std::string moe_cache_profile_save;                 // path to save hot MoE experts once on exit

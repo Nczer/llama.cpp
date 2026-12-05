@@ -356,9 +356,9 @@ llama_context::llama_context(
     cparams.moe_cache_size         = params.moe_cache_size;
     cparams.moe_cache_cpu_share    = params.moe_cache_cpu_share;
     cparams.moe_cache_max_batch    = params.moe_cache_max_batch > 0 ? params.moe_cache_max_batch : 32;
-    cparams.moe_cache_segment_size = params.moe_cache_segment_size >= 64ULL*1024*1024 ? params.moe_cache_segment_size : 512ULL*1024*1024;
+    cparams.moe_cache_segment_size = params.moe_cache_segment_size >= 64ULL*1024*1024 ? params.moe_cache_segment_size : 64ULL*1024*1024;
     cparams.moe_cache_auto         = params.moe_cache_auto;
-    cparams.vram_reserve_mib       = params.vram_reserve_mib >= 0 ? params.vram_reserve_mib : 700;
+    cparams.vram_reserve_mib       = params.vram_reserve_mib >= 0 ? params.vram_reserve_mib : 0;
     cparams.moe_cache_profile_load = params.moe_cache_profile_load ? params.moe_cache_profile_load : "";
     cparams.moe_cache_profile_save = params.moe_cache_profile_save ? params.moe_cache_profile_save : "";
     cparams.prefill_borrow         = params.prefill_borrow;
@@ -366,7 +366,7 @@ llama_context::llama_context(
     if (params.prefill_borrow_decode_ubatch > 0) {
         cparams.prefill_borrow_decode_ubatch = std::min<uint32_t>(cparams.n_ubatch, params.prefill_borrow_decode_ubatch);
     } else if (cparams.prefill_borrow) {
-        cparams.prefill_borrow_decode_ubatch = std::min<uint32_t>(cparams.n_ubatch, 512u);
+        cparams.prefill_borrow_decode_ubatch = std::min<uint32_t>(cparams.n_ubatch, 1024u);
     } else {
         cparams.prefill_borrow_decode_ubatch = cparams.n_ubatch;
     }
@@ -4706,9 +4706,9 @@ llama_context_params llama_context_default_params() {
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
         /*.moe_cache_max_batch         =*/ 32,
-        /*.moe_cache_segment_size      =*/ 512ULL * 1024 * 1024,
+        /*.moe_cache_segment_size      =*/ 64ULL * 1024 * 1024,
         /*.moe_cache_auto              =*/ false,
-        /*.vram_reserve_mib            =*/ 700,
+        /*.vram_reserve_mib            =*/ 0,
         /*.moe_cache_profile_load      =*/ nullptr,
         /*.moe_cache_profile_save      =*/ nullptr,
         /*.prefill_borrow              =*/ false,
