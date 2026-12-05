@@ -1,6 +1,6 @@
 # Custom Patches on Top of Upstream `llama.cpp`
 
-- **Upstream merge base:** `origin/master` @ `df636cd87` (tag `b12981`)
+- **Upstream rebase base:** `origin/master` @ `a105b1924`
 - **Scope:** Elastic VRAM & auto-sized MoE expert cache, prefill arena borrowing, Ashlar exclusive 1-DMA expert blobs & host auto-pinning, built-in MTP VRAM budgeting & windowing, on-demand `mmproj`, live `/monitor` dashboard, and dense/expert GGUF splitting.
 
 ---
@@ -23,13 +23,15 @@
   - `--prefill-borrow`, `--decode-ubatch N`, `--prefill-borrow-min-tokens N`, `--prefill-borrow-floor-mib N`, `--prefill-borrow-sync-warm N`.
   - Temporarily shrinks the elastic MoE cache during long prompts (`>= prefill-borrow-min-tokens`) to allocate a larger prefill compute graph, restores the arena at the prompt→decode handoff with `warm_group_experts()` restoring the hottest experts, and preserves the borrowed graph if `sched_reserve()` re-runs mid-prompt.
 
-### C. Ashlar Exclusive 1-DMA Expert Blobs & Auto-Pinning
-- **Files:** `src/llama-model-loader.h`, `src/llama-model-loader.cpp`, `src/llama-moe-cache.cpp`, `src/llama-context.cpp`
+### C. Ashlar Exclusive 1-DMA Expert Blobs, Auto-Pinning & Async Overlap
+- **Files:** `src/llama-model-loader.h`, `src/llama-model-loader.cpp`, `src/llama-mmap.h`, `src/llama-mmap.cpp`, `src/llama-moe-cache.cpp`, `src/llama-context.cpp`, `src/llama-graph.h`, `src/llama-graph.cpp`, `src/models/qwen4exp.cpp`, `src/models/qwen35moe.cpp`, `ggml/src/ggml-backend.cpp`, `ggml/src/ggml-cuda/{common.cuh,graph.cuh,ggml-cuda.cu}`, `ggml/src/ggml-vulkan/{ggml-vulkan-types.h,ggml-vulkan.cpp}`
 - **What it adds:**
-  - Loads `.ashlar/` bundles (`ashlar.exclusive_blobs = true`) storing routed FFN expert weights once in `model.experts.blobs` with contiguous per-expert `[gate|up|down]` (or `[gate_up|down]`) layout (`nb[2] = blob_bytes`), zero changes to `ggml`.
+  - Loads `.ashlar/` bundles (`ashlar.exclusive_blobs = true`) storing routed FFN expert weights once in `model.experts.blobs` with contiguous per-expert `[gate|up|down]` (or `[gate_up|down]`) layout (`nb[2] = blob_bytes`).
   - Auto-detects strided blob groups in `llama_moe_cache`, allocates one contiguous VRAM `blob_bank` with `ggml_view_3d` projection views, and uploads each missing expert in **1 async DMA** instead of 3.
-  - Automatically applies `MADV_NOHUGEPAGE` and registers up to `MemAvailable - 6 GiB` (override via `LLAMA_ASHLAR_PIN_MIB`) of per-layer hot experts via `ggml_backend_register_host_buffer` (`cudaHostRegister`) for zero-copy pinned 1-DMA under `mmap`.
-  - Safe strided-to-compact copy paths in `llama_moe_cache::copy_experts()` and `llama_context::sched_copy_experts()` for large-batch prefill.
+  - Automatically applies `MADV_NOHUGEPAGE`, `PROT_READ|PROT_WRITE` `MAP_PRIVATE` mapping on blob files, and registers up to `MemAvailable - 6 GiB` (override via `LLAMA_ASHLAR_PIN_MIB`) of per-layer hot experts via `ggml_backend_register_host_buffer` (`cudaHostRegisterPortable`) for zero-copy pinned 1-DMA under `mmap`.
+  - Safe strided-to-compact copy paths in `llama_moe_cache::copy_experts()`, `llama_context::sched_copy_experts()`, and `ggml-backend.cpp` for large-batch prefill.
+  - **Async copy stream / transfer queue overlap (`LLAMA_ASHLAR_COPY_STREAM`, default `1`):** Schedules dense shared experts (`ffn_*_shexp` + gate) in `build_overlap` between `moe_cache->build_lookup()` and `MUL_MAT_ID` (on `qwen4exp` and `qwen35moe` incl. MTP), overlapping GPU compute with 1-DMA H2D on a dedicated CUDA `ashlar_copy_stream` (splitting CUDA graph capture before `MUL_MAT_ID`) or Vulkan's `transfer_queue` + deferred `transfer_semaphore` wait.
+  - **Spin-then-yield D2H sync & pinned router IDs (`LLAMA_ASHLAR_SPIN_US`, default `250` µs):** Polls `cudaEventQuery` with `pause`/`yield` before sleeping and uses a 4 KiB page-locked host buffer for router IDs D2H to eliminate OS wakeup jitter during decode.
 
 ### D. Built-in MTP VRAM Accounting, Warnings & Windowing (`--mtp-window`)
 - **Files:** `include/llama.h`, `src/llama-cparams.h`, `src/llama-context.cpp`, `src/llama-model.cpp`, `common/common.h`, `common/arg.cpp`, `common/speculative.cpp`, `tools/server/server-context.cpp`

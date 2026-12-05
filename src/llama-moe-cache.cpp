@@ -1018,14 +1018,26 @@ struct llama_moe_cache::impl {
     // LLAMA_MOE_CACHE_TRACE: the selected experts of each slot lookup, for a simulator of the cache
     FILE * trace = nullptr;
 
-    // Ashlar auto-pinned host blob ranges (unregistered cleanly in ~impl)
-    using host_reg_fn   = bool (*)(void *, size_t);
-    using host_unreg_fn = void (*)(void *);
+    // Ashlar auto-pinned host blob ranges & CUDA runtime hooks (unregistered cleanly in ~impl)
+    using host_reg_fn           = bool (*)(void *, size_t);
+    using host_unreg_fn         = void (*)(void *);
+    using spin_sync_fn          = void (*)(ggml_backend_t, int);
+    using ashlar_copy_async_fn  = void (*)(ggml_backend_t, ggml_tensor *, const void *, size_t, size_t, bool);
+    using ashlar_copy_commit_fn = void (*)(ggml_backend_t);
     struct pinned_range {
         void        * ptr;
         host_unreg_fn unreg;
     };
     std::vector<pinned_range> ashlar_pinned;
+
+    int32_t *             ids_pinned              = nullptr;
+    size_t                ids_pinned_cap          = 0;
+    host_unreg_fn         ids_pinned_unreg        = nullptr;
+    spin_sync_fn          cuda_spin_sync          = nullptr;
+    ashlar_copy_async_fn  cuda_ashlar_copy_async  = nullptr;
+    ashlar_copy_commit_fn cuda_ashlar_copy_commit = nullptr;
+    int                   ashlar_spin_us          = 250;
+    bool                  ashlar_use_copy_stream  = true;
 
     // slot maps in host memory
     ggml_context_ptr ctx_host;
@@ -1457,6 +1469,7 @@ struct llama_moe_cache::impl {
 
         if (!no_alloc) {
             pin_ashlar_blobs();
+            init_ashlar_runtime();
             const auto mappings = model.get_mappings();
 
             // pin the mmap'd host experts that fit in the pin budget so their uploads use fast DMA
@@ -1724,11 +1737,85 @@ struct llama_moe_cache::impl {
         }
     }
 
+    void init_ashlar_runtime() {
+        if (const char * env = getenv("LLAMA_ASHLAR_SPIN_US"); env != nullptr && *env != '\0') {
+            ashlar_spin_us = std::max(0, std::atoi(env));
+        }
+        if (const char * env = getenv("LLAMA_ASHLAR_COPY_STREAM"); env != nullptr && *env != '\0') {
+            ashlar_use_copy_stream = (std::atoi(env) != 0);
+        }
+
+#ifdef __linux__
+        setenv("GGML_CUDA_REGISTER_HOST", "1", 0);
+#endif
+        host_reg_fn   reg_fn   = nullptr;
+        host_unreg_fn unreg_fn = nullptr;
+        for (const device & d : devices) {
+            if (d.host_bytes == 0) {
+                continue;
+            }
+            ggml_backend_dev_t dev = ggml_backend_get_device(d.backend);
+            ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+            if (!reg) {
+                continue;
+            }
+            if (!cuda_spin_sync) {
+                cuda_spin_sync = (spin_sync_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_ashlar_spin_sync");
+            }
+            if (!cuda_ashlar_copy_async) {
+                cuda_ashlar_copy_async = (ashlar_copy_async_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_ashlar_copy_async");
+            }
+            if (!cuda_ashlar_copy_commit) {
+                cuda_ashlar_copy_commit = (ashlar_copy_commit_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_ashlar_copy_commit");
+            }
+            if (!reg_fn || !unreg_fn) {
+                reg_fn   = (host_reg_fn)   ggml_backend_reg_get_proc_address(reg, "ggml_backend_register_host_buffer");
+                unreg_fn = (host_unreg_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_unregister_host_buffer");
+            }
+        }
+
+        // Allocate a 4 KiB page-aligned pinned host buffer for router IDs D2H (eliminates CUDA staging bounce)
+        if (reg_fn && unreg_fn) {
+            const size_t ids_bytes = 4096;
+            void * ptr = nullptr;
+#ifdef __linux__
+            if (posix_memalign(&ptr, 4096, ids_bytes) != 0) {
+                ptr = nullptr;
+            }
+#else
+            ptr = std::aligned_alloc(4096, ids_bytes);
+#endif
+            if (ptr != nullptr) {
+                if (reg_fn(ptr, ids_bytes)) {
+                    ids_pinned       = (int32_t *) ptr;
+                    ids_pinned_cap   = ids_bytes / sizeof(int32_t);
+                    ids_pinned_unreg = unreg_fn;
+                } else {
+                    std::free(ptr);
+                }
+            }
+        }
+
+        if (cuda_spin_sync || cuda_ashlar_copy_async || ids_pinned) {
+            LLAMA_LOG_INFO("llama_moe_cache: Ashlar Phase 2 runtime active (copy_stream=%s, spin_us=%d, pinned_ids=%s)\n",
+                (ashlar_use_copy_stream && cuda_ashlar_copy_async && cuda_ashlar_copy_commit) ? "on" : "off",
+                cuda_spin_sync ? ashlar_spin_us : 0,
+                ids_pinned ? "on" : "off");
+        }
+    }
+
     ~impl() {
         if (!no_alloc_flag && !profile_save_path.empty()) {
             save_profile(profile_save_path);
         }
         log_stats();
+        if (ids_pinned != nullptr) {
+            if (ids_pinned_unreg != nullptr) {
+                ids_pinned_unreg(ids_pinned);
+            }
+            std::free(ids_pinned);
+            ids_pinned = nullptr;
+        }
         for (const auto & pr : ashlar_pinned) {
             pr.unreg(pr.ptr);
         }
@@ -1864,9 +1951,24 @@ struct llama_moe_cache::impl {
         GGML_ASSERT(n_used > 0 && ggml_nelements(sel) % n_used == 0);
         const int64_t n_tokens = ggml_nelements(sel)/n_used;
 
-        ids.resize(ggml_nelements(sel));
-        ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
-        ggml_backend_synchronize(backend);
+        const size_t n_ids = ggml_nelements(sel);
+        if (ids_pinned != nullptr && n_ids <= ids_pinned_cap) {
+            ggml_backend_tensor_get_async(backend, sel, ids_pinned, 0, ggml_nbytes(sel));
+            if (cuda_spin_sync != nullptr) {
+                cuda_spin_sync(backend, ashlar_spin_us);
+            } else {
+                ggml_backend_synchronize(backend);
+            }
+            ids.assign(ids_pinned, ids_pinned + n_ids);
+        } else {
+            ids.resize(n_ids);
+            ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
+            if (cuda_spin_sync != nullptr) {
+                cuda_spin_sync(backend, ashlar_spin_us);
+            } else {
+                ggml_backend_synchronize(backend);
+            }
+        }
 
         if (trace != nullptr) {
             write_trace(il, n_used);
@@ -1898,28 +2000,51 @@ struct llama_moe_cache::impl {
         // upload the missing experts, consecutive experts going to consecutive slots are uploaded together
         size_t bytes = 0;
         if (g.is_blob) {
+            const bool use_copy_stream = ashlar_use_copy_stream && cuda_ashlar_copy_async != nullptr && cuda_ashlar_copy_commit != nullptr;
+            bool did_copy_stream = false;
             const uint8_t * host_base = (const uint8_t *) l.experts[0]->data;
             for (size_t i = 0; i < fills.size();) {
                 size_t n = 1;
                 while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
                     n++;
                 }
-                ggml_backend_tensor_set_async(backend, g.blob_bank,
-                    host_base + (size_t) fills[i].expert * g.blob_bytes,
-                    (size_t) fills[i].slot * g.blob_bytes,
-                    n * g.blob_bytes);
+                if (use_copy_stream) {
+                    cuda_ashlar_copy_async(backend, g.blob_bank,
+                        host_base + (size_t) fills[i].expert * g.blob_bytes,
+                        (size_t) fills[i].slot * g.blob_bytes,
+                        n * g.blob_bytes,
+                        !did_copy_stream);
+                    did_copy_stream = true;
+                } else {
+                    ggml_backend_tensor_set_async(backend, g.blob_bank,
+                        host_base + (size_t) fills[i].expert * g.blob_bytes,
+                        (size_t) fills[i].slot * g.blob_bytes,
+                        n * g.blob_bytes);
+                }
                 bytes += n * g.blob_bytes;
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                     for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
                         if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
                             const int64_t rows = g.scale_rows[ip][k];
                             const size_t scale_size = rows * sizeof(float);
-                            ggml_backend_tensor_set_async(backend, scale_bank, l.scales[ip][k].data() + fills[i].expert*rows, fills[i].slot*scale_size, n*scale_size);
+                            if (use_copy_stream) {
+                                cuda_ashlar_copy_async(backend, scale_bank,
+                                    l.scales[ip][k].data() + fills[i].expert*rows,
+                                    fills[i].slot*scale_size,
+                                    n*scale_size,
+                                    !did_copy_stream);
+                                did_copy_stream = true;
+                            } else {
+                                ggml_backend_tensor_set_async(backend, scale_bank, l.scales[ip][k].data() + fills[i].expert*rows, fills[i].slot*scale_size, n*scale_size);
+                            }
                             bytes += n * scale_size;
                         }
                     }
                 }
                 i += n;
+            }
+            if (did_copy_stream) {
+                cuda_ashlar_copy_commit(backend);
             }
         } else {
             for (size_t ip = 0; ip < l.experts.size(); ++ip) {

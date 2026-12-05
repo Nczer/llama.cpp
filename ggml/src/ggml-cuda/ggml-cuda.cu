@@ -79,6 +79,7 @@
 #include <array>
 #include <atomic>
 #include <charconv>
+#include <chrono>
 #include <cinttypes>
 #include <condition_variable>
 #include <cstddef>
@@ -93,6 +94,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
@@ -1004,6 +1006,18 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
+    }
+    if (ashlar_copy_stream != nullptr) {
+        CUDA_CHECK(cudaStreamDestroy(ashlar_copy_stream));
+    }
+    if (ashlar_compute_ready_event != nullptr) {
+        CUDA_CHECK(cudaEventDestroy(ashlar_compute_ready_event));
+    }
+    if (ashlar_copy_done_event != nullptr) {
+        CUDA_CHECK(cudaEventDestroy(ashlar_copy_done_event));
+    }
+    if (ashlar_spin_event != nullptr) {
+        CUDA_CHECK(cudaEventDestroy(ashlar_spin_event));
     }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
@@ -3302,7 +3316,21 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 }
 #endif // USE_CUDA_GRAPH
 
-static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
+static int ggml_cuda_ashlar_find_overlap_split(const ggml_cgraph * cgraph) {
+    bool seen_mul_mat = false;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (node->op == GGML_OP_MUL_MAT_ID) {
+            return seen_mul_mat ? i : -1;
+        }
+        if (node->op == GGML_OP_MUL_MAT) {
+            seen_mul_mat = true;
+        }
+    }
+    return -1;
+}
+
+static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key, int ashlar_split_idx) {
     bool graph_evaluated_or_captured = false;
 
     // flag used to determine whether it is an integrated_gpu
@@ -3410,6 +3438,17 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
 #ifdef USE_CUDA_GRAPH
+                // Ashlar Phase 2: split CUDA graph right before the first MUL_MAT_ID so shared-expert
+                // compute in chunk 0 overlaps with the async 1-DMA on ashlar_copy_stream
+                if (use_cuda_graph && ashlar_split_idx >= 0 && graph->ashlar_wait_before_chunk < 0 && i >= ashlar_split_idx && !is_concurrent_event_active) {
+                    ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
+                    graph->ashlar_wait_before_chunk = (int) n_chunks;
+                    cuda_ctx->ashlar_wait_copy_done();
+                    CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
+                    if (chunk_size > 0) {
+                        chunk_end = i + chunk_size;
+                    }
+                }
                 // fused nodes are skipped together, so a cut never splits a fusion
                 // a concurrent region must join before its capture can end
                 if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active) {
@@ -3456,6 +3495,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
                     continue;
+                }
+
+                if (!use_cuda_graph && cuda_ctx->ashlar_copy_pending && node->op == GGML_OP_MUL_MAT_ID) {
+                    cuda_ctx->ashlar_wait_copy_done();
                 }
 
                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
@@ -3521,11 +3564,18 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
     if (use_cuda_graph && !cuda_graph_update_required) {
         // the chunks were launched during capture, otherwise launch them here
-        for (cudaGraphExec_t instance : graph->instances) {
-            CUDA_CHECK(cudaGraphLaunch(instance, cuda_ctx->stream()));
+        if (cuda_ctx->ashlar_copy_pending && graph->ashlar_wait_before_chunk < 0) {
+            cuda_ctx->ashlar_wait_copy_done();
+        }
+        for (size_t idx = 0; idx < graph->instances.size(); ++idx) {
+            if (cuda_ctx->ashlar_copy_pending && (int) idx == graph->ashlar_wait_before_chunk) {
+                cuda_ctx->ashlar_wait_copy_done();
+            }
+            CUDA_CHECK(cudaGraphLaunch(graph->instances[idx], cuda_ctx->stream()));
         }
 #else
         GGML_UNUSED(graph_key);
+        GGML_UNUSED(ashlar_split_idx);
         graph_evaluated_or_captured = true;
 #endif  // USE_CUDA_GRAPH
     }
@@ -3598,6 +3648,20 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 #endif // USE_CUDA_GRAPH
 
+    int ashlar_split_idx = -1;
+#ifdef USE_CUDA_GRAPH
+    if (use_cuda_graph && cuda_graph_update_required) {
+        graph->ashlar_wait_before_chunk = -1;
+        if (cuda_ctx->ashlar_overlap_enabled && cuda_ctx->stream_context().concurrent_events.empty()) {
+            ashlar_split_idx = ggml_cuda_ashlar_find_overlap_split(cgraph);
+        }
+        if (cuda_ctx->ashlar_copy_pending && ashlar_split_idx < 0) {
+            cuda_ctx->ashlar_wait_copy_done();
+            graph->ashlar_wait_before_chunk = 0;
+        }
+    }
+#endif // USE_CUDA_GRAPH
+
     if (use_cuda_graph && cuda_graph_update_required) {
         // Start CUDA graph capture
         {
@@ -3608,7 +3672,11 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
     }
 
-    ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
+    ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key, ashlar_split_idx);
+
+    if (cuda_ctx->ashlar_copy_pending) {
+        cuda_ctx->ashlar_wait_copy_done();
+    }
 
     return GGML_STATUS_SUCCESS;
 }
@@ -4883,6 +4951,71 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
+static void ggml_backend_cuda_spin_sync(ggml_backend_t backend, int spin_us) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+    if (spin_us <= 0) {
+        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+        return;
+    }
+    if (cuda_ctx->ashlar_spin_event == nullptr) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx->ashlar_spin_event, cudaEventDisableTiming));
+    }
+    CUDA_CHECK(cudaEventRecord(cuda_ctx->ashlar_spin_event, cuda_ctx->stream()));
+    const auto t0 = std::chrono::steady_clock::now();
+    int iters = 0;
+    for (;;) {
+        cudaError_t err = cudaEventQuery(cuda_ctx->ashlar_spin_event);
+        if (err == cudaSuccess) {
+            return;
+        }
+        if (err != cudaErrorNotReady) {
+            CUDA_CHECK(err);
+            return;
+        }
+        if ((++iters & 15) == 0) {
+            const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            if (elapsed_us >= spin_us) {
+                CUDA_CHECK(cudaEventSynchronize(cuda_ctx->ashlar_spin_event));
+                return;
+            }
+        }
+#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
+        asm volatile("pause" ::: "memory");
+#elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+        asm volatile("yield" ::: "memory");
+#else
+        std::this_thread::yield();
+#endif
+    }
+}
+
+static void ggml_backend_cuda_ashlar_copy_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size, bool first_in_batch) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+    if (cuda_ctx->ashlar_copy_stream == nullptr) {
+        CUDA_CHECK(cudaStreamCreateWithFlags(&cuda_ctx->ashlar_copy_stream, cudaStreamNonBlocking));
+        CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx->ashlar_compute_ready_event, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx->ashlar_copy_done_event, cudaEventDisableTiming));
+    }
+    cuda_ctx->ashlar_overlap_enabled = true;
+    if (first_in_batch) {
+        CUDA_CHECK(cudaEventRecord(cuda_ctx->ashlar_compute_ready_event, cuda_ctx->stream()));
+        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->ashlar_copy_stream, cuda_ctx->ashlar_compute_ready_event, 0));
+    }
+    CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->ashlar_copy_stream));
+}
+
+static void ggml_backend_cuda_ashlar_copy_commit(ggml_backend_t backend) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+    if (cuda_ctx->ashlar_copy_stream != nullptr && cuda_ctx->ashlar_copy_done_event != nullptr) {
+        CUDA_CHECK(cudaEventRecord(cuda_ctx->ashlar_copy_done_event, cuda_ctx->ashlar_copy_stream));
+        cuda_ctx->ashlar_copy_pending = true;
+    }
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
@@ -4907,6 +5040,15 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
+    }
+    if (strcmp(name, "ggml_backend_ashlar_spin_sync") == 0) {
+        return (void *)ggml_backend_cuda_spin_sync;
+    }
+    if (strcmp(name, "ggml_backend_ashlar_copy_async") == 0) {
+        return (void *)ggml_backend_cuda_ashlar_copy_async;
+    }
+    if (strcmp(name, "ggml_backend_ashlar_copy_commit") == 0) {
+        return (void *)ggml_backend_cuda_ashlar_copy_commit;
     }
     return nullptr;
 }
