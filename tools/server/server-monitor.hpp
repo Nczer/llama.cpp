@@ -980,7 +980,7 @@ function renderExperts(d) {
     const op  = em.tier.map((t, i) => {
       const h = (em.heat && em.heat[i]) || 0;
       if (t === 0) return (0.28 + 0.70 * (h / 15)).toFixed(2);
-      return (0.24 + 0.56 * (h / 15)).toFixed(2);
+      return (0.38 + 0.48 * (h / 15)).toFixed(2);
     });
     paintHexMap(cls, op);
     const missCount = em.miss ? em.miss.reduce((a, b) => a + (b ? 1 : 0), 0) : 0;
