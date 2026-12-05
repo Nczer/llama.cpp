@@ -214,6 +214,12 @@ struct llama_context {
 
     llama_memory_breakdown memory_breakdown() const;
 
+    int32_t  moe_cache_vram_resize(int64_t reserve_mib, int32_t device_idx, llama_moe_cache_vram_status * out_status);
+    bool     moe_cache_vram_get_status(llama_moe_cache_vram_status * out_status) const;
+    uint32_t moe_cache_prefill_borrow_begin(uint32_t want_ubatch, int64_t total_reserve_mib, int64_t floor_mib, int64_t restore_reserve_mib, int32_t sync_warm_slots, llama_moe_cache_vram_status * out_status);
+    int32_t  moe_cache_prefill_borrow_end(int64_t restore_reserve_mib, int32_t sync_warm_slots, llama_moe_cache_vram_status * out_status);
+    size_t   moe_cache_trickle_warm(size_t max_experts);
+
     //
     // training
     //
@@ -412,7 +418,8 @@ private:
 
     sched_params sched_params_cur;
 
-    bool sched_need_reserve = true;
+    bool     sched_need_reserve = true;
+    uint32_t sched_reserved_ubatch = 0;
 
     // whether the reserve graph has a logits tensor, set in sched_reserve()
     // true until then, because the first output_reserve() runs before any graph is reserved

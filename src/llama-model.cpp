@@ -3505,6 +3505,21 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         }
                     }
 
+                    const bool use_mtp_swa =
+                        params.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
+                        cparams.mtp_n_swa > 0 &&
+                        cparams.mtp_n_swa < cparams.n_ctx_seq &&
+                        hparams.swa_type == LLAMA_SWA_TYPE_NONE;
+                    const uint32_t       eff_kv_size  = use_mtp_swa
+                        ? GGML_PAD(cparams.mtp_n_swa + std::max<uint32_t>(cparams.n_ubatch * 2, 512u), 256u)
+                        : cparams.n_ctx_seq;
+                    const uint32_t       eff_n_swa    = use_mtp_swa ? cparams.mtp_n_swa : hparams.n_swa;
+                    const llama_swa_type eff_swa_type = use_mtp_swa ? LLAMA_SWA_TYPE_STANDARD : hparams.swa_type;
+                    if (use_mtp_swa) {
+                        LLAMA_LOG_INFO("%s: [mtp-window] capping MTP KV cache to SWA window = %u (allocated %u cells vs target %u)\n",
+                                __func__, eff_n_swa, eff_kv_size, cparams.n_ctx_seq);
+                    }
+
                     if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
                         // Use hybrid-iswa for hybrid models with SWA
                         res = new llama_memory_hybrid_iswa(
@@ -3533,9 +3548,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* attn_type_k       */ params.type_k,
                             /* attn_type_v       */ params.type_v,
                             /* attn_v_trans      */ !cparams.flash_attn,
-                            /* attn_kv_size      */ cparams.n_ctx_seq,
-                            /* attn_n_swa        */ hparams.n_swa,
-                            /* attn_swa_type     */ hparams.swa_type,
+                            /* attn_kv_size      */ eff_kv_size,
+                            /* attn_n_swa        */ eff_n_swa,
+                            /* attn_swa_type     */ eff_swa_type,
                             /* recurrent_type_k  */ GGML_TYPE_F32,
                             /* recurrent_type_v  */ GGML_TYPE_F32,
                             /* recurrent_kv_size */ std::max((uint32_t) 1, cparams.n_seq_max),
@@ -3554,9 +3569,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* attn_type_k       */ params.type_k,
                             /* attn_type_v       */ params.type_v,
                             /* attn_v_trans      */ !cparams.flash_attn,
-                            /* attn_kv_size      */ cparams.n_ctx_seq,
-                            /* attn_n_swa        */ hparams.n_swa,
-                            /* attn_swa_type     */ hparams.swa_type,
+                            /* attn_kv_size      */ eff_kv_size,
+                            /* attn_n_swa        */ eff_n_swa,
+                            /* attn_swa_type     */ eff_swa_type,
                             /* recurrent_type_k  */ GGML_TYPE_F32,
                             /* recurrent_type_v  */ GGML_TYPE_F32,
                             /* recurrent_kv_size */ std::max((uint32_t) 1, cparams.n_seq_max),
@@ -3646,6 +3661,20 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     } else {
                         GGML_ASSERT(!hparams.is_swa_any());
 
+                        const bool use_mtp_swa =
+                            params.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
+                            cparams.mtp_n_swa > 0 &&
+                            cparams.mtp_n_swa < cparams.n_ctx_seq;
+                        const uint32_t       eff_kv_size  = use_mtp_swa
+                            ? GGML_PAD(cparams.mtp_n_swa + std::max<uint32_t>(cparams.n_ubatch * 2, 512u), 256u)
+                            : cparams.n_ctx_seq;
+                        const uint32_t       eff_n_swa    = use_mtp_swa ? cparams.mtp_n_swa : hparams.n_swa;
+                        const llama_swa_type eff_swa_type = use_mtp_swa ? LLAMA_SWA_TYPE_STANDARD : hparams.swa_type;
+                        if (use_mtp_swa) {
+                            LLAMA_LOG_INFO("%s: [mtp-window] capping MTP KV cache to SWA window = %u (allocated %u cells vs target %u)\n",
+                                    __func__, eff_n_swa, eff_kv_size, cparams.n_ctx_seq);
+                        }
+
                         res = new llama_kv_cache(
                                 *this,
                                 params.no_alloc,
@@ -3655,10 +3684,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                 !cparams.flash_attn,
                                 cparams.offload_kqv,
                                 cparams.kv_unified,
-                                cparams.n_ctx_seq,
+                                eff_kv_size,
                                 cparams.n_seq_max,
-                                hparams.n_swa,
-                                hparams.swa_type,
+                                eff_n_swa,
+                                eff_swa_type,
                                 nullptr,
                                 filter,
                                 nullptr,

@@ -2877,6 +2877,14 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
     }
 };
 
+struct common_speculative_adaptive_state {
+    float    ema_accept    = 0.65f; // exponential moving average of per-round acceptance rate
+    int32_t  last_drafted  = 0;
+    int32_t  rounds        = 0;
+    int32_t  cooldown_left = 0;     // when > 0, skip drafting to avoid target-verify overhead
+    uint64_t n_skipped     = 0;
+};
+
 struct common_speculative {
     common_speculative_draft_params_vec dparams;
 
@@ -2887,6 +2895,11 @@ struct common_speculative {
     std::vector<common_speculative_impl *> impl_last;
 
     std::vector<double> synth_probs;
+
+    // Adaptive cost-gated speculation
+    bool  adaptive_gate     = false;
+    float adaptive_min_rate = 0.30f;
+    std::vector<common_speculative_adaptive_state> adaptive;
 };
 
 static common_ngram_map get_common_ngram_map(
@@ -3197,6 +3210,7 @@ common_params common_base_params_to_speculative(const common_params & params) {
 
     // the MoE cache is only used by the target context
     result.moe_cache_size = 0;
+    result.moe_cache_auto = false;
 
     // dflash/dspark decode the whole noise block in a single pass and sample every block position on the backend
     // TODO: refactor such properties to be announced by the speculative types
@@ -3245,6 +3259,9 @@ common_speculative_init_result::common_speculative_init_result(
 
     if (spec_mtp) {
         cparams.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+        if (params.speculative.draft.mtp_window > 0) {
+            cparams.mtp_n_swa = (uint32_t) params.speculative.draft.mtp_window;
+        }
     }
 
     // the draft context holds as many tokens per sequence as the target context
@@ -3484,10 +3501,13 @@ common_speculative * common_speculative_init(common_params_speculative & params,
     }
 
     common_speculative_ptr result(new common_speculative {
-        /* .dparams     = */ common_speculative_draft_params_vec(n_seq),
-        /* .impls       = */ std::move(impls),
-        /* .impl_last   = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
-        /* .synth_probs = */ {},
+        /* .dparams           = */ common_speculative_draft_params_vec(n_seq),
+        /* .impls             = */ std::move(impls),
+        /* .impl_last         = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
+        /* .synth_probs       = */ {},
+        /* .adaptive_gate     = */ params.adaptive_gate,
+        /* .adaptive_min_rate = */ params.adaptive_min_rate,
+        /* .adaptive          = */ std::vector<common_speculative_adaptive_state>(n_seq),
     });
 
     const int32_t n_max_configured = common_speculative_n_max(&params);
@@ -3539,6 +3559,9 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
     if (spec == nullptr) {
         return;
     }
+    if (spec->adaptive_gate && seq_id >= 0 && seq_id < (llama_seq_id) spec->adaptive.size()) {
+        spec->adaptive[seq_id] = {};
+    }
 
     for (auto & impl : spec->impls) {
         common_time_meas tm(impl->t_begin_us, !impl->gen_perf);
@@ -3571,8 +3594,30 @@ void common_speculative_draft(common_speculative * spec) {
     {
         int n_drafting = 0;
 
-        for (auto & dp : dparams) {
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+            auto & dp = dparams[seq_id];
             GGML_ASSERT(!dp.drafting || dp.result->empty());
+
+            if (dp.drafting && spec->adaptive_gate && seq_id < (llama_seq_id) spec->adaptive.size()) {
+                auto & ad = spec->adaptive[seq_id];
+                if (ad.cooldown_left > 0) {
+                    ad.cooldown_left--;
+                    ad.n_skipped++;
+                    dp.drafting = false;
+                    spec->impl_last[seq_id] = nullptr;
+                    continue;
+                }
+                if (ad.rounds >= 4 && ad.ema_accept < 0.65f) {
+                    const int32_t base_max = dp.n_max > 0 ? dp.n_max : common_speculative_n_max(spec);
+                    if (ad.ema_accept < spec->adaptive_min_rate) {
+                        dp.n_max = std::min(base_max, 2); // probe round
+                    } else {
+                        const float t = (ad.ema_accept - spec->adaptive_min_rate) / std::max(0.01f, 0.65f - spec->adaptive_min_rate);
+                        const int32_t scaled = std::max<int32_t>(2, (int32_t) std::lround(2.0f + t * (float) (base_max - 2)));
+                        dp.n_max = std::min(base_max, scaled);
+                    }
+                }
+            }
 
             if (dp.drafting) {
                 n_drafting++;
@@ -3625,6 +3670,9 @@ void common_speculative_draft(common_speculative * spec) {
 
                     // remember which implementation was used
                     spec->impl_last[seq_id] = impl.get();
+                    if (spec->adaptive_gate && seq_id < (llama_seq_id) spec->adaptive.size()) {
+                        spec->adaptive[seq_id].last_drafted = (int32_t) result.size();
+                    }
 
                     impl->n_gen_drafts++;
                     impl->n_gen_tokens += result.size();
@@ -3657,6 +3705,19 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
     if (impl == nullptr) {
         GGML_ASSERT(n_accepted == 0);
         return;
+    }
+
+    if (spec->adaptive_gate && seq_id >= 0 && seq_id < (llama_seq_id) spec->adaptive.size()) {
+        auto & ad = spec->adaptive[seq_id];
+        if (ad.last_drafted > 0) {
+            const float rate = std::clamp((float) n_accepted / (float) ad.last_drafted, 0.0f, 1.0f);
+            ad.ema_accept = 0.85f * ad.ema_accept + 0.15f * rate;
+            ad.rounds++;
+            if (ad.rounds >= 4 && ad.ema_accept < spec->adaptive_min_rate && n_accepted == 0) {
+                ad.cooldown_left = 8;
+            }
+            ad.last_drafted = 0;
+        }
     }
 
     {

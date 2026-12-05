@@ -7,6 +7,7 @@ import {
 } from './keyboard-shortcuts.constants';
 import { ROUTES } from './routes.constants';
 import { UI_DATA_ATTRS as LIB_UI_DATA_ATTRS } from '@ggml-org/llama-ui/constants';
+import Activity from '@lucide/svelte/icons/activity';
 import Plus from '@lucide/svelte/icons/plus';
 import Search from '@lucide/svelte/icons/search';
 import Settings from '@lucide/svelte/icons/settings';
@@ -194,6 +195,11 @@ export const SIDEBAR_ACTIONS_ITEMS: DesktopIconStripItem[] = [
 		action: SidebarAction.MCP_SERVERS,
 		icon: McpLogo,
 		tooltip: 'MCP'
+	},
+	{
+		action: SidebarAction.MONITOR,
+		icon: Activity,
+		tooltip: 'Monitor'
 	},
 	{
 		action: SidebarAction.SETTINGS,

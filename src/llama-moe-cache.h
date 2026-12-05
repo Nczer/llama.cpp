@@ -1,9 +1,11 @@
 #pragma once
 
 #include "ggml-backend.h"
+#include "llama.h"
 
 #include <map>
 #include <memory>
+#include <string>
 #include <vector>
 
 struct llama_model;
@@ -43,7 +45,7 @@ public:
     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
     // cpu_share is the share of the misses computed on the CPU instead of uploaded
     // when the mmap'd experts do not fit in the RAM, the uploaded experts are read from the model files with direct I/O instead of through mmap
-    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share);
+    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, int32_t max_batch = 32, size_t segment_size = 512ULL * 1024 * 1024, const std::string & profile_load = "", const std::string & profile_save = "", bool auto_sized = false);
     ~llama_moe_cache();
 
     // the experts of w in the cache, nullptr if w is not cached
@@ -78,6 +80,14 @@ public:
     void flush_uploads(ggml_backend_t backend);
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+
+    // Elastic VRAM resize, prefill arena borrow/restore, and status reporting
+    int32_t resize_vram(int64_t reserve_mib, int32_t device_idx, llama_moe_cache_vram_status * out_status);
+    int32_t borrow_begin(int64_t total_reserve_mib, int64_t floor_mib, llama_moe_cache_vram_status * out_status = nullptr);
+    int32_t borrow_end(int64_t restore_reserve_mib, int32_t sync_warm_slots, llama_moe_cache_vram_status * out_status = nullptr);
+    size_t  trickle_warm(size_t max_experts);
+    bool    is_borrowed() const;
+    bool    get_vram_status(llama_moe_cache_vram_status * out_status) const;
 
 private:
     struct impl;

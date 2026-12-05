@@ -14,6 +14,7 @@ export enum ScrollCarouselVariant {
 export enum SidebarAction {
 	MANAGE_MODELS = 'manage-models',
 	MCP_SERVERS = 'mcp-servers',
+	MONITOR = 'monitor',
 	NEW_CHAT = 'new-chat',
 	SEARCH = 'search',
 	SETTINGS = 'settings'

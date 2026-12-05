@@ -226,6 +226,11 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     // LoRA adapters hotswap
     ctx_http.get ("/lora-adapters",            ex_wrapper(routes.get_lora_adapters));
     ctx_http.post("/lora-adapters",            ex_wrapper(routes.post_lora_adapters));
+    // Elastic VRAM management
+    ctx_http.get ("/v1/vram",                  ex_wrapper(routes.get_vram));
+    ctx_http.post("/v1/vram",                  ex_wrapper(routes.post_vram));
+    ctx_http.get ("/v1/status",                ex_wrapper(routes.get_status));
+    ctx_http.get ("/monitor",                  ex_wrapper(routes.get_monitor));
     // Save & load slots
     ctx_http.get ("/slots",                    ex_wrapper(routes.get_slots));
     ctx_http.post("/slots/:id_slot",           ex_wrapper(routes.post_slots));
@@ -600,6 +605,15 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
     routes.post_responses_tok_oai      = models_routes->proxy_post;
     routes.get_lora_adapters           = models_routes->proxy_get;
     routes.post_lora_adapters          = models_routes->proxy_post;
+    routes.get_vram                    = models_routes->proxy_diag_get;
+    routes.post_vram                   = models_routes->proxy_diag_post;
+    routes.get_status                  = models_routes->proxy_diag_get;
+    routes.get_monitor                 = [](const server_http_req &) {
+        auto res = std::make_unique<server_http_res>();
+        res->content_type = "text/html; charset=utf-8";
+        res->data = server_context::monitor_html();
+        return res;
+    };
     routes.get_slots                   = models_routes->proxy_get;
     routes.post_slots                  = models_routes->proxy_post;
 

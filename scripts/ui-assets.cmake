@@ -380,6 +380,8 @@ function(stage_sources)
         foreach(entry ${staged})
             file(REMOVE_RECURSE "${WORK_DIR}/${entry}")
         endforeach()
+        # file(GLOB) skips dot-directories; clean stale SvelteKit cache so sync never hits ENOTEMPTY
+        file(REMOVE_RECURSE "${WORK_DIR}/.svelte-kit")
     endif()
 
     file(COPY "${UI_SOURCE_DIR}/"

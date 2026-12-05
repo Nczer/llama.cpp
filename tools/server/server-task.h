@@ -32,6 +32,10 @@ enum server_task_type {
     SERVER_TASK_TYPE_GET_LORA,
     SERVER_TASK_TYPE_SET_LORA,
     SERVER_TASK_TYPE_TTS,
+    SERVER_TASK_TYPE_VRAM_RESIZE,
+    SERVER_TASK_TYPE_VRAM_STATUS,
+    SERVER_TASK_TYPE_MMPROJ_ENSURE,
+    SERVER_TASK_TYPE_STATUS,
 };
 
 // TODO: change this to more generic "response_format" to replace the "format_response_*" in server-common
@@ -246,6 +250,10 @@ struct server_task {
 
     // used by SERVER_TASK_TYPE_SET_LORA
     std::map<int, float> set_lora; // mapping adapter ID -> scale
+
+    // used by SERVER_TASK_TYPE_VRAM_RESIZE (POST /v1/vram)
+    int64_t vram_reserve_mib = 0;   // -1 = restore initial/0 reserve
+    int32_t vram_device_idx  = -1;  // -1 = all MoE cache devices
 
     // used by SERVER_TASK_TYPE_TTS
     mtmd_helper::gen_audio::inp tts_inp;
@@ -686,6 +694,28 @@ struct server_task_result_get_lora : server_task_result {
 };
 
 struct server_task_result_apply_lora : server_task_result {
+    virtual json to_json() override;
+};
+
+struct server_task_result_vram : server_task_result {
+    llama_moe_cache_vram_status status = {};
+    bool    elastic      = false;
+    bool    mmproj_loaded = false;
+    bool    mmproj_on_demand = false;
+    bool    borrow_active    = false;
+    int64_t borrow_reserve_mib = 0;
+    int32_t target_device = -1;
+
+    virtual json to_json() override;
+};
+
+struct server_task_result_mmproj_ensure : server_task_result {
+    bool loaded = false;
+    virtual json to_json() override;
+};
+
+struct server_task_result_status : server_task_result {
+    json payload;
     virtual json to_json() override;
 };
 
