@@ -1054,6 +1054,9 @@ static __global__ void flash_attn_mask_to_KV_max(
 void ggml_cuda_flash_attn_ext_compact_mask(
         const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream);
 
+void ggml_cuda_flash_attn_ext_direct_sparse_counts(
+        const ggml_tensor * mask, int32_t * counts, int32_t n_queries, cudaStream_t stream);
+
 template<int D, int ncols1, int ncols2> // D == head size
 __launch_bounds__(D, 1)
 static __global__ void flash_attn_stream_k_fixup_uniform(
@@ -1341,7 +1344,7 @@ void launch_fattn(
     GGML_ASSERT(K->nb[0] == ggml_element_size(K));
     GGML_ASSERT(V->nb[0] == ggml_element_size(V));
 
-    GGML_ASSERT(!mask || mask->type == GGML_TYPE_F16);
+    GGML_ASSERT(!mask || mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_I32);
 
     ggml_cuda_pool & pool = ctx.pool();
     cudaStream_t main_stream = ctx.stream();
@@ -1367,23 +1370,33 @@ void launch_fattn(
     size_t nb23 = V->nb[3];
 
     // sparse: a query tile of ncols1 queries shares one index list, the union of the queries' visible columns
+    // direct_sparse: mask is already a compacted I32 [n_sel, n_queries, 1, n_stream] list of live KV cell indices (-1 tail)
+    const bool direct_sparse = use_sparse && mask != nullptr && mask->type == GGML_TYPE_I32;
     int32_t n_kv_max = 0;
     size_t  n_lists  = 0;
     if (use_sparse) {
         GGML_ASSERT(mask != nullptr);
-        const int32_t n_kv_max_query = ggml_get_op_params_i32(KQV, 4);
-        GGML_ASSERT(n_kv_max_query > 0);
-        n_kv_max = std::min<int64_t>(K->ne[1], int64_t(ncols1)*n_kv_max_query);
+        const int ntiles_x_sparse = (Q->ne[1] + ncols1 - 1) / ncols1;
+        n_lists = size_t(ntiles_x_sparse) * mask->ne[3];
+        if (direct_sparse) {
+            GGML_ASSERT(ncols1 == 1);
+            GGML_ASSERT(mask->ne[1] == Q->ne[1]);
+            n_kv_max = (int32_t) mask->ne[0];
+            KV_max.alloc(n_lists);
+            ggml_cuda_flash_attn_ext_direct_sparse_counts(mask, KV_max.ptr, Q->ne[1], main_stream);
+        } else {
+            const int32_t n_kv_max_query = ggml_get_op_params_i32(KQV, 4);
+            GGML_ASSERT(n_kv_max_query > 0);
+            n_kv_max = std::min<int64_t>(K->ne[1], int64_t(ncols1)*n_kv_max_query);
 
-        n_lists = size_t((Q->ne[1] + ncols1 - 1) / ncols1) * mask->ne[3];
-
-        KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists);
-        ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream);
+            KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists);
+            ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream);
+        }
     }
 
     // the kernel reads only the rows listed by kv_rows or by the sparse indices, and row 0 for the padding
-    const int32_t * rows   = kv_rows ? (const int32_t *) kv_rows->data : use_sparse ? KV_max.ptr : nullptr;
-    const int64_t   n_rows = kv_rows ? ggml_nelements(kv_rows) : use_sparse ? int64_t(n_kv_max)*int64_t(n_lists) : 0;
+    const int32_t * rows   = kv_rows ? (const int32_t *) kv_rows->data : direct_sparse ? (const int32_t *) mask->data : use_sparse ? KV_max.ptr : nullptr;
+    const int64_t   n_rows = kv_rows ? ggml_nelements(kv_rows) : direct_sparse ? ggml_nelements(mask) : use_sparse ? int64_t(n_kv_max)*int64_t(n_lists) : 0;
 
     if (need_f16_K && K->type != GGML_TYPE_F16) {
         const size_t bs = ggml_blck_size(K->type);
@@ -1624,10 +1637,10 @@ void launch_fattn(
         (const float2 *) Q->data,
         (const char *) K_data,
         (const char *) V_data,
-        mask ? ((const half *) mask->data) : nullptr,
+        (!direct_sparse && mask) ? ((const half *) mask->data) : nullptr,
         sinks ? ((const float *) sinks->data) : nullptr,
         KV_max.ptr,
-        kv_rows ? (const int *) kv_rows->data : nullptr,
+        direct_sparse ? ((const int *) mask->data) : (kv_rows ? (const int *) kv_rows->data : nullptr),
         !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
         scale, max_bias, m0, m1, n_head_log2, logit_softcap,
         Q->ne[0], ne01, Q->ne[2], Q->ne[3],
@@ -1636,9 +1649,9 @@ void launch_fattn(
         int32_t(nb11 / sizeof(T_K_stride)), int32_t(nb12 / sizeof(T_K_stride)), int64_t(nb13 / sizeof(T_K_stride)),
         int32_t(nb21 / sizeof(T_V_stride)), int32_t(nb22 / sizeof(T_V_stride)), int64_t(nb23 / sizeof(T_V_stride)),
         mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
-        mask ? int32_t(mask->nb[1] / sizeof(half)) : 0,
-        mask ? int64_t(mask->nb[2] / sizeof(half)) : 0,
-        mask ? int64_t(mask->nb[3] / sizeof(half)) : 0,
+        (!direct_sparse && mask) ? int32_t(mask->nb[1] / sizeof(half)) : 0,
+        (!direct_sparse && mask) ? int64_t(mask->nb[2] / sizeof(half)) : 0,
+        (!direct_sparse && mask) ? int64_t(mask->nb[3] / sizeof(half)) : 0,
         fattn_bias_indexed{bias_indexed ? (const float   *) bias->data : nullptr,
                            bias_indexed ? (const int32_t *) bias_idxs->data : nullptr,
                            bias_indexed ? bias->ne[0] : 0,

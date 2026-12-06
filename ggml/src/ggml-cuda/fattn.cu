@@ -127,6 +127,49 @@ void ggml_cuda_flash_attn_ext_compact_mask(
 #endif // !defined(GGML_USE_MUSA)
 }
 
+#if !defined(GGML_USE_MUSA)
+static __global__ void flash_attn_direct_sparse_counts_kernel(
+        const int32_t * indices_ptr, int32_t * counts_ptr,
+        const int n_sel, const int n_queries, const int64_t s31, const int64_t s33) {
+    ggml_cuda_pdl_sync();
+    const int q   = blockIdx.x * blockDim.x + threadIdx.x;
+    const int seq = blockIdx.y;
+    if (q >= n_queries) {
+        return;
+    }
+    const int32_t * row = indices_ptr + seq * s33 + q * s31;
+    int lo = 0;
+    int hi = n_sel;
+    while (lo < hi) {
+        const int mid = (lo + hi) >> 1;
+        if (row[mid] >= 0) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    counts_ptr[int64_t(seq) * n_queries + q] = lo;
+    ggml_cuda_pdl_lc();
+}
+#endif // !defined(GGML_USE_MUSA)
+
+void ggml_cuda_flash_attn_ext_direct_sparse_counts(
+        const ggml_tensor * mask, int32_t * counts, int32_t n_queries, cudaStream_t stream) {
+#ifdef GGML_USE_MUSA
+    GGML_UNUSED_VARS(mask, counts, n_queries, stream);
+    GGML_ABORT("direct sparse flash attention is not supported on MUSA");
+#else
+    const int64_t s31 = mask->nb[1] / sizeof(int32_t);
+    const int64_t s33 = mask->nb[3] / sizeof(int32_t);
+    const dim3 block_dim(256, 1, 1);
+    const dim3 blocks_num((n_queries + 255) / 256, mask->ne[3], 1);
+    const ggml_cuda_kernel_launch_params launch_params(blocks_num, block_dim, 0, stream);
+    ggml_cuda_kernel_launch(flash_attn_direct_sparse_counts_kernel, launch_params,
+        (const int32_t *) mask->data, counts, int(mask->ne[0]), n_queries, s31, s33);
+    CUDA_CHECK(cudaGetLastError());
+#endif // !defined(GGML_USE_MUSA)
+}
+
 #ifdef GGML_USE_HIP
 bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_tensor * dst, const int DKQ, const int DV) {
     const ggml_tensor * Q    = dst->src[0];
@@ -212,6 +255,12 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
         return false;
     }
 
+    if (mask != nullptr && mask->type == GGML_TYPE_I32) {
+        return ((GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) || amd_mfma_available(cc)) &&
+            ncols1 == 1 && dst->src[5] == nullptr && max_bias == 0.0f && logit_softcap == 0.0f &&
+            mask->ne[0] > 0 && mask->ne[1] == Q->ne[1] && mask->ne[2] == 1;
+    }
+
     const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
 
     // the dense kernel handles up to 64/ncols2 queries per K/V pass, the single-query gather has to beat that
@@ -231,9 +280,10 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
 
 #if !defined(GGML_USE_MUSA)
     if constexpr (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 1, ncols2)) {
+        const bool direct_sparse = dst->src[3] != nullptr && dst->src[3]->type == GGML_TYPE_I32;
         // a sparse variant at the full tile width gathers the union of its queries once, prefer it for large batches
         constexpr bool has_wide_sparse = ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 64/ncols2, ncols2);
-        if (!(has_wide_sparse && Q->ne[1] > 32/ncols2) && ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, ncols2)) {
+        if ((direct_sparse || !(has_wide_sparse && Q->ne[1] > 32/ncols2)) && ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, ncols2)) {
             ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 1, ncols2, type_K, type_V>(ctx, dst);
             return;
         }
@@ -282,7 +332,7 @@ static int ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(const int cc, const ggml_
     // a mask with a head dimension is not shared by the Q heads of a K/V head
     bool use_gqa_opt = mask && mask->ne[2] == 1 && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0;
     for (const ggml_tensor * t : {Q, K, V, mask}) {
-        if (t == nullptr || ggml_is_quantized(t->type)) {
+        if (t == nullptr || ggml_is_quantized(t->type) || (t == mask && t->type == GGML_TYPE_I32)) {
             continue;
         }
         for (size_t i = 1; i < GGML_MAX_DIMS; ++i) {
@@ -672,7 +722,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     //     or if the KV cache is not padded,
     bool gqa_opt_applies = gqa_ratio >= 2 && mask && mask->ne[2] == 1 && max_bias == 0.0f && n_kv % FATTN_KQ_STRIDE == 0;
     for (const ggml_tensor * t : {Q, K, V, mask}) {
-        if (t == nullptr || ggml_is_quantized(t->type)) {
+        if (t == nullptr || ggml_is_quantized(t->type) || (t == mask && t->type == GGML_TYPE_I32)) {
             continue;
         }
         for (size_t i = 1; i < GGML_MAX_DIMS; ++i) {
@@ -763,6 +813,19 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         if (logit_softcap != 0.0f && Q->ne[0] != 128 && Q->ne[0] != 256) {
             return BEST_FATTN_KERNEL_NONE;
         }
+    }
+
+    // Direct sparse index list (mask->type == GGML_TYPE_I32): supported only by the sparse MMA kernel.
+    if (mask && mask->type == GGML_TYPE_I32) {
+        if (kv_rows || ggml_flash_attn_ext_bias_is_indexed(dst) || mask->ne[2] != 1) {
+            return BEST_FATTN_KERNEL_NONE;
+        }
+        const int ncols2 = ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst);
+        if (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(int(Q->ne[0]), int(V->ne[0]), 1, ncols2) &&
+            ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, ncols2)) {
+            return BEST_FATTN_KERNEL_MMA_F16;
+        }
+        return BEST_FATTN_KERNEL_NONE;
     }
 
     // without a bias only the MMA and vec kernels read K/V through kv_rows

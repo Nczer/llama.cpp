@@ -2769,13 +2769,14 @@ struct llama_moe_cache::impl {
             return false;
         }
         if (!no_alloc_flag) {
-            ggml_backend_buffer_clear(d.buf.get(), 0);
             d.buf_size = ggml_backend_buffer_get_size(d.buf.get());
             if (auto_sized_flag && d.buf_size > d.full_buf_size) {
                 d.full_buf_size = d.buf_size;
             }
             ggml_backend_buffer_set_usage(d.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
+            // Regular expert slots are initialized empty in slot_map and overwritten before use;
+            // zero only the tail (n_zero + 1) sentinel slots and scale banks instead of memsetting 10-16 GiB.
             for (group & g : groups) {
                 if (g.id != (int32_t) dev_id) {
                     continue;
@@ -2783,7 +2784,25 @@ struct llama_moe_cache::impl {
                 if (auto_sized_flag && g.n_slots > g.full_n_slots) {
                     g.full_n_slots = g.n_slots;
                 }
+                if (g.is_blob && g.blob_bank != nullptr) {
+                    const size_t off  = (size_t) g.n_slots * g.blob_bytes;
+                    const size_t tail = (size_t) (n_zero + 1) * g.blob_bytes;
+                    ggml_backend_tensor_memset(g.blob_bank, 0, off, tail);
+                } else {
+                    for (ggml_tensor * bank : g.banks) {
+                        if (bank != nullptr) {
+                            const size_t off  = (size_t) g.n_slots * bank->nb[2];
+                            const size_t tail = (size_t) (n_zero + 1) * bank->nb[2];
+                            ggml_backend_tensor_memset(bank, 0, off, tail);
+                        }
+                    }
+                }
                 for (const auto & banks : g.scale_banks) {
+                    for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                        if (ggml_tensor * bank = banks[k]) {
+                            ggml_backend_tensor_memset(bank, 0, 0, ggml_nbytes(bank));
+                        }
+                    }
                     if (ggml_tensor * bank = banks[LLAMA_MOE_CACHE_SCALE_INPUT]) {
                         const std::vector<float> ones(ggml_nelements(bank), 1.0f);
                         ggml_backend_tensor_set(bank, ones.data(), 0, ggml_nbytes(bank));
@@ -3103,6 +3122,11 @@ struct llama_moe_cache::impl {
                 const size_t deficit = reserve_bytes - free_b;
                 const size_t release = ((deficit + segment_size - 1) / segment_size) * segment_size;
                 target_bytes = release >= d.buf_size ? 0 : (d.buf_size - release);
+                if (borrow_active) {
+                    // rebuild_device() drops existing slots and skips re-warming while borrowed, so
+                    // allocating a multi-GiB empty arena wastes cudaMalloc time and VRAM; shrink to floor.
+                    target_bytes = 0;
+                }
                 if (floor_mib > 0) {
                     // Align floor down to segment_size to preserve the elastic segment grid.
                     const size_t raw_floor   = std::min<size_t>(d.buf_size, (size_t) floor_mib * 1024ULL * 1024ULL);

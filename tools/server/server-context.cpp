@@ -5379,12 +5379,24 @@ private:
                             && std::strcmp(arch_buf, "qwen4exp") == 0;
                         const size_t eff_n_kv = (size_t) std::clamp<int32_t>(max_prompt_n_kv, 1024, std::max<int32_t>(n_ctx, 1024));
                         const int64_t mmproj_pad_mib = mmproj_loaded_on_gpu ? 256 : 0;
-                        auto calc_pp_mib = [is_qwen4exp, eff_n_kv, mmproj_pad_mib](uint32_t ub) -> int64_t {
+                        const bool direct_qsa_idx = []() {
+                            const char * env = std::getenv("LLAMA_QSA_DIRECT_IDX");
+                            return env == nullptr || std::atoi(env) != 0;
+                        }();
+                        auto calc_qsa_bytes = [eff_n_kv, direct_qsa_idx](uint32_t ub) -> size_t {
+                            if (direct_qsa_idx && eff_n_kv >= 32768) {
+                                // Direct I32 sparse index list eliminates the dense F16 [n_kv, ub] mask;
+                                // remaining O(n_kv * ub) scratch is pool_mask (0.5 B) + score (1.0 B) + margin + ~96 MiB indices.
+                                return (size_t) ub * eff_n_kv * 18ULL / 10ULL + 128ULL * 1024ULL * 1024ULL;
+                            }
+                            return (size_t) ub * eff_n_kv * 42ULL / 10ULL;
+                        };
+                        auto calc_pp_mib = [is_qwen4exp, mmproj_pad_mib, calc_qsa_bytes](uint32_t ub) -> int64_t {
                             if (is_qwen4exp) {
                                 // Base 3-split lookahead expert slots + MMQ scratch + activations (~2800 + 0.42 MiB/tok)
-                                // plus QSA mask tensors (~4.2 bytes * eff_n_kv * ub with safety margin).
+                                // plus QSA indexer/mask scratch.
                                 const size_t base_bytes = (2800ULL + (size_t) mmproj_pad_mib) * 1024ULL * 1024ULL + (size_t) ub * 440402ULL;
-                                const size_t qsa_bytes  = (size_t) ub * eff_n_kv * 42ULL / 10ULL;
+                                const size_t qsa_bytes  = calc_qsa_bytes(ub);
                                 return (int64_t) ((base_bytes + qsa_bytes + 1048575ULL) / 1048576ULL);
                             }
                             const size_t pp_bytes = (2000ULL + (size_t) mmproj_pad_mib) * 1024ULL * 1024ULL + (size_t) ub * 1024ULL * 1024ULL * 68ULL / 100ULL;
@@ -5398,9 +5410,9 @@ private:
                             : (uint32_t) std::min<int32_t>(n_ubatch, 256);
                         const bool has_builtin_mtp   = ctx_dft != nullptr && !params_base.speculative.has_dft() &&
                                                        llama_n_ubatch(ctx_dft) > dft_dec_ub;
-                        auto calc_dft_mib = [is_qwen4exp, eff_n_kv](uint32_t ub) -> int64_t {
+                        auto calc_dft_mib = [is_qwen4exp, calc_qsa_bytes](uint32_t ub) -> int64_t {
                             const size_t base_bytes = 700ULL * 1024ULL * 1024ULL + (size_t) ub * 146800ULL;
-                            const size_t qsa_bytes  = is_qwen4exp ? ((size_t) ub * eff_n_kv * 42ULL / 10ULL) : 0ULL;
+                            const size_t qsa_bytes  = is_qwen4exp ? calc_qsa_bytes(ub) : 0ULL;
                             return (int64_t) ((base_bytes + qsa_bytes + 1048575ULL) / 1048576ULL);
                         };
                         const int64_t cur_free_mib   = (int64_t) (st_cur.vram_free_bytes / (1024ULL * 1024ULL));

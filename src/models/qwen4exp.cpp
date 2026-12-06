@@ -899,6 +899,26 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
 
     // keep the cells of the live picked pools and the tail, -inf elsewhere
     // all retained cells are in the token's sequence, so the kq_mask is not needed
+    if (cparams.fused_top_k_idx && cparams.flash_attn && cparams.fused_top_k_mask) {
+        static const uint32_t min_kv_direct_idx = []() -> uint32_t {
+            if (const char * env = std::getenv("LLAMA_QSA_DIRECT_IDX_MIN_KV"); env != nullptr && *env != '\0') {
+                return (uint32_t) std::max(0, std::atoi(env));
+            }
+            return 32768u;
+        }();
+        if (inp_kpool->n_kv >= min_kv_direct_idx && (uint64_t) kpool * (uint64_t) n_pool >= inp_kpool->n_sel) {
+            GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
+
+            ggml_tensor * keep = ggml_view_1d(ctx0, inp_kpool->pool_idxs, inp_kpool->n_sel, 0);
+            ggml_tensor * sel  = ggml_top_k_mask(ctx0, keep, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs); // I32 [n_sel, n_tokens]
+            sel->op_params[0]  = (int32_t) inp_kpool->n_kv;
+            res->add_fused_node({LLM_FUSED_OP_TOP_K_IDX, sel, il});
+            cb(sel, "indexer_sel", il);
+
+            return sel;
+        }
+    }
+
     if (cparams.fused_top_k_mask) {
         GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
 
@@ -1008,11 +1028,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
 
     // the selection replaces the kq_mask: split it into the streams of the K view
     const int64_t n_stream = k->ne[3];
-    GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
+    const bool direct_idx = sel->type == GGML_TYPE_I32;
+    GGML_ASSERT((direct_idx ? sel->ne[0] == n_sel : sel->ne[0] == k->ne[2]) && sel->ne[1] % n_stream == 0);
     sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
     cb(sel, "kq_mask_qsa", il);
 
     ggml_tensor * cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
+    if (direct_idx) {
+        res->add_fused_node({LLM_FUSED_OP_TOP_K_IDX, cur, il});
+    }
     cb(cur, "kqv_out", il);
 
     // the rotation is its own inverse, so undo it on the value side of the output
