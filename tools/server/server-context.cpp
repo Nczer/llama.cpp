@@ -1584,6 +1584,19 @@ private:
     std::atomic<size_t> sleep_kv_bytes  {0};
 
     int64_t t_last_load_progress_ms = 0;
+    int64_t t_last_pin_rebalance_ms = 0;
+
+    void maybe_rebalance_host_pins(bool force = false) {
+        if (!ctx_tgt) {
+            return;
+        }
+        const int64_t now_ms = ggml_time_ms();
+        if (!force && (now_ms - t_last_pin_rebalance_ms) < 2000) {
+            return;
+        }
+        t_last_pin_rebalance_ms = now_ms;
+        llama_moe_cache_rebalance_host_pins(ctx_tgt, 6144);
+    }
 
     void destroy() {
         spec.reset();
@@ -2516,6 +2529,7 @@ private:
 
         prompt_cache->update();
         prune_vision_cache();
+        maybe_rebalance_host_pins(true);
 
         SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
     }
@@ -4476,13 +4490,16 @@ private:
                             miss_arr.push_back(exp_map.miss[i]);
                         }
                         exp_map_json = json {
-                            {"total",   exp_map.n_total},
-                            {"vram",    exp_map.n_vram},
-                            {"ram",     exp_map.n_ram},
-                            {"sampled", exp_map.n_sampled},
-                            {"tier",    std::move(tier_arr)},
-                            {"heat",    std::move(heat_arr)},
-                            {"miss",    std::move(miss_arr)},
+                            {"total",          exp_map.n_total},
+                            {"vram",           exp_map.n_vram},
+                            {"ram",            exp_map.n_ram},
+                            {"disk",           exp_map.n_disk},
+                            {"pinned_mib",     (int64_t) (exp_map.pinned_host_bytes     / (1024ULL * 1024ULL))},
+                            {"total_blob_mib", (int64_t) (exp_map.total_host_blob_bytes / (1024ULL * 1024ULL))},
+                            {"sampled",        exp_map.n_sampled},
+                            {"tier",           std::move(tier_arr)},
+                            {"heat",           std::move(heat_arr)},
+                            {"miss",           std::move(miss_arr)},
                         };
                     }
 
@@ -4825,6 +4842,7 @@ private:
                 SRV_TRC("%s", "all slots are idle\n");
 
                 maybe_unload_idle_mmproj();
+                maybe_rebalance_host_pins(false);
                 metrics_flush_idle();
 
                 return; // skip further processing

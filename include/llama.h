@@ -1302,9 +1302,12 @@ extern "C" {
     struct llama_moe_cache_expert_map {
         uint32_t n_total;      // total routed experts across all cached MoE layers
         uint32_t n_vram;       // experts currently resident in VRAM slots
-        uint32_t n_ram;        // experts currently only in host RAM
+        uint32_t n_ram;        // experts currently pinned/resident in host RAM
+        uint32_t n_disk;       // experts currently unpinned (mmaped on disk/page cache)
         uint32_t n_sampled;    // number of sampled cells populated (<= LLAMA_MOE_CACHE_MAP_MAX_CELLS)
-        uint8_t  tier[LLAMA_MOE_CACHE_MAP_MAX_CELLS]; // 0 = VRAM, 1 = RAM, 2 = CPU-routed miss
+        uint64_t pinned_host_bytes;     // total Ashlar blob bytes currently pinned in host RAM
+        uint64_t total_host_blob_bytes; // total Ashlar blob bytes across all cached layers
+        uint8_t  tier[LLAMA_MOE_CACHE_MAP_MAX_CELLS]; // 0 = VRAM, 1 = RAM, 2 = CPU-routed miss, 3 = Disk/mmap
         uint8_t  heat[LLAMA_MOE_CACHE_MAP_MAX_CELLS]; // 0..15 normalized LRFU activity/recency
         uint8_t  miss[LLAMA_MOE_CACHE_MAP_MAX_CELLS]; // 1 if recently uploaded/missed from RAM
     };
@@ -1313,6 +1316,14 @@ extern "C" {
             const struct llama_context * ctx,
             uint32_t max_cells,
             struct llama_moe_cache_expert_map * out_map);
+
+    // Dynamically shrink/grow pinned Ashlar host blob chunks to keep at least min_free_mib of OS MemAvailable
+    // (default 6144 MiB if <= 0) as KV cache / checkpoints / OS usage fluctuates.
+    // Must be called when no MoE DMA is actively in flight (synchronizes GPU backends before unregistering).
+    // Returns signed delta bytes (+ re-pinned, - unpinned, 0 unchanged).
+    LLAMA_API int64_t llama_moe_cache_rebalance_host_pins(
+            struct llama_context * ctx,
+            int64_t min_free_mib);
 
     //
     // backend sampling API [EXPERIMENTAL]

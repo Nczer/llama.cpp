@@ -553,6 +553,7 @@ static constexpr const char * SERVER_MONITOR_HTML = R"HTML(<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<link id="fav-svg" rel="icon" type="image/svg+xml" sizes="any" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 600 600'%3E%3Cstyle%3Epath%7Bfill:%23111111%7D@media(prefers-color-scheme:dark)%7Bpath%7Bfill:%23fafafa%7D%7D%3C/style%3E%3Cpath d='M600 392L504.249 558L504.137 557.929C487.252 584.069 458.193 600 426.864 600H120L240 392H600Z'/%3E%3Cpath d='M240 392H0L199.602 46.0254C216.032 17.5463 246.411 0 279.29 0H466.154L240 392Z'/%3E%3C/svg%3E">
 <title>Monitor · llama.cpp</title>
 <style>
 /* Native llama.cpp neutral palette + Basalt-inspired open telemetry layout */
@@ -582,7 +583,9 @@ static constexpr const char * SERVER_MONITOR_HTML = R"HTML(<!doctype html>
   --err: #825254;
   --err-tint: rgba(130, 82, 84, .13);
   --t-vram: #4d6b6a;
-  --t-ram: #a8a8a8;
+  --t-ram: #9a9a9a;
+  --t-disk: #e2e2e2;
+  --t-disk-stroke: #c8c8c8;
   --t-miss: #b8733e;
   --gut: 32px;
   --head: 54px;
@@ -614,7 +617,9 @@ static constexpr const char * SERVER_MONITOR_HTML = R"HTML(<!doctype html>
   --err: #ac8a8c;
   --err-tint: rgba(172, 138, 140, .18);
   --t-vram: #8aacab;
-  --t-ram: #595959;
+  --t-ram: #666666;
+  --t-disk: #1f1f1f;
+  --t-disk-stroke: #343434;
   --t-miss: #c6a679;
   color-scheme: dark;
 }
@@ -736,8 +741,8 @@ main {
 .hv.mid.hot { color: var(--info); }
 .hv small { font: 400 13px/1 var(--lm-mono); color: var(--fg-3); letter-spacing: 0; margin-left: 8px; }
 .hsub {
-  margin-top: 10px; font: 400 12px/1.4 var(--lm-mono); color: var(--fg-3);
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  margin-top: 10px; font: 400 12px/1.45 var(--lm-mono); color: var(--fg-3);
+  overflow-wrap: anywhere;
 }
 .hsub b { color: var(--fg-2); font-weight: 500; }
 .hchart { position: relative; flex: 1; min-height: 92px; margin-top: 16px; }
@@ -784,7 +789,8 @@ main {
 .exp-map polygon.t0 { fill: var(--t-vram); }
 .exp-map polygon.t1 { fill: var(--t-ram); }
 .exp-map polygon.t2 { fill: var(--warn); }
-.exp-map polygon.miss { stroke: var(--t-miss); }
+.exp-map polygon.t3 { fill: var(--t-disk); stroke: var(--t-disk-stroke); stroke-width: .75; }
+.exp-map polygon.miss { stroke: var(--t-miss); stroke-width: 1.3; }
 .exp-map polygon.off { fill: none; stroke: var(--raised); stroke-width: .85; fill-opacity: 1; }
 .exp-foot {
   display: flex; justify-content: space-between; gap: 10px; margin-top: 10px;
@@ -1038,6 +1044,7 @@ main {
 }
 .insp-subtabs { display: flex; gap: 5px; }
 .insp-body { flex: 1; overflow-y: auto; padding: 14px 16px; display: flex; flex-direction: column; gap: 12px; }
+.insp-body > * { flex-shrink: 0; }
 .turn { border: 1px solid var(--line-soft); border-radius: 8px; overflow: hidden; background: var(--bg); }
 .turn__head {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
@@ -1134,6 +1141,13 @@ main {
 (() => {
   const KEY = 'LlamaUi.config';
   const mq  = matchMedia('(prefers-color-scheme: light)');
+  const mqDark = matchMedia('(prefers-color-scheme: dark)');
+  const applyFavicon = () => {
+    const link = document.getElementById('fav-svg');
+    if (!link) return;
+    const fill = mqDark.matches ? '%23fafafa' : '%23111111';
+    link.href = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 600 600'%3E%3Cpath fill='" + fill + "' d='M600 392L504.249 558L504.137 557.929C487.252 584.069 458.193 600 426.864 600H120L240 392H600Z'/%3E%3Cpath fill='" + fill + "' d='M240 392H0L199.602 46.0254C216.032 17.5463 246.411 0 279.29 0H466.154L240 392Z'/%3E%3C/svg%3E";
+  };
   const apply = () => {
     let mode = '';
     try { mode = (JSON.parse(localStorage.getItem(KEY) || '{}') || {}).theme || ''; } catch (e) {}
@@ -1141,8 +1155,10 @@ main {
     document.documentElement.dataset.theme = mode;
   };
   apply();
+  applyFavicon();
   addEventListener('storage', e => { if (!e.key || e.key === KEY) apply(); });
   mq.addEventListener('change', apply);
+  mqDark.addEventListener('change', applyFavicon);
 })();
 </script>
 </head>
@@ -1493,19 +1509,25 @@ function renderExperts(d) {
 
   if (em && Array.isArray(em.tier) && em.tier.length > 0) {
     $('exp-title').textContent = 'Experts';
-    $('exp-sub').textContent = `${fmt(em.vram)} / ${fmt(em.total)} in VRAM`;
+    const pinSub = (em.total_blob_mib > 0 && em.disk > 0)
+      ? ` · pinned ${(em.pinned_mib / 1024).toFixed(1)} / ${(em.total_blob_mib / 1024).toFixed(1)} GiB`
+      : '';
+    $('exp-sub').textContent = `${fmt(em.vram)} / ${fmt(em.total)} in VRAM${pinSub}`;
     const tot = em.total || em.tier.length;
     const vramPct = tot > 0 ? (100 * (em.vram || 0)) / tot : 0;
     const ramPct  = tot > 0 ? (100 * (em.ram  || 0)) / tot : 0;
+    const diskPct = tot > 0 ? (100 * (em.disk || 0)) / tot : 0;
     const hitPct  = vram.hit_rate != null ? (100 * vram.hit_rate) : null;
     leg.innerHTML =
       `<div><span><i style="--c:var(--t-vram)"></i>VRAM</span><b>${vramPct.toFixed(1)}%</b></div>` +
       `<div><span><i style="--c:var(--t-ram)"></i>RAM</span><b>${ramPct.toFixed(1)}%</b></div>` +
+      (em.disk > 0 ? `<div><span><i style="--c:var(--t-disk);box-shadow:inset 0 0 0 1px var(--t-disk-stroke)"></i>mmap</span><b>${diskPct.toFixed(1)}%</b></div>` : '') +
       (hitPct != null ? `<div><span>Decode hit</span><b>${hitPct.toFixed(1)}%</b></div>` : '');
-    const cls = em.tier.map((t, i) => `t${t <= 2 ? t : 1}${em.miss && em.miss[i] ? ' miss' : ''}`);
+    const cls = em.tier.map((t, i) => `t${t <= 3 ? t : 1}${em.miss && em.miss[i] ? ' miss' : ''}`);
     const op  = em.tier.map((t, i) => {
       const h = (em.heat && em.heat[i]) || 0;
       if (t === 0) return (0.28 + 0.70 * (h / 15)).toFixed(2);
+      if (t === 3) return (0.45 + 0.35 * (h / 15)).toFixed(2);
       return (0.38 + 0.48 * (h / 15)).toFixed(2);
     });
     paintHexMap(cls, op);
@@ -1513,7 +1535,7 @@ function renderExperts(d) {
     foot.innerHTML =
       `<span>${fmt(em.sampled)} sampled</span>` +
       `<span>Brighter = hotter &middot; <i>outline</i> = recent miss${missCount ? ` (${missCount})` : ''}</span>`;
-    mapEl.title = `${fmt(em.sampled)} of ${fmt(tot)} experts sampled. Light slate: VRAM. Dark slate: RAM. Brightness: LRFU heat. Ember outline: recently fetched over PCIe.`;
+    mapEl.title = `${fmt(em.sampled)} of ${fmt(tot)} experts sampled. Teal: VRAM. Gray: pinned RAM. Recessed dark: unpinned mmap (SSD/page cache). Ochre outline: recently fetched.`;
     return;
   }
 
@@ -1994,7 +2016,7 @@ function applyStatus(d) {
     preSubs.push(`KV reuse <b>${reusedPct.toFixed(0)}%</b>`);
   }
   if (vram.hit_rate != null) preSubs.push(`MoE hit <b>${(100 * vram.hit_rate).toFixed(1)}%</b>`);
-  if (vram.active) preSubs.push(`cache <b>${fmt(vram.expert_cache_mib)} MiB</b>`);
+  if (vram.active) preSubs.push(`cache <b>${vram.expert_cache_mib >= 1024 ? (vram.expert_cache_mib / 1024).toFixed(1) + ' GiB' : fmt(vram.expert_cache_mib) + ' MiB'}</b>`);
   $('pre-sub').innerHTML = preSubs.length ? preSubs.join(' · ') : '&nbsp;';
 
   pushArr(hist.pre, state === 'reading' ? (live.prefill_tps || 0) : 0);
@@ -2438,7 +2460,9 @@ function renderDetail() {
     const turns = extractTurns(d);
     body.innerHTML = turns.map((t, idx) => {
       const key = `${d.id}:${idx}`;
-      const longTxt = (t.text || '').length > 900 && !t.live && !expandedTurns.has(key);
+      const isLong = (t.text || '').length > 900 && !t.live;
+      const isExpanded = expandedTurns.has(key);
+      const longTxt = isLong && !isExpanded;
       const shownTxt = longTxt ? t.text.slice(0, 900) + '…' : (t.text || '');
       const roleCls = ['system', 'user', 'assistant', 'tool'].includes(t.role) ? t.role : 'user';
       const thinkHtml = t.think ? `<details class="turn__think"${t.live ? ' open' : ''}>
@@ -2459,12 +2483,16 @@ function renderDetail() {
           <span class="muted">${t.text ? fmt(t.text.length) + ' chars' : ''}</span>
         </div>
         ${thinkHtml}
-        ${(shownTxt || t.live) ? `<div class="turn__body${roleCls === 'tool' ? ' mono' : ''}">${esc(shownTxt)}${t.live ? '<span class="caret"></span>' : ''}${longTxt ? `<div><button class="fold-btn" data-fold="${key}" type="button">Show full (${fmt(t.text.length)} chars)</button></div>` : ''}</div>` : ''}
+        ${(shownTxt || t.live) ? `<div class="turn__body${roleCls === 'tool' ? ' mono' : ''}">${esc(shownTxt)}${t.live ? '<span class="caret"></span>' : ''}${isLong ? `<div><button class="fold-btn" data-fold="${key}" type="button">${isExpanded ? 'Collapse' : `Show full (${fmt(t.text.length)} chars)`}</button></div>` : ''}</div>` : ''}
         ${tcHtml}${errHtml}
       </article>`;
     }).join('');
     for (const btn of body.querySelectorAll('.fold-btn')) {
-      btn.onclick = () => { expandedTurns.add(btn.dataset.fold); renderDetail(); };
+      btn.onclick = () => {
+        if (expandedTurns.has(btn.dataset.fold)) expandedTurns.delete(btn.dataset.fold);
+        else expandedTurns.add(btn.dataset.fold);
+        renderDetail();
+      };
     }
   }
 }

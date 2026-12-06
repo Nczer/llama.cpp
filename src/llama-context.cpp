@@ -5514,6 +5514,13 @@ bool llama_context::moe_cache_sample_map(uint32_t max_cells, llama_moe_cache_exp
     return moe_cache->sample_expert_map(max_cells, out_map);
 }
 
+int64_t llama_context::moe_cache_rebalance_host_pins(int64_t min_free_mib) {
+    if (!moe_cache) {
+        return 0;
+    }
+    return moe_cache->rebalance_host_pins(min_free_mib);
+}
+
 uint32_t llama_context::moe_cache_prefill_borrow_begin(
         uint32_t want_ubatch, int64_t total_reserve_mib, int64_t floor_mib,
         int64_t restore_reserve_mib, int32_t sync_warm_slots, llama_moe_cache_vram_status * out_status) {
@@ -5689,4 +5696,13 @@ bool llama_moe_cache_sample_map(
         return false;
     }
     return ctx->moe_cache_sample_map(max_cells, out_map);
+}
+
+int64_t llama_moe_cache_rebalance_host_pins(
+        struct llama_context * ctx,
+        int64_t min_free_mib) {
+    if (!ctx) {
+        return 0;
+    }
+    return ctx->moe_cache_rebalance_host_pins(min_free_mib);
 }

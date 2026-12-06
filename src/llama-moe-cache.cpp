@@ -959,6 +959,14 @@ struct llama_moe_cache::impl {
         std::vector<ggml_tensor *> experts; // host expert tensors, in the order of the banks
         std::vector<std::array<std::vector<float>, LLAMA_MOE_CACHE_SCALE_COUNT>> scales;
         std::vector<llama_moe_cache_scales> orig_scales;
+        struct pin_chunk {
+            void * ptr     = nullptr;
+            size_t len     = 0;
+            size_t end_off = 0; // contiguous offset from experts[0]->data at end of this chunk
+            bool   pinned  = false;
+        };
+        std::vector<pin_chunk> pin_chunks;
+        size_t total_blob_bytes = 0;
         size_t pinned_bytes = 0; // bytes registered via cudaHostRegister from experts[0]->data (0 if unpinned)
         bool   fully_pinned = false;
     };
@@ -1040,6 +1048,10 @@ struct llama_moe_cache::impl {
         host_unreg_fn unreg;
     };
     std::vector<pinned_range> ashlar_pinned;
+    host_reg_fn   ashlar_reg_fn       = nullptr;
+    host_unreg_fn ashlar_unreg_fn     = nullptr;
+    bool          ashlar_pin_disabled = false;
+    size_t        ashlar_pin_hard_cap = 0; // non-zero when LLAMA_ASHLAR_PIN_MIB explicitly caps total pinned bytes
 
     int32_t *             ids_pinned              = nullptr;
     size_t                ids_pinned_cap          = 0;
@@ -1678,79 +1690,220 @@ struct llama_moe_cache::impl {
         if (!reg_fn || !unreg_fn) {
             return;
         }
+        ashlar_reg_fn   = reg_fn;
+        ashlar_unreg_fn = unreg_fn;
 
         size_t pin_budget = 0;
         if (const char * env = getenv("LLAMA_ASHLAR_PIN_MIB"); env != nullptr && *env != '\0') {
             const long long mib = std::atoll(env);
             if (mib <= 0) {
+                ashlar_pin_disabled = true;
                 LLAMA_LOG_INFO("llama_moe_cache: Ashlar auto-pin disabled via LLAMA_ASHLAR_PIN_MIB=%lld\n", mib);
                 return;
             }
             pin_budget = (size_t) mib * 1024ull * 1024ull;
+            ashlar_pin_hard_cap = pin_budget;
         } else {
             const size_t avail   = query_mem_available_bytes();
             const size_t reserve = 6ull << 30; // keep 6 GiB headroom for OS, KV checkpoints & PLE page cache
             pin_budget = avail > reserve ? (avail - reserve) : 0;
         }
-        if (pin_budget == 0) {
-            LLAMA_LOG_INFO("llama_moe_cache: Ashlar auto-pin skipped (insufficient MemAvailable headroom)\n");
-            return;
-        }
 
-        // Pin up to K hottest experts (indices 0..K-1) per layer so partial RAM still covers every layer evenly
-        const size_t per_layer_budget = pin_budget / n_blob_layers;
-        size_t pinned_bytes  = 0;
-        size_t pinned_layers = 0;
-        int64_t min_k = -1;
-        int64_t total_exp_ref = 0;
-        bool hit_limit = false;
-
+        // Partition each blob layer into up to 8 page-aligned chunks so pinned RAM can shrink/grow dynamically
+        // as KV cache / checkpoints / OS memory pressure changes (without re-pinning whole layers).
+        constexpr size_t k_chunks_per_layer = 8;
         for (const group & g : groups) {
-            if (!g.is_blob || g.n_slots <= 0 || hit_limit) {
+            if (!g.is_blob || g.n_slots <= 0) {
                 continue;
             }
             for (int32_t il : g.layers) {
                 if (layers[il].experts.empty() || layers[il].experts[0]->data == nullptr) {
                     continue;
                 }
-                void * base = layers[il].experts[0]->data;
+                uint8_t * base = (uint8_t *) layers[il].experts[0]->data;
                 if (((uintptr_t) base % page_sz) != 0) {
-                    LLAMA_LOG_WARN("llama_moe_cache: Ashlar layer %d base %p is not page-aligned (repack with --align 4096); skipping host pin\n", il, base);
+                    LLAMA_LOG_WARN("llama_moe_cache: Ashlar layer %d base %p is not page-aligned (repack with --align 4096); skipping host pin\n", il, (void *) base);
                     continue;
                 }
                 const int64_t n_exp = layers[il].experts[0]->ne[2];
-                total_exp_ref = n_exp;
-                const int64_t k = std::min<int64_t>(n_exp, (int64_t) (per_layer_budget / g.blob_bytes));
-                if (k <= 0) {
-                    continue;
+                const size_t total_len = (size_t) n_exp * g.blob_bytes;
+                layers[il].total_blob_bytes = total_len;
+                layers[il].pin_chunks.clear();
+
+                const size_t n_ch = std::min<size_t>(k_chunks_per_layer, std::max<size_t>(1, total_len / std::max<size_t>(page_sz, 16ULL << 20)));
+                size_t off = 0;
+                for (size_t c = 0; c < n_ch && off < total_len; ++c) {
+                    size_t end_off = (c + 1 == n_ch) ? total_len : (((c + 1) * total_len) / n_ch);
+                    if (c + 1 < n_ch) {
+                        end_off &= ~(page_sz - 1);
+                    }
+                    if (end_off <= off) {
+                        continue;
+                    }
+                    layers[il].pin_chunks.push_back({ base + off, end_off - off, end_off, false });
+                    off = end_off;
                 }
-                size_t pin_len = (size_t) k * g.blob_bytes;
-                if (k < n_exp) {
-                    pin_len &= ~(page_sz - 1);
-                }
-                if (pin_len == 0) {
-                    continue;
-                }
-                if (!reg_fn(base, pin_len)) {
-                    LLAMA_LOG_WARN("llama_moe_cache: Ashlar host pin stopped at layer %d (%.2f GiB pinned; check RLIMIT_MEMLOCK or set LLAMA_ASHLAR_PIN_MIB)\n",
-                        il, pinned_bytes / 1073741824.0);
-                    hit_limit = true;
-                    break;
-                }
-                ashlar_pinned.push_back({ base, unreg_fn });
-                layers[il].pinned_bytes = pin_len;
-                layers[il].fully_pinned = (pin_len >= (size_t) n_exp * g.blob_bytes);
-                pinned_bytes += pin_len;
-                pinned_layers++;
-                min_k = (min_k < 0) ? k : std::min(min_k, k);
             }
         }
 
-        if (pinned_layers > 0) {
-            LLAMA_LOG_INFO("llama_moe_cache: Ashlar auto-pinned %.2f / %.2f GiB (%zu/%zu layers, %lld/%lld hot experts/layer) for zero-copy 1-DMA\n",
-                pinned_bytes / 1073741824.0, total_blob_bytes / 1073741824.0,
-                pinned_layers, n_blob_layers, (long long) min_k, (long long) total_exp_ref);
+        if (pin_budget == 0) {
+            LLAMA_LOG_INFO("llama_moe_cache: Ashlar auto-pin skipped (insufficient MemAvailable headroom)\n");
+            return;
         }
+
+        // Pin chunks round-robin from chunk 0 upward across all layers so partial RAM covers every layer evenly
+        size_t pinned_bytes  = 0;
+        size_t pinned_chunks = 0;
+        bool hit_limit = false;
+
+        for (size_t c = 0; c < k_chunks_per_layer && !hit_limit; ++c) {
+            for (const group & g : groups) {
+                if (!g.is_blob || g.n_slots <= 0 || hit_limit) {
+                    continue;
+                }
+                for (int32_t il : g.layers) {
+                    auto & l = layers[il];
+                    if (c >= l.pin_chunks.size()) {
+                        continue;
+                    }
+                    auto & ch = l.pin_chunks[c];
+                    if (pinned_bytes + ch.len > pin_budget) {
+                        hit_limit = true;
+                        break;
+                    }
+                    if (!reg_fn(ch.ptr, ch.len)) {
+                        LLAMA_LOG_WARN("llama_moe_cache: Ashlar host pin stopped at layer %d chunk %zu (%.2f GiB pinned; check RLIMIT_MEMLOCK or set LLAMA_ASHLAR_PIN_MIB)\n",
+                            il, c, pinned_bytes / 1073741824.0);
+                        hit_limit = true;
+                        break;
+                    }
+                    ch.pinned      = true;
+                    l.pinned_bytes = ch.end_off;
+                    l.fully_pinned = (l.pinned_bytes >= l.total_blob_bytes);
+                    pinned_bytes  += ch.len;
+                    pinned_chunks++;
+                }
+            }
+        }
+
+        if (pinned_chunks > 0) {
+            size_t pinned_layers = 0;
+            int64_t min_k = -1;
+            int64_t total_exp_ref = 0;
+            for (const group & g : groups) {
+                if (!g.is_blob || g.n_slots <= 0) continue;
+                for (int32_t il : g.layers) {
+                    if (layers[il].pinned_bytes > 0) {
+                        pinned_layers++;
+                        const int64_t k = (int64_t) (layers[il].pinned_bytes / g.blob_bytes);
+                        total_exp_ref = layers[il].experts[0]->ne[2];
+                        min_k = (min_k < 0) ? k : std::min(min_k, k);
+                    }
+                }
+            }
+            LLAMA_LOG_INFO("llama_moe_cache: Ashlar auto-pinned %.2f / %.2f GiB (%zu/%zu layers, %zu chunks, %lld/%lld hot experts/layer) for zero-copy 1-DMA\n",
+                pinned_bytes / 1073741824.0, total_blob_bytes / 1073741824.0,
+                pinned_layers, n_blob_layers, pinned_chunks, (long long) min_k, (long long) total_exp_ref);
+        }
+    }
+
+    int64_t rebalance_host_pins(int64_t min_free_mib) {
+        if (ashlar_pin_disabled || !ashlar_reg_fn || !ashlar_unreg_fn) {
+            return 0;
+        }
+        const size_t avail = query_mem_available_bytes();
+        if (avail == 0) {
+            return 0;
+        }
+        const size_t target_free = (size_t) (min_free_mib > 0 ? min_free_mib : 6144LL) * 1024ULL * 1024ULL;
+
+        size_t max_chunks = 0;
+        size_t cur_pinned = 0;
+        size_t tot_blobs  = 0;
+        for (const auto & l : layers) {
+            max_chunks = std::max(max_chunks, l.pin_chunks.size());
+            cur_pinned += l.pinned_bytes;
+            tot_blobs  += l.total_blob_bytes;
+        }
+        if (max_chunks == 0 || tot_blobs == 0) {
+            return 0;
+        }
+
+        // 1. SHRINK: if MemAvailable dipped below target_free (e.g. KV / prompt_cache / checkpoints grew),
+        //    unregister tail chunks round-robin across layers and return pages to OS via MADV_DONTNEED.
+        if (avail < target_free && cur_pinned > 0) {
+            const size_t need = (target_free + (512ULL << 20)) - avail; // 512 MiB hysteresis
+            for (const device & d : devices) {
+                if (d.backend) {
+                    ggml_backend_synchronize(d.backend);
+                }
+            }
+            size_t released = 0;
+            size_t n_unpinned = 0;
+            for (size_t c = max_chunks; c-- > 0 && released < need; ) {
+                for (auto & l : layers) {
+                    if (released >= need) break;
+                    if (c >= l.pin_chunks.size() || !l.pin_chunks[c].pinned) continue;
+                    // Only unpin topmost pinned chunk to keep [0, pinned_bytes) contiguous
+                    if (c + 1 < l.pin_chunks.size() && l.pin_chunks[c + 1].pinned) continue;
+                    auto & ch = l.pin_chunks[c];
+                    ashlar_unreg_fn(ch.ptr);
+#ifdef __linux__
+                    (void) madvise(ch.ptr, ch.len, MADV_DONTNEED);
+#endif
+                    ch.pinned      = false;
+                    l.pinned_bytes = (c > 0) ? l.pin_chunks[c - 1].end_off : 0;
+                    l.fully_pinned = false;
+                    released      += ch.len;
+                    cur_pinned     = cur_pinned >= ch.len ? (cur_pinned - ch.len) : 0;
+                    n_unpinned++;
+                }
+            }
+            if (released > 0) {
+                LLAMA_LOG_INFO("llama_moe_cache: dynamically unpinned %.1f MiB (%zu chunks) for KV/OS RAM headroom (MemAvailable=%.1f MiB -> pinned %.2f/%.2f GiB)\n",
+                    released / (1024.0 * 1024.0), n_unpinned, avail / (1024.0 * 1024.0),
+                    cur_pinned / 1073741824.0, tot_blobs / 1073741824.0);
+            }
+            return -(int64_t) released;
+        }
+
+        // 2. GROW: if plenty of RAM freed up (target_free + 2 GiB hysteresis), re-pin tail chunks round-robin.
+        const size_t grow_thold = target_free + (size_t(2048) << 20);
+        const size_t cap = ashlar_pin_hard_cap > 0 ? std::min(tot_blobs, ashlar_pin_hard_cap) : tot_blobs;
+        if (avail > grow_thold && cur_pinned < cap) {
+            size_t budget = std::min<size_t>(cap - cur_pinned, avail - (target_free + (size_t(1024) << 20)));
+            size_t added = 0;
+            size_t n_repinned = 0;
+            bool failed = false;
+            for (size_t c = 0; c < max_chunks && added < budget && !failed; ++c) {
+                for (auto & l : layers) {
+                    if (added >= budget) break;
+                    if (c >= l.pin_chunks.size() || l.pin_chunks[c].pinned) continue;
+                    // Only re-pin immediately after the current contiguous pinned prefix
+                    if (c > 0 && !l.pin_chunks[c - 1].pinned) continue;
+                    auto & ch = l.pin_chunks[c];
+                    if (added + ch.len > budget) continue;
+                    if (!ashlar_reg_fn(ch.ptr, ch.len)) {
+                        failed = true;
+                        break;
+                    }
+                    ch.pinned      = true;
+                    l.pinned_bytes = ch.end_off;
+                    l.fully_pinned = (l.pinned_bytes >= l.total_blob_bytes);
+                    added         += ch.len;
+                    cur_pinned    += ch.len;
+                    n_repinned++;
+                }
+            }
+            if (added > 0) {
+                LLAMA_LOG_INFO("llama_moe_cache: dynamically re-pinned %.1f MiB (%zu chunks) as RAM freed up (pinned %.2f/%.2f GiB)\n",
+                    added / (1024.0 * 1024.0), n_repinned,
+                    cur_pinned / 1073741824.0, tot_blobs / 1073741824.0);
+            }
+            return (int64_t) added;
+        }
+
+        return 0;
     }
 
     void init_ashlar_runtime() {
@@ -1850,6 +2003,18 @@ struct llama_moe_cache::impl {
             }
             std::free(ids_pinned);
             ids_pinned = nullptr;
+        }
+        for (auto & l : layers) {
+            if (ashlar_unreg_fn) {
+                for (auto & ch : l.pin_chunks) {
+                    if (ch.pinned && ch.ptr) {
+                        ashlar_unreg_fn(ch.ptr);
+                        ch.pinned = false;
+                    }
+                }
+            }
+            l.pin_chunks.clear();
+            l.pinned_bytes = 0;
         }
         for (const auto & pr : ashlar_pinned) {
             pr.unreg(pr.ptr);
@@ -2750,6 +2915,10 @@ struct llama_moe_cache::impl {
 
         uint32_t total = 0;
         uint32_t vram  = 0;
+        uint32_t ram   = 0;
+        uint32_t disk  = 0;
+        uint64_t pinned_host_bytes     = 0;
+        uint64_t total_host_blob_bytes = 0;
         for (int32_t il = 0; il < (int32_t) layers.size(); ++il) {
             const layer & l = layers[il];
             if (l.ig < 0 || l.slot_map == nullptr) {
@@ -2758,9 +2927,15 @@ struct llama_moe_cache::impl {
             const group & g = groups[l.ig];
             const uint32_t n_exp = (uint32_t) l.slot_map->ne[1];
             const int32_t * sm = (const int32_t *) l.slot_map->data;
+            pinned_host_bytes     += l.pinned_bytes;
+            total_host_blob_bytes += l.total_blob_bytes;
             for (uint32_t e = 0; e < n_exp; ++e) {
                 if (sm[e] < g.n_slots) {
                     vram++;
+                } else if (g.is_blob && l.total_blob_bytes > 0 && (size_t) (e + 1) * g.blob_bytes > l.pinned_bytes) {
+                    disk++;
+                } else {
+                    ram++;
                 }
             }
             spans.push_back({ il, l.ig, total, n_exp });
@@ -2771,10 +2946,13 @@ struct llama_moe_cache::impl {
         }
 
         const uint32_t n_cells = std::min<uint32_t>(total, std::min<uint32_t>(max_cells, LLAMA_MOE_CACHE_MAP_MAX_CELLS));
-        out->n_total   = total;
-        out->n_vram    = vram;
-        out->n_ram     = total > vram ? (total - vram) : 0;
-        out->n_sampled = n_cells;
+        out->n_total               = total;
+        out->n_vram                = vram;
+        out->n_ram                 = ram;
+        out->n_disk                = disk;
+        out->n_sampled             = n_cells;
+        out->pinned_host_bytes     = pinned_host_bytes;
+        out->total_host_blob_bytes = total_host_blob_bytes;
 
         size_t si = 0;
         for (uint32_t i = 0; i < n_cells; ++i) {
@@ -2786,12 +2964,15 @@ struct llama_moe_cache::impl {
             const int32_t il = sp.il;
             const int32_t e  = (int32_t) (flat - sp.offset);
             const group & g  = groups[sp.ig];
-            const int32_t * sm = (const int32_t *) layers[il].slot_map->data;
+            const layer & l  = layers[il];
+            const int32_t * sm = (const int32_t *) l.slot_map->data;
             const int32_t slot = sm[e];
 
-            uint8_t tier = 1; // RAM
+            uint8_t tier = 1; // RAM (pinned)
             if (slot < g.n_slots) {
                 tier = 0; // VRAM
+            } else if (g.is_blob && l.total_blob_bytes > 0 && (size_t) (e + 1) * g.blob_bytes > l.pinned_bytes) {
+                tier = 3; // Disk / mmap (unpinned)
             } else if (slot < g.n_slots + n_zero) {
                 tier = 2; // CPU miss
             }
@@ -3202,6 +3383,10 @@ bool llama_moe_cache::get_vram_status(llama_moe_cache_vram_status * out_status) 
 
 bool llama_moe_cache::sample_expert_map(uint32_t max_cells, llama_moe_cache_expert_map * out_map) const {
     return pimpl->sample_expert_map(max_cells, out_map);
+}
+
+int64_t llama_moe_cache::rebalance_host_pins(int64_t min_free_mib) {
+    return pimpl->rebalance_host_pins(min_free_mib);
 }
 
 uint64_t llama_moe_cache::get_generation() const {
