@@ -1740,7 +1740,7 @@ bool server_models::ensure_model_ready(const std::string & name, const std::func
     return true;
 }
 
-server_http_res_ptr server_models::proxy_request(const server_http_req & req, const std::string & method, const std::string & name, bool update_last_used, bool detached) {
+server_http_res_ptr server_models::proxy_request(const server_http_req & req, const std::string & method, const std::string & name, bool update_last_used, bool detached, bool count_busy) {
     auto meta = get_meta(name);
     if (!meta.has_value()) {
         throw std::runtime_error("model name=" + name + " is not found");
@@ -1748,12 +1748,14 @@ server_http_res_ptr server_models::proxy_request(const server_http_req & req, co
     if (!meta->is_running()) {
         throw std::invalid_argument("model name=" + name + " is not running");
     }
-    {
+    if (update_last_used || count_busy) {
         std::unique_lock<std::mutex> lk(mutex);
         if (update_last_used) {
             mapping[name].meta.last_used = ggml_time_ms();
         }
-        mapping[name].req_count++;
+        if (count_busy) {
+            mapping[name].req_count++;
+        }
     }
     if (debug_fake_timing) {
         // sleep after req_count++, so the model counts as busy while we wait here
@@ -1781,16 +1783,18 @@ server_http_res_ptr server_models::proxy_request(const server_http_req & req, co
             base_params.timeout_write
             );
 
-    proxy->cleanup = [this, name]() {
-        std::unique_lock<std::mutex> lk(mutex);
-        auto it = mapping.find(name);
-        if (it != mapping.end() && it->second.req_count > 0) {
-            it->second.req_count--;
-            if (it->second.req_count == 0) {
-                sched->tick(lk);
+    if (count_busy) {
+        proxy->cleanup = [this, name]() {
+            std::unique_lock<std::mutex> lk(mutex);
+            auto it = mapping.find(name);
+            if (it != mapping.end() && it->second.req_count > 0) {
+                it->second.req_count--;
+                if (it->second.req_count == 0) {
+                    sched->tick(lk);
+                }
             }
-        }
-    };
+        };
+    }
 
     return proxy;
 }
@@ -2282,7 +2286,9 @@ void server_models_routes::init_routes() {
             return error_res;
         }
 
-        return models.proxy_request(req, "GET", name, false);
+        // Diagnostic/telemetry GETs (including long-lived /api/state/stream SSE) must not pin req_count
+        // or block --models-max LRU eviction when another model is requested.
+        return models.proxy_request(req, "GET", name, false, false, false);
     };
 
     this->proxy_diag_post = [this](const server_http_req & req) {

@@ -712,9 +712,12 @@ struct llama_mmap::impl {
         int fd = file->file_id();
         int prot  = writable_private ? (PROT_READ | PROT_WRITE) : PROT_READ;
         int flags = writable_private ? MAP_PRIVATE : MAP_SHARED;
-        if (numa) { prefetch = 0; }
+        // Never MAP_POPULATE or MADV_WILLNEED a writable MAP_PRIVATE Ashlar blob mapping:
+        // on Linux, MAP_POPULATE with PROT_WRITE | MAP_PRIVATE invokes FOLL_WRITE and CoW-copies
+        // the entire multi-tens-of-GiB blob file into dirty anonymous RAM.
+        if (numa || writable_private) { prefetch = 0; }
 #ifdef __linux__
-        if (posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL)) {
+        if (!writable_private && posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL)) {
             LLAMA_LOG_WARN("warning: posix_fadvise(.., POSIX_FADV_SEQUENTIAL) failed: %s\n",
                     strerror(errno));
         }

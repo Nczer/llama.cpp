@@ -1519,9 +1519,9 @@ function renderExperts(d) {
     const diskPct = tot > 0 ? (100 * (em.disk || 0)) / tot : 0;
     const hitPct  = vram.hit_rate != null ? (100 * vram.hit_rate) : null;
     leg.innerHTML =
-      `<div><span><i style="--c:var(--t-vram)"></i>VRAM</span><b>${vramPct.toFixed(1)}%</b></div>` +
-      `<div><span><i style="--c:var(--t-ram)"></i>RAM</span><b>${ramPct.toFixed(1)}%</b></div>` +
-      (em.disk > 0 ? `<div><span><i style="--c:var(--t-disk);box-shadow:inset 0 0 0 1px var(--t-disk-stroke)"></i>mmap</span><b>${diskPct.toFixed(1)}%</b></div>` : '') +
+      `<div><span><i style="--c:var(--t-vram);opacity:.78"></i>VRAM</span><b>${vramPct.toFixed(1)}%</b></div>` +
+      `<div><span><i style="--c:var(--t-ram);opacity:.58"></i>RAM</span><b>${ramPct.toFixed(1)}%</b></div>` +
+      (em.disk > 0 ? `<div><span><i style="--c:var(--t-disk);opacity:.72;box-shadow:inset 0 0 0 1px var(--t-disk-stroke)"></i>mmap</span><b>${diskPct.toFixed(1)}%</b></div>` : '') +
       (hitPct != null ? `<div><span>Decode hit</span><b>${hitPct.toFixed(1)}%</b></div>` : '');
     const cls = em.tier.map((t, i) => `t${t <= 3 ? t : 1}${em.miss && em.miss[i] ? ' miss' : ''}`);
     const op  = em.tier.map((t, i) => {
