@@ -119,6 +119,7 @@ struct server_slot_info {
     int64_t t_last_used = -1;
 
     const server_prompt * prompt = nullptr;
+    std::string session_id;
 };
 
 struct server_slot_plan {

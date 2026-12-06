@@ -22,6 +22,8 @@
 #include <thread>
 #include <queue>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 using json = common_json;
@@ -287,7 +289,96 @@ public:
     // check text token IDs and the mapping between media chunks and token ranges
     bool validate(const struct llama_context * ctx) const;
 
+    // collect all non-empty media chunk IDs referenced by this token sequence
+    void collect_media_ids(std::unordered_set<std::string> & out) const;
+
     server_tokens clone() const;
+};
+
+// Content-hashed vision embedding & tokenization layout cache.
+// Allows multi-turn vision requests to skip mmproj reload and vision re-encoding
+// while pruning entries automatically once their KV is no longer in any slot or RAM cache.
+struct server_vision_embd_entry {
+    std::vector<float> embd;
+    size_t   n_tokens       = 0;
+    size_t   n_embd         = 0;
+    bool     use_mrope      = false;
+    bool     use_non_causal = false;
+    bool     attached_to_kv = false;
+    int64_t  t_created_us   = 0;
+    int64_t  t_last_used_us = 0;
+};
+
+struct server_vision_layout_part {
+    bool is_media = false;
+    llama_tokens text_tokens;
+    std::vector<char> chunk_saved; // serialized placeholder via mtmd_input_chunk_save()
+    std::string chunk_id;
+};
+
+struct server_vision_layout_entry {
+    std::vector<server_vision_layout_part> parts;
+    std::vector<std::string> chunk_ids;
+    bool    attached_to_kv = false;
+    int64_t t_created_us   = 0;
+    int64_t t_last_used_us = 0;
+};
+
+struct server_vision_cache_stats {
+    size_t   embd_entries   = 0;
+    size_t   layout_entries = 0;
+    size_t   bytes          = 0;
+    uint64_t hits_layout    = 0;
+    uint64_t hits_embd      = 0;
+    uint64_t misses         = 0;
+    uint64_t pruned         = 0;
+};
+
+struct server_sleeping_error : public std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+struct server_vision_cache {
+    mutable std::mutex mtx;
+    std::unordered_map<std::string, server_vision_embd_entry>   embds;   // chunk_id -> embeddings
+    std::unordered_map<std::string, server_vision_layout_entry> layouts; // sha256#idx -> layout
+
+    size_t   max_bytes   = 512ULL * 1024 * 1024; // 512 MiB hard safety cap
+    uint64_t hits_layout = 0;
+    uint64_t hits_embd   = 0;
+    uint64_t misses      = 0;
+    uint64_t pruned      = 0;
+
+    bool lookup_embd(const std::string & chunk_id, server_vision_embd_entry & out);
+    void store_embd(const std::string & chunk_id,
+                    const float * data, size_t n_tokens, size_t n_embd,
+                    bool use_mrope, bool use_non_causal);
+    void mark_attached(const std::string & chunk_id);
+
+    bool try_build_chat_prompt(const llama_vocab * vocab,
+                               const common_chat_session & session,
+                               const std::vector<raw_buffer> & files,
+                               server_tokens & out);
+    void record_chat_layouts(const llama_vocab * vocab,
+                             const common_chat_session & session,
+                             const std::vector<raw_buffer> & files,
+                             const server_tokens & tokens);
+
+    bool try_build_raw_prompt(const llama_vocab * vocab,
+                              const std::string & prompt,
+                              const std::string & marker,
+                              const std::vector<raw_buffer> & files,
+                              server_tokens & out);
+    void record_raw_layouts(const llama_vocab * vocab,
+                            const std::string & prompt,
+                            const std::string & marker,
+                            const std::vector<raw_buffer> & files,
+                            const server_tokens & tokens);
+
+    // Prune all vision cache entries whose KV is no longer present in live_chunk_ids.
+    size_t prune(const std::unordered_set<std::string> & live_chunk_ids);
+    void   clear();
+    server_vision_cache_stats get_stats() const;
 };
 
 

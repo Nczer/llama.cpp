@@ -1010,6 +1010,17 @@ bool server_tokens::validate(const struct llama_context * ctx) const {
     return n_media == map_idx_to_media.size();
 }
 
+void server_tokens::collect_media_ids(std::unordered_set<std::string> & out) const {
+    for (const auto & [idx, chunk] : map_idx_to_media) {
+        if (chunk) {
+            const char * id = mtmd_input_chunk_get_id(chunk.get());
+            if (id && id[0] != '\0') {
+                out.emplace(id);
+            }
+        }
+    }
+}
+
 server_tokens server_tokens::clone() const {
     server_tokens res;
     res.has_mtmd = has_mtmd;
@@ -1021,6 +1032,526 @@ server_tokens server_tokens::clone() const {
         res.map_idx_to_media[idx] = mtmd::input_chunk_ptr(mtmd_input_chunk_copy(chunk.get()));
     }
     return res;
+}
+
+//
+// server_vision_cache
+//
+
+namespace {
+
+struct vision_prompt_seg {
+    bool        is_media = false;
+    std::string text;
+};
+
+static std::vector<vision_prompt_seg> split_chat_vision_segs(const common_chat_session & session) {
+    const common_chat_prompt & prompt = session.prompt();
+    const std::string & marker = session.media_marker();
+    std::vector<vision_prompt_seg> segs;
+    auto add_text = [&](const std::string & text) {
+        if (!segs.empty() && !segs.back().is_media) {
+            segs.back().text += text;
+        } else {
+            segs.push_back({ false, text });
+        }
+    };
+    for (const auto & part : prompt.parts) {
+        if (!part.is_media()) {
+            add_text(part.text);
+            continue;
+        }
+        size_t start = 0;
+        size_t pos;
+        while ((pos = part.text.find(marker, start)) != std::string::npos) {
+            if (pos > start) {
+                add_text(part.text.substr(start, pos - start));
+            }
+            segs.push_back({ true, "" });
+            start = pos + marker.size();
+        }
+        if (start < part.text.size()) {
+            add_text(part.text.substr(start));
+        }
+    }
+    return segs;
+}
+
+static std::vector<vision_prompt_seg> split_raw_vision_segs(const std::string & prompt, const std::string & marker) {
+    std::vector<vision_prompt_seg> segs;
+    if (marker.empty()) {
+        return segs;
+    }
+    size_t start = 0;
+    size_t pos;
+    while ((pos = prompt.find(marker, start)) != std::string::npos) {
+        if (pos > start) {
+            segs.push_back({ false, prompt.substr(start, pos - start) });
+        }
+        segs.push_back({ true, "" });
+        start = pos + marker.size();
+    }
+    if (start < prompt.size()) {
+        segs.push_back({ false, prompt.substr(start) });
+    }
+    return segs;
+}
+
+static std::string make_layout_key(const std::string & file_sha256, size_t media_idx) {
+    return file_sha256 + "#" + std::to_string(media_idx);
+}
+
+static bool match_tokens_at(const server_tokens & toks, size_t pos, const llama_tokens & expected) {
+    if (pos + expected.size() > toks.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < expected.size(); ++i) {
+        if (toks[pos + i] != expected[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool build_tokens_from_vision_segs(
+        server_vision_cache & cache,
+        const llama_vocab * vocab,
+        const std::vector<vision_prompt_seg> & segs,
+        const std::vector<raw_buffer> & files,
+        server_tokens & out) {
+    if (!vocab || files.empty()) {
+        return false;
+    }
+    const size_t n_media = std::count_if(segs.begin(), segs.end(), [](const vision_prompt_seg & s) { return s.is_media; });
+    if (n_media != files.size()) {
+        return false;
+    }
+
+    std::vector<std::string> keys;
+    keys.reserve(files.size());
+    for (size_t i = 0; i < files.size(); ++i) {
+        keys.push_back(make_layout_key(hash_sha256_hex(files[i].data(), files[i].size()), i));
+    }
+
+    std::vector<server_vision_layout_entry> matched;
+    matched.reserve(files.size());
+    {
+        std::lock_guard<std::mutex> lock(cache.mtx);
+        const int64_t now_us = ggml_time_us();
+        for (const auto & key : keys) {
+            auto it = cache.layouts.find(key);
+            if (it == cache.layouts.end() || it->second.chunk_ids.empty()) {
+                return false;
+            }
+            // Require embeddings to also be cached so even a KV prefix divergence can decode without mmproj reload.
+            for (const auto & cid : it->second.chunk_ids) {
+                if (cache.embds.find(cid) == cache.embds.end()) {
+                    return false;
+                }
+            }
+            it->second.t_last_used_us = now_us;
+            matched.push_back(it->second);
+        }
+        cache.hits_layout++;
+    }
+
+    server_tokens res(llama_tokens{}, /* has_mtmd */ true);
+    const bool add_bos = llama_vocab_get_add_bos(vocab);
+    const bool add_eos = llama_vocab_get_add_eos(vocab);
+    if (add_bos) {
+        res.push_back(llama_vocab_bos(vocab));
+    }
+
+    size_t i_media = 0;
+    for (const auto & seg : segs) {
+        if (!seg.is_media) {
+            const auto tks = common_tokenize(vocab, seg.text, /* add_special */ false, /* parse_special */ true);
+            for (llama_token tk : tks) {
+                res.push_back(tk);
+            }
+        } else {
+            const auto & layout = matched[i_media++];
+            for (const auto & part : layout.parts) {
+                if (!part.is_media) {
+                    for (llama_token tk : part.text_tokens) {
+                        res.push_back(tk);
+                    }
+                } else {
+                    mtmd::input_chunk_ptr ch(mtmd_input_chunk_load(part.chunk_saved.data(), part.chunk_saved.size()));
+                    if (!ch) {
+                        return false;
+                    }
+                    res.push_back_placeholder(ch.get());
+                }
+            }
+        }
+    }
+
+    if (add_eos) {
+        res.push_back(llama_vocab_eos(vocab));
+    }
+
+    out = std::move(res);
+    return true;
+}
+
+static void record_layouts_from_vision_segs(
+        server_vision_cache & cache,
+        const llama_vocab * vocab,
+        const std::vector<vision_prompt_seg> & segs,
+        const std::vector<raw_buffer> & files,
+        const server_tokens & tokens) {
+    if (!vocab || files.empty() || !tokens.has_mtmd || tokens.empty()) {
+        return;
+    }
+    const size_t n_media = std::count_if(segs.begin(), segs.end(), [](const vision_prompt_seg & s) { return s.is_media; });
+    if (n_media != files.size()) {
+        return;
+    }
+
+    // Do not attempt layout slicing when two media markers are immediately adjacent with zero text between them.
+    for (size_t i = 1; i < segs.size(); ++i) {
+        if (segs[i - 1].is_media && segs[i].is_media) {
+            return;
+        }
+    }
+
+    size_t pos = 0;
+    size_t end = tokens.size();
+    if (llama_vocab_get_add_bos(vocab)) {
+        if (pos >= end || tokens[pos] != llama_vocab_bos(vocab)) {
+            return;
+        }
+        pos++;
+    }
+    if (llama_vocab_get_add_eos(vocab)) {
+        if (end <= pos || tokens[end - 1] != llama_vocab_eos(vocab)) {
+            return;
+        }
+        end--;
+    }
+
+    // Pre-tokenize text segments
+    std::vector<llama_tokens> seg_toks(segs.size());
+    for (size_t i = 0; i < segs.size(); ++i) {
+        if (!segs[i].is_media) {
+            seg_toks[i] = common_tokenize(vocab, segs[i].text, /* add_special */ false, /* parse_special */ true);
+        }
+    }
+
+    std::vector<std::string> file_hashes(files.size());
+    for (size_t i = 0; i < files.size(); ++i) {
+        file_hashes[i] = hash_sha256_hex(files[i].data(), files[i].size());
+    }
+
+    // Match each segment boundary strictly; abort if anything looks ambiguous.
+    std::vector<std::pair<std::string, server_vision_layout_entry>> to_store;
+    size_t i_media = 0;
+    for (size_t s = 0; s < segs.size(); ++s) {
+        if (!segs[s].is_media) {
+            if (!match_tokens_at(tokens, pos, seg_toks[s])) {
+                return;
+            }
+            pos += seg_toks[s].size();
+            continue;
+        }
+
+        const size_t media_start = pos;
+        size_t media_end = end;
+        const bool is_last_seg = (s + 1 == segs.size());
+        const bool is_last_media = (i_media + 1 == files.size());
+
+        if (is_last_seg) {
+            media_end = end;
+        } else if (is_last_media && s + 2 == segs.size() && !segs[s + 1].is_media) {
+            const auto & tail = seg_toks[s + 1];
+            if (end < media_start + tail.size() || !match_tokens_at(tokens, end - tail.size(), tail)) {
+                return;
+            }
+            media_end = end - tail.size();
+        } else {
+            // Find the next non-empty text segment right after the media chunk(s) of this file.
+            if (segs[s + 1].is_media || seg_toks[s + 1].empty()) {
+                return;
+            }
+            const auto & sep = seg_toks[s + 1];
+            // Advance past at least one media chunk belonging to this file
+            size_t scan = media_start;
+            bool saw_media = false;
+            while (scan < end) {
+                if (tokens[scan] == LLAMA_TOKEN_NULL) {
+                    const auto & ch = tokens.find_chunk(scan);
+                    const char * cid = ch ? mtmd_input_chunk_get_id(ch.get()) : nullptr;
+                    if (!cid || std::string_view(cid).rfind(file_hashes[i_media], 0) != 0) {
+                        break;
+                    }
+                    saw_media = true;
+                    scan += mtmd_input_chunk_get_n_tokens(ch.get());
+                    continue;
+                }
+                if (saw_media && match_tokens_at(tokens, scan, sep)) {
+                    break;
+                }
+                scan++;
+            }
+            if (!saw_media || scan >= end || !match_tokens_at(tokens, scan, sep)) {
+                return;
+            }
+            media_end = scan;
+        }
+
+        // Extract layout parts in [media_start, media_end)
+        server_vision_layout_entry entry;
+        entry.t_created_us   = ggml_time_us();
+        entry.t_last_used_us = entry.t_created_us;
+
+        size_t cur = media_start;
+        while (cur < media_end) {
+            if (tokens[cur] == LLAMA_TOKEN_NULL) {
+                const auto & ch = tokens.find_chunk(cur);
+                if (!ch) {
+                    return;
+                }
+                const char * cid = mtmd_input_chunk_get_id(ch.get());
+                if (!cid || cid[0] == '\0') {
+                    return;
+                }
+                size_t saved_len = 0;
+                if (mtmd_input_chunk_save(ch.get(), nullptr, 0, &saved_len) != 0 || saved_len == 0) {
+                    return;
+                }
+                server_vision_layout_part part;
+                part.is_media = true;
+                part.chunk_id = cid;
+                part.chunk_saved.resize(saved_len);
+                if (mtmd_input_chunk_save(ch.get(), part.chunk_saved.data(), saved_len, nullptr) != 0) {
+                    return;
+                }
+                entry.chunk_ids.push_back(part.chunk_id);
+                entry.parts.push_back(std::move(part));
+                cur += mtmd_input_chunk_get_n_tokens(ch.get());
+            } else {
+                server_vision_layout_part part;
+                part.is_media = false;
+                while (cur < media_end && tokens[cur] != LLAMA_TOKEN_NULL) {
+                    part.text_tokens.push_back(tokens[cur]);
+                    cur++;
+                }
+                entry.parts.push_back(std::move(part));
+            }
+        }
+
+        if (entry.chunk_ids.empty()) {
+            return;
+        }
+        to_store.emplace_back(make_layout_key(file_hashes[i_media], i_media), std::move(entry));
+        pos = media_end;
+        i_media++;
+    }
+
+    if (pos != end) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(cache.mtx);
+    for (auto & [key, entry] : to_store) {
+        auto it = cache.layouts.find(key);
+        if (it == cache.layouts.end()) {
+            cache.layouts.emplace(std::move(key), std::move(entry));
+        } else {
+            it->second.t_last_used_us = entry.t_last_used_us;
+        }
+    }
+}
+
+} // anonymous namespace
+
+bool server_vision_cache::lookup_embd(const std::string & chunk_id, server_vision_embd_entry & out) {
+    if (chunk_id.empty()) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(mtx);
+    auto it = embds.find(chunk_id);
+    if (it == embds.end()) {
+        misses++;
+        return false;
+    }
+    it->second.t_last_used_us = ggml_time_us();
+    out = it->second;
+    hits_embd++;
+    return true;
+}
+
+void server_vision_cache::store_embd(
+        const std::string & chunk_id,
+        const float * data, size_t n_tokens, size_t n_embd,
+        bool use_mrope, bool use_non_causal) {
+    if (chunk_id.empty() || !data || n_tokens == 0 || n_embd == 0) {
+        return;
+    }
+    const size_t n_floats = n_tokens * n_embd;
+    const size_t entry_bytes = n_floats * sizeof(float);
+    if (max_bytes > 0 && entry_bytes > max_bytes) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mtx);
+    const int64_t now_us = ggml_time_us();
+    auto & e = embds[chunk_id];
+    e.embd.assign(data, data + n_floats);
+    e.n_tokens       = n_tokens;
+    e.n_embd         = n_embd;
+    e.use_mrope      = use_mrope;
+    e.use_non_causal = use_non_causal;
+    if (e.t_created_us == 0) {
+        e.t_created_us = now_us;
+    }
+    e.t_last_used_us = now_us;
+
+    // Enforce hard byte cap via LRU eviction
+    if (max_bytes > 0) {
+        size_t total = 0;
+        for (const auto & [k, v] : embds) {
+            total += v.embd.size() * sizeof(float);
+        }
+        while (total > max_bytes && embds.size() > 1) {
+            auto victim = embds.end();
+            for (auto it = embds.begin(); it != embds.end(); ++it) {
+                if (it->first == chunk_id) continue;
+                if (victim == embds.end() || it->second.t_last_used_us < victim->second.t_last_used_us) {
+                    victim = it;
+                }
+            }
+            if (victim == embds.end()) break;
+            total -= victim->second.embd.size() * sizeof(float);
+            embds.erase(victim);
+            pruned++;
+        }
+    }
+}
+
+void server_vision_cache::mark_attached(const std::string & chunk_id) {
+    if (chunk_id.empty()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mtx);
+    const int64_t now_us = ggml_time_us();
+    auto it = embds.find(chunk_id);
+    if (it != embds.end()) {
+        it->second.attached_to_kv = true;
+        it->second.t_last_used_us = now_us;
+    }
+    for (auto & [k, l] : layouts) {
+        for (const auto & cid : l.chunk_ids) {
+            if (cid == chunk_id) {
+                l.attached_to_kv = true;
+                l.t_last_used_us = now_us;
+                break;
+            }
+        }
+    }
+}
+
+bool server_vision_cache::try_build_chat_prompt(
+        const llama_vocab * vocab,
+        const common_chat_session & session,
+        const std::vector<raw_buffer> & files,
+        server_tokens & out) {
+    const auto segs = split_chat_vision_segs(session);
+    return build_tokens_from_vision_segs(*this, vocab, segs, files, out);
+}
+
+void server_vision_cache::record_chat_layouts(
+        const llama_vocab * vocab,
+        const common_chat_session & session,
+        const std::vector<raw_buffer> & files,
+        const server_tokens & tokens) {
+    const auto segs = split_chat_vision_segs(session);
+    record_layouts_from_vision_segs(*this, vocab, segs, files, tokens);
+}
+
+bool server_vision_cache::try_build_raw_prompt(
+        const llama_vocab * vocab,
+        const std::string & prompt,
+        const std::string & marker,
+        const std::vector<raw_buffer> & files,
+        server_tokens & out) {
+    const auto segs = split_raw_vision_segs(prompt, marker);
+    return build_tokens_from_vision_segs(*this, vocab, segs, files, out);
+}
+
+void server_vision_cache::record_raw_layouts(
+        const llama_vocab * vocab,
+        const std::string & prompt,
+        const std::string & marker,
+        const std::vector<raw_buffer> & files,
+        const server_tokens & tokens) {
+    const auto segs = split_raw_vision_segs(prompt, marker);
+    record_layouts_from_vision_segs(*this, vocab, segs, files, tokens);
+}
+
+size_t server_vision_cache::prune(const std::unordered_set<std::string> & live_chunk_ids) {
+    std::lock_guard<std::mutex> lock(mtx);
+    const int64_t now_us = ggml_time_us();
+    constexpr int64_t k_pending_grace_us = 30LL * 1000 * 1000;
+    size_t removed = 0;
+
+    for (auto it = embds.begin(); it != embds.end(); ) {
+        const bool is_live = live_chunk_ids.count(it->first) > 0;
+        const bool stale_pending = !it->second.attached_to_kv && (now_us - it->second.t_created_us > k_pending_grace_us);
+        if (!is_live && (it->second.attached_to_kv || stale_pending)) {
+            it = embds.erase(it);
+            removed++;
+            pruned++;
+        } else {
+            if (is_live) {
+                it->second.attached_to_kv = true;
+            }
+            ++it;
+        }
+    }
+
+    for (auto it = layouts.begin(); it != layouts.end(); ) {
+        bool any_live = false;
+        for (const auto & cid : it->second.chunk_ids) {
+            if (live_chunk_ids.count(cid) > 0) {
+                any_live = true;
+                break;
+            }
+        }
+        const bool stale_pending = !it->second.attached_to_kv && (now_us - it->second.t_created_us > k_pending_grace_us);
+        if (!any_live && (it->second.attached_to_kv || stale_pending)) {
+            it = layouts.erase(it);
+            removed++;
+        } else {
+            if (any_live) {
+                it->second.attached_to_kv = true;
+            }
+            ++it;
+        }
+    }
+
+    return removed;
+}
+
+void server_vision_cache::clear() {
+    std::lock_guard<std::mutex> lock(mtx);
+    embds.clear();
+    layouts.clear();
+}
+
+server_vision_cache_stats server_vision_cache::get_stats() const {
+    std::lock_guard<std::mutex> lock(mtx);
+    server_vision_cache_stats s;
+    s.embd_entries   = embds.size();
+    s.layout_entries = layouts.size();
+    for (const auto & [k, v] : embds) {
+        s.bytes += v.embd.size() * sizeof(float);
+    }
+    s.hits_layout = hits_layout;
+    s.hits_embd   = hits_embd;
+    s.misses      = misses;
+    s.pruned      = pruned;
+    return s;
 }
 
 //

@@ -367,8 +367,75 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
         }
     }
 
+    // Session affinity: when a request carries an explicit session header (e.g. X-Session-Id /
+    // x-claude-code-session-id), keep sessions isolated on their own slots:
+    //  1) If this session already owns >= 1 idle slot, pick its best matching idle slot (even if its
+    //     prefix mutated after compaction, so it never clobbers another session's slot).
+    //  2) Otherwise (new session, or parent session slot is currently busy -> subagent fan-out),
+    //     prefer an empty or unowned idle slot before considering slots owned by other sessions.
+    if (ret == nullptr && task.id_slot == -1 && !task.session_id.empty()) {
+        const server_slot_info * aff_best = nullptr;
+        float aff_sim_best = -1.0f;
+        for (const auto & slot : slots) {
+            if (slot.is_processing || slot.session_id != task.session_id) {
+                continue;
+            }
+            const auto & tokens = slot.prompt->tokens;
+            const bool lora_ok = !lora_should_clear_cache(slot.prompt->lora, lora);
+            const float f_sim = (!tokens.empty() && lora_ok && !task.tokens.empty())
+                ? float(tokens.get_common_prefix(task.tokens)) / float(task.tokens.size())
+                : 0.0f;
+            if (aff_best == nullptr || f_sim > aff_sim_best ||
+                (f_sim == aff_sim_best && slot.t_last_used > aff_best->t_last_used)) {
+                aff_best     = &slot;
+                aff_sim_best = f_sim;
+            }
+        }
+        if (aff_best != nullptr) {
+            ret = aff_best;
+            const float f_keep = ret->prompt->tokens.size() > 0 && !task.tokens.empty()
+                ? (aff_sim_best * float(task.tokens.size())) / float(ret->prompt->tokens.size())
+                : 0.0f;
+            SLT_INF(*ret, "selected slot by session affinity '%s' (f_sim = %.3f, f_keep = %.3f)\n",
+                    task.session_id.c_str(), aff_sim_best, f_keep);
+            if (f_keep < 0.5f) {
+                update_cache = true;
+            }
+        } else {
+            // New session or parallel subagent fan-out: prefer empty -> unowned (best LCP or LRU)
+            const server_slot_info * unowned = nullptr;
+            float unowned_sim = -1.0f;
+            for (const auto & slot : slots) {
+                if (slot.is_processing || !slot.session_id.empty()) {
+                    continue;
+                }
+                if (slot.prompt->n_tokens() == 0) {
+                    unowned = &slot;
+                    break;
+                }
+                const auto & tokens = slot.prompt->tokens;
+                const bool lora_ok = !lora_should_clear_cache(slot.prompt->lora, lora);
+                const float f_sim = (!tokens.empty() && lora_ok && !task.tokens.empty())
+                    ? float(tokens.get_common_prefix(task.tokens)) / float(task.tokens.size())
+                    : 0.0f;
+                if (unowned == nullptr ||
+                    (f_sim > slot_prompt_similarity && f_sim > unowned_sim) ||
+                    (unowned_sim <= slot_prompt_similarity && slot.t_last_used < unowned->t_last_used)) {
+                    unowned     = &slot;
+                    unowned_sim = f_sim;
+                }
+            }
+            if (unowned != nullptr) {
+                ret = unowned;
+                SLT_INF(*ret, "selected empty/unowned slot for session '%s' (n_tokens = %d)\n",
+                        task.session_id.c_str(), ret->prompt->n_tokens());
+                update_cache = true;
+            }
+        }
+    }
+
     // find the slot that has at least n% prompt similarity
-    if (slot_prompt_similarity != 0.0f) {
+    if (ret == nullptr && slot_prompt_similarity != 0.0f) {
         float f_sim_best = 0;
 
         for (const auto & slot : slots) {

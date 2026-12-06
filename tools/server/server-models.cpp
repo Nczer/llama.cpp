@@ -2216,6 +2216,40 @@ void server_models_routes::init_routes() {
                     res_ok(res, server_context::monitor_unloaded_status_json(running_names));
                     return res;
                 }
+                if (req.path == "/api/state/stream") {
+                    auto res = std::make_unique<server_http_res>();
+                    res->status = 200;
+                    res->content_type = "text/event-stream; charset=utf-8";
+                    res->headers["Cache-Control"] = "no-cache";
+                    res->headers["Connection"]    = "keep-alive";
+                    auto should_stop = req.should_stop;
+                    auto first = std::make_shared<bool>(true);
+                    res->next = [this, should_stop, first](std::string & out) -> bool {
+                        if (should_stop && should_stop()) {
+                            return false;
+                        }
+                        if (!*first) {
+                            for (int i = 0; i < 4; ++i) {
+                                if (should_stop && should_stop()) return false;
+                                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                            }
+                        }
+                        *first = false;
+                        // If a single model came online while streaming unloaded telemetry, end stream so client reconnects to it.
+                        if (router_single_running_model(models).has_value()) {
+                            return false;
+                        }
+                        std::vector<std::string> running_names;
+                        for (const auto & meta : models.get_all_meta()) {
+                            if (meta.is_running()) {
+                                running_names.push_back(meta.name);
+                            }
+                        }
+                        out = "event: state\ndata: " + safe_json_to_str(server_context::monitor_unloaded_status_json(running_names)) + "\n\n";
+                        return true;
+                    };
+                    return res;
+                }
                 if (req.path == "/v1/monitor/requests") {
                     auto res = std::make_unique<server_http_res>();
                     res_ok(res, json{

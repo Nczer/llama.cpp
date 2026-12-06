@@ -79,6 +79,9 @@ static server_http_context::handler_t ex_wrapper(server_http_context::handler_t 
         error_type error;
         try {
             return func(req);
+        } catch (const server_sleeping_error & e) {
+            error = ERROR_TYPE_UNAVAILABLE;
+            message = e.what();
         } catch (const std::invalid_argument & e) {
             // treat invalid_argument as invalid request (400)
             error = ERROR_TYPE_INVALID_REQUEST;
@@ -227,10 +230,13 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     // LoRA adapters hotswap
     ctx_http.get ("/lora-adapters",            ex_wrapper(routes.get_lora_adapters));
     ctx_http.post("/lora-adapters",            ex_wrapper(routes.post_lora_adapters));
-    // Elastic VRAM management
+    // Elastic VRAM & sleep/wake management
     ctx_http.get ("/v1/vram",                  ex_wrapper(routes.get_vram));
     ctx_http.post("/v1/vram",                  ex_wrapper(routes.post_vram));
+    ctx_http.post("/sleep",                    ex_wrapper(routes.post_sleep));
+    ctx_http.post("/wake",                     ex_wrapper(routes.post_wake));
     ctx_http.get ("/v1/status",                ex_wrapper(routes.get_status));
+    ctx_http.get ("/api/state/stream",         ex_wrapper(routes.get_state_stream));
     ctx_http.get ("/monitor",                  ex_wrapper(routes.get_monitor));
     ctx_http.get ("/v1/monitor/requests",      ex_wrapper(routes.get_monitor_requests));
     ctx_http.get ("/v1/monitor/logs",          ex_wrapper(routes.get_monitor_logs));
@@ -610,7 +616,10 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
     routes.post_lora_adapters          = models_routes->proxy_post;
     routes.get_vram                    = models_routes->proxy_diag_get;
     routes.post_vram                   = models_routes->proxy_diag_post;
+    routes.post_sleep                  = models_routes->proxy_diag_post;
+    routes.post_wake                   = models_routes->proxy_diag_post;
     routes.get_status                  = models_routes->proxy_diag_get;
+    routes.get_state_stream            = models_routes->proxy_diag_get;
     routes.get_monitor_requests        = models_routes->proxy_diag_get;
     routes.get_monitor_logs            = models_routes->proxy_diag_get;
     routes.get_monitor                 = [](const server_http_req &) {

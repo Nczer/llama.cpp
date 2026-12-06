@@ -6,11 +6,15 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace monitor_store {
@@ -740,5 +744,132 @@ inline transcript_store & global_transcripts() {
     static transcript_store instance;
     return instance;
 }
+
+// Single-publisher SSE broadcaster for /api/state/stream (eliminates N-tab polling).
+// Lazily spawns one background publisher thread only while >= 1 SSE client is connected.
+struct state_stream_hub {
+    static constexpr int k_max_clients = 8;
+
+    std::mutex              mtx;
+    std::condition_variable cv;
+    uint64_t                seq            = 0;
+    std::string             latest_payload;
+    int                     active_clients = 0;
+    bool                    stop           = false;
+    std::thread             publisher;
+    std::function<std::string()> fetch_fn;
+
+    ~state_stream_hub() {
+        shutdown();
+    }
+
+    void set_fetcher(std::function<std::string()> fn) {
+        std::lock_guard<std::mutex> lock(mtx);
+        fetch_fn = std::move(fn);
+    }
+
+    void shutdown() {
+        std::thread to_join;
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            stop = true;
+            if (publisher.joinable()) {
+                to_join = std::move(publisher);
+            }
+        }
+        cv.notify_all();
+        if (to_join.joinable()) {
+            to_join.join();
+        }
+    }
+
+    struct sub_guard {
+        state_stream_hub * hub = nullptr;
+        ~sub_guard() {
+            if (hub) {
+                std::lock_guard<std::mutex> lock(hub->mtx);
+                if (hub->active_clients > 0) {
+                    hub->active_clients--;
+                }
+                hub->cv.notify_all();
+            }
+        }
+    };
+
+    std::shared_ptr<sub_guard> subscribe() {
+        std::lock_guard<std::mutex> lock(mtx);
+        if (stop || !fetch_fn || active_clients >= k_max_clients) {
+            return nullptr;
+        }
+        active_clients++;
+        if (!publisher.joinable()) {
+            publisher = std::thread([this]() { run_loop(); });
+        }
+        cv.notify_all();
+        auto g = std::make_shared<sub_guard>();
+        g->hub = this;
+        return g;
+    }
+
+    bool wait_next(uint64_t & last_seq, std::string & out_payload, const std::function<bool()> & should_stop) {
+        std::unique_lock<std::mutex> lock(mtx);
+        for (int i = 0; i < 4; ++i) {
+            if (stop || (should_stop && should_stop())) {
+                return false;
+            }
+            if (seq > last_seq && !latest_payload.empty()) {
+                last_seq    = seq;
+                out_payload = latest_payload;
+                return true;
+            }
+            cv.wait_for(lock, std::chrono::milliseconds(250), [&]() {
+                return stop || seq > last_seq || (should_stop && should_stop());
+            });
+        }
+        if (stop || (should_stop && should_stop())) {
+            return false;
+        }
+        out_payload.clear(); // keep-alive ping
+        return true;
+    }
+
+private:
+    void run_loop() {
+        while (true) {
+            std::function<std::string()> fn;
+            {
+                std::unique_lock<std::mutex> lock(mtx);
+                cv.wait(lock, [&]() { return stop || active_clients > 0; });
+                if (stop) {
+                    return;
+                }
+                fn = fetch_fn;
+            }
+            std::string snap;
+            if (fn) {
+                try {
+                    snap = fn();
+                } catch (...) {
+                    snap.clear();
+                }
+            }
+            if (!snap.empty()) {
+                std::lock_guard<std::mutex> lock(mtx);
+                if (snap != latest_payload || seq == 0) {
+                    latest_payload = std::move(snap);
+                    seq++;
+                    cv.notify_all();
+                }
+            }
+            std::unique_lock<std::mutex> lock(mtx);
+            cv.wait_for(lock, std::chrono::milliseconds(500), [&]() {
+                return stop || active_clients == 0;
+            });
+            if (stop) {
+                return;
+            }
+        }
+    }
+};
 
 } // namespace monitor_store

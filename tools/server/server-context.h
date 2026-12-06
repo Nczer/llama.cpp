@@ -151,7 +151,10 @@ struct server_routes {
     server_http_context::handler_t post_lora_adapters;
     server_http_context::handler_t get_vram;
     server_http_context::handler_t post_vram;
+    server_http_context::handler_t post_sleep;
+    server_http_context::handler_t post_wake;
     server_http_context::handler_t get_status;
+    server_http_context::handler_t get_state_stream;
     server_http_context::handler_t get_monitor;
     server_http_context::handler_t get_monitor_requests;
     server_http_context::handler_t get_monitor_logs;

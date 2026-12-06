@@ -255,6 +255,9 @@ struct server_task {
     int64_t vram_reserve_mib = 0;   // -1 = restore initial/0 reserve
     int32_t vram_device_idx  = -1;  // -1 = all MoE cache devices
 
+    // optional coding-agent / client session affinity header (e.g. X-Session-Id, x-claude-code-session-id)
+    std::string session_id;
+
     // used by SERVER_TASK_TYPE_TTS
     mtmd_helper::gen_audio::inp tts_inp;
 
