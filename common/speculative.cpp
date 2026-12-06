@@ -1978,24 +1978,46 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     int32_t recent_count = 0;
 
     void apply_mtp_draft_vocab_policy() {
-        if (recent_count < 8) {
+        if (recent_count == 0) {
             return;
         }
+        int32_t in_32k = 0;
         int32_t in_64k = 0;
         for (int32_t i = 0; i < recent_count; ++i) {
+            if (recent_toks[i] < 32768) {
+                in_32k++;
+            }
             if (recent_toks[i] < 65536) {
                 in_64k++;
             }
         }
-        // Prefix [0..65536) covers ~98.5%+ of English/code/JSON BPE tokens (3.8x smaller LM head on 248K vocab)
-        // without sacrificing draft acceptance; widens immediately to full vocab for CJK / rare Unicode.
+        // 3-tier hysteresis ladder: [0..32768) (~7.6x smaller LM head on 248K vocab for English/code/JSON)
+        // <-> [0..65536) (~3.8x smaller) <-> full vocab (0) for CJK / rare Unicode.
         int32_t want = mtp_vocab_cur;
-        if (mtp_vocab_cur == 65536) {
+        if (recent_count < 8) {
+            if (mtp_vocab_cur > 0 && in_64k < recent_count) {
+                want = 0;
+            } else if (mtp_vocab_cur == 32768 && in_32k < recent_count) {
+                want = 65536;
+            } else {
+                return;
+            }
+        } else if (mtp_vocab_cur == 32768) {
             if (in_64k * 100 < recent_count * 88) {
                 want = 0;
+            } else if (in_32k * 100 < recent_count * 92) {
+                want = 65536;
+            }
+        } else if (mtp_vocab_cur == 65536) {
+            if (in_64k * 100 < recent_count * 88) {
+                want = 0;
+            } else if (in_32k * 100 >= recent_count * 97) {
+                want = 32768;
             }
         } else {
-            if (in_64k * 100 >= recent_count * 94) {
+            if (in_32k * 100 >= recent_count * 97) {
+                want = 32768;
+            } else if (in_64k * 100 >= recent_count * 94) {
                 want = 65536;
             }
         }
@@ -2183,6 +2205,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         common_sampler_reset(smpls[seq_id].get());
         recent_count = 0;
         recent_pos   = 0;
+        if (mtp_vocab_mode < 0 && mtp_vocab_cur != 0) {
+            mtp_vocab_cur = 0;
+            llama_set_mtp_draft_vocab(params.ctx_dft, 0);
+        }
         if (!prompt.empty()) {
             update_mtp_draft_vocab_tokens(prompt.data(), (int32_t) prompt.size());
         }

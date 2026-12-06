@@ -436,7 +436,7 @@ private:
         std::vector<bool>    used;
         std::vector<int32_t> counts;
 
-        using ashlar_copy_2d_fn = void (*)(ggml_backend_t, void *, size_t, const void *, size_t, size_t, size_t, bool);
+        using ashlar_copy_2d_fn = void (*)(ggml_backend_t, ggml_tensor *, size_t, size_t, const ggml_tensor *, size_t, size_t, size_t, size_t, bool);
         ggml_backend_t    copy_2d_backend = nullptr;
         ashlar_copy_2d_fn copy_2d_fn      = nullptr;
 

@@ -3318,21 +3318,63 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         }
     }
 
+    const size_t pin_lim = lctx->moe_cache ? lctx->moe_cache->get_partial_pin_boundary(src) : 0;
+    auto emit_pin_safe_slice = [&](size_t s_off, size_t d_off, size_t sz) {
+        if (sz == 0) {
+            return;
+        }
+        if (pin_lim > 0 && s_off < pin_lim && s_off + sz > pin_lim) {
+            const size_t first = pin_lim - s_off;
+            ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + s_off, d_off, first);
+            ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + s_off + first, d_off + first, sz - first);
+        } else {
+            ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + s_off, d_off, sz);
+        }
+    };
+    auto emit_pin_safe_2d = [&](int64_t from_e, int64_t n_e, size_t src_stride, size_t dst_stride, size_t width) {
+        if (n_e <= 0 || width == 0) {
+            return;
+        }
+        if (st.copy_2d_fn == nullptr || src->data == nullptr) {
+            for (int64_t k = 0; k < n_e; ++k) {
+                const int64_t idx = from_e + k;
+                emit_pin_safe_slice((size_t) idx * src_stride, (size_t) idx * dst_stride, width);
+            }
+            return;
+        }
+        const size_t run_beg = (size_t) from_e * src_stride;
+        const size_t run_end = (size_t) (from_e + n_e - 1) * src_stride + width;
+        if (pin_lim == 0 || run_end <= pin_lim || run_beg >= pin_lim) {
+            st.copy_2d_fn(backend, dst, (size_t) from_e * dst_stride, dst_stride,
+                          src, run_beg, src_stride, width, (size_t) n_e, false);
+            return;
+        }
+        // Split around partial-pin boundary: [fully pinned 2D] + [boundary expert] + [fully unpinned 2D]
+        const int64_t split_e = (int64_t) (pin_lim / src_stride);
+        if (split_e > from_e) {
+            const int64_t n_left = std::min(split_e - from_e, n_e);
+            st.copy_2d_fn(backend, dst, (size_t) from_e * dst_stride, dst_stride,
+                          src, run_beg, src_stride, width, (size_t) n_left, false);
+        }
+        if (split_e >= from_e && split_e < from_e + n_e) {
+            emit_pin_safe_slice((size_t) split_e * src_stride, (size_t) split_e * dst_stride, width);
+        }
+        const int64_t right_beg = std::max(from_e, split_e + 1);
+        if (right_beg < from_e + n_e) {
+            const int64_t n_right = (from_e + n_e) - right_beg;
+            st.copy_2d_fn(backend, dst, (size_t) right_beg * dst_stride, dst_stride,
+                          src, (size_t) right_beg * src_stride, src_stride, width, (size_t) n_right, false);
+        }
+    };
+
     auto copy_strided_fallback = [&]() -> bool {
         // Ashlar strided host tensor -> compact device copy fallback when node isn't MUL_MAT_ID
         if (src->nb[2] != dst->nb[2] && src->ne[3] == 1 && ggml_are_same_shape(src, dst) &&
             src->nb[0] == dst->nb[0] && src->nb[1] == dst->nb[1] && src->data != nullptr) {
             const size_t src_stride = src->nb[2];
             const size_t dst_stride = dst->nb[2];
-            if (st.copy_2d_fn != nullptr && dst->data != nullptr && src->ne[2] > 0) {
-                st.copy_2d_fn(backend, dst->data, dst_stride, src->data, src_stride, dst_stride, (size_t) src->ne[2], false);
-                return true;
-            }
-            for (int64_t e = 0; e < src->ne[2]; ++e) {
-                ggml_backend_tensor_set_async(backend, dst,
-                    (const uint8_t *) src->data + (size_t) e * src_stride,
-                    (size_t) e * dst_stride,
-                    dst_stride);
+            if (src->ne[2] > 0) {
+                emit_pin_safe_2d(0, src->ne[2], src_stride, dst_stride, dst_stride);
             }
             return true;
         }
@@ -3379,54 +3421,19 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             const size_t offset = (size_t) from * dst_expert_size;
             const size_t size   = std::min((size_t) count * dst_expert_size + pad, dst_nbytes - offset);
             if (size > 0 && !(lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, offset, size))) {
-                ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
+                emit_pin_safe_slice(offset, offset, size);
             }
         } else {
-            const size_t pin_lim = lctx->moe_cache ? lctx->moe_cache->get_partial_pin_boundary(src) : 0;
-            auto emit_slice = [&](size_t s_off, size_t d_off, size_t sz) {
-                if (sz == 0) {
-                    return;
-                }
-                if (pin_lim > 0 && s_off < pin_lim && s_off + sz > pin_lim) {
-                    const size_t first = pin_lim - s_off;
-                    ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + s_off, d_off, first);
-                    ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + s_off + first, d_off + first, sz - first);
-                } else {
-                    ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + s_off, d_off, sz);
-                }
-            };
-            const size_t run_src_beg = (size_t) from * src_expert_size;
-            const size_t run_src_end = (size_t) (from + count - 1) * src_expert_size + tight_size;
-            const bool   crosses_pin = pin_lim > 0 && run_src_beg < pin_lim && run_src_end > pin_lim;
-            if (st.copy_2d_fn != nullptr && dst->data != nullptr && src->data != nullptr && !crosses_pin) {
-                const int64_t n2d = (pad > 0) ? (count - 1) : count;
-                if (n2d > 0) {
-                    st.copy_2d_fn(
-                        backend,
-                        (uint8_t *) dst->data + (size_t) from * dst_expert_size,
-                        dst_expert_size,
-                        (const uint8_t *) src->data + run_src_beg,
-                        src_expert_size,
-                        tight_size,
-                        (size_t) n2d,
-                        false);
-                }
-                if (pad > 0) {
-                    const int64_t idx     = from + count - 1;
-                    const size_t  dst_off = (size_t) idx * dst_expert_size;
-                    const size_t  src_off = (size_t) idx * src_expert_size;
-                    const size_t  sz      = std::min(tight_size + pad, dst_nbytes - dst_off);
-                    emit_slice(src_off, dst_off, sz);
-                }
-            } else {
-                for (int64_t k = 0; k < count; ++k) {
-                    const int64_t idx     = from + k;
-                    const size_t  dst_off = (size_t) idx * dst_expert_size;
-                    const size_t  src_off = (size_t) idx * src_expert_size;
-                    const size_t  want    = tight_size + (k == count - 1 ? pad : 0);
-                    const size_t  sz      = std::min(want, dst_nbytes - dst_off);
-                    emit_slice(src_off, dst_off, sz);
-                }
+            const int64_t n2d = (pad > 0) ? (count - 1) : count;
+            if (n2d > 0) {
+                emit_pin_safe_2d(from, n2d, src_expert_size, dst_expert_size, tight_size);
+            }
+            if (pad > 0) {
+                const int64_t idx     = from + count - 1;
+                const size_t  dst_off = (size_t) idx * dst_expert_size;
+                const size_t  src_off = (size_t) idx * src_expert_size;
+                const size_t  sz      = std::min(tight_size + pad, dst_nbytes - dst_off);
+                emit_pin_safe_slice(src_off, dst_off, sz);
             }
         }
     };
@@ -3488,7 +3495,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             const size_t src_off = (size_t) last * src_expert_size + tight_size;
             const size_t sz      = offset < dst_nbytes ? std::min(padding, dst_nbytes - offset) : 0;
             if (sz > 0 && !(lctx->moe_cache && !strided_experts && lctx->moe_cache->upload_experts(src, dst, offset, sz))) {
-                ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + src_off, offset, sz);
+                emit_pin_safe_slice(src_off, offset, sz);
             }
         }
 

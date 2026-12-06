@@ -1031,9 +1031,10 @@ struct llama_moe_cache::impl {
     using host_reg_fn           = bool (*)(void *, size_t);
     using host_unreg_fn         = void (*)(void *);
     using spin_sync_fn          = void (*)(ggml_backend_t, int);
-    using ashlar_copy_async_fn  = void (*)(ggml_backend_t, ggml_tensor *, const void *, size_t, size_t, bool);
-    using ashlar_copy_commit_fn = void (*)(ggml_backend_t);
-    using ashlar_copy_2d_fn     = void (*)(ggml_backend_t, void *, size_t, const void *, size_t, size_t, size_t, bool);
+    using ashlar_copy_async_fn     = void (*)(ggml_backend_t, ggml_tensor *, const void *, size_t, size_t, bool);
+    using ashlar_copy_commit_fn    = void (*)(ggml_backend_t);
+    using ashlar_copy_2d_fn        = void (*)(ggml_backend_t, ggml_tensor *, size_t, size_t, const ggml_tensor *, size_t, size_t, size_t, size_t, bool);
+    using ashlar_stream_handoff_fn = void (*)(ggml_backend_t, ggml_backend_t);
     struct pinned_range {
         void        * ptr;
         host_unreg_fn unreg;
@@ -1044,9 +1045,11 @@ struct llama_moe_cache::impl {
     size_t                ids_pinned_cap          = 0;
     host_unreg_fn         ids_pinned_unreg        = nullptr;
     spin_sync_fn          cuda_spin_sync          = nullptr;
-    ashlar_copy_async_fn  cuda_ashlar_copy_async  = nullptr;
-    ashlar_copy_commit_fn cuda_ashlar_copy_commit = nullptr;
-    ashlar_copy_2d_fn     cuda_ashlar_copy_2d     = nullptr;
+    ashlar_copy_async_fn     cuda_ashlar_copy_async     = nullptr;
+    ashlar_copy_commit_fn    cuda_ashlar_copy_commit    = nullptr;
+    ashlar_copy_2d_fn        cuda_ashlar_copy_2d        = nullptr;
+    ashlar_stream_handoff_fn cuda_ashlar_stream_handoff = nullptr;
+    bool                     slot_maps_pinned           = false;
     int                   ashlar_spin_us          = 250;
     bool                  ashlar_use_copy_stream  = true;
 
@@ -1784,6 +1787,9 @@ struct llama_moe_cache::impl {
             if (!cuda_ashlar_copy_2d) {
                 cuda_ashlar_copy_2d = (ashlar_copy_2d_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_ashlar_copy_2d_async");
             }
+            if (!cuda_ashlar_stream_handoff) {
+                cuda_ashlar_stream_handoff = (ashlar_stream_handoff_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_ashlar_stream_handoff");
+            }
             if (!reg_fn || !unreg_fn) {
                 reg_fn   = (host_reg_fn)   ggml_backend_reg_get_proc_address(reg, "ggml_backend_register_host_buffer");
                 unreg_fn = (host_unreg_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_unregister_host_buffer");
@@ -1812,11 +1818,24 @@ struct llama_moe_cache::impl {
             }
         }
 
-        if (cuda_spin_sync || cuda_ashlar_copy_async || ids_pinned) {
-            LLAMA_LOG_INFO("llama_moe_cache: Ashlar Phase 2 runtime active (copy_stream=%s, spin_us=%d, pinned_ids=%s)\n",
+        // Pin the small host slot_map buffer (~80 KiB total) so per-layer slot_map H2D is zero-staging async
+        if (reg_fn && unreg_fn && buf_host != nullptr && !no_alloc_flag) {
+            void * host_base = ggml_backend_buffer_get_base(buf_host.get());
+            const size_t host_sz = ggml_backend_buffer_get_size(buf_host.get());
+            if (host_base != nullptr && host_sz > 0 && reg_fn(host_base, host_sz)) {
+                ashlar_pinned.push_back({ host_base, unreg_fn });
+                slot_maps_pinned = true;
+            }
+        }
+
+        if (cuda_spin_sync || cuda_ashlar_copy_async || ids_pinned || slot_maps_pinned) {
+            LLAMA_LOG_INFO("llama_moe_cache: Ashlar runtime active (copy_stream=%s, spin_us=%d, pinned_ids=%s, pinned_maps=%s, stream_handoff=%s, copy_2d=%s)\n",
                 (ashlar_use_copy_stream && cuda_ashlar_copy_async && cuda_ashlar_copy_commit) ? "on" : "off",
                 cuda_spin_sync ? ashlar_spin_us : 0,
-                ids_pinned ? "on" : "off");
+                ids_pinned ? "on" : "off",
+                slot_maps_pinned ? "on" : "off",
+                cuda_ashlar_stream_handoff ? "on" : "off",
+                cuda_ashlar_copy_2d ? "on" : "off");
         }
     }
 
@@ -1899,10 +1918,7 @@ struct llama_moe_cache::impl {
         if (ggml_backend_get_device(backend) != ggml_backend_get_device(devices[g.id].backend)) {
             return 0;
         }
-        if (g.last_backend != nullptr && g.last_backend != backend) {
-            ggml_backend_synchronize(g.last_backend);
-            g.last_backend = backend;
-        }
+        sync_group_backend(g, backend);
 
         // large batches only read the cache, so the experts used in generation stay in it
         const int32_t * slots = g.lru.slot_map[b.il];
@@ -1911,7 +1927,7 @@ struct llama_moe_cache::impl {
         }
         ggml_tensor * bank = g.banks[b.ip];
         const bool strided = bank->nb[2] != dst->nb[2];
-        const bool use_2d  = strided && cuda_ashlar_copy_2d != nullptr && bank->data != nullptr && dst->data != nullptr;
+        const bool use_2d  = strided && cuda_ashlar_copy_2d != nullptr;
         int64_t n = 1;
         if (!strided || use_2d) {
             while (e + n <= last && slots[e + n] < g.n_slots && slots[e + n] == slots[e] + n) {
@@ -1923,10 +1939,8 @@ struct llama_moe_cache::impl {
             const size_t width = (size_t) bank->ne[1] * bank->nb[1];
             cuda_ashlar_copy_2d(
                 backend,
-                (uint8_t *) dst->data + (size_t) e * dst->nb[2],
-                dst->nb[2],
-                (const uint8_t *) bank->data + (size_t) slots[e] * bank->nb[2],
-                bank->nb[2],
+                dst, (size_t) e * dst->nb[2], dst->nb[2],
+                bank, (size_t) slots[e] * bank->nb[2], bank->nb[2],
                 width,
                 (size_t) n,
                 true);
@@ -1946,6 +1960,17 @@ struct llama_moe_cache::impl {
         stats_copy.bytes += ggml_nbytes(src_view);
 
         return n;
+    }
+
+    void sync_group_backend(group & g, ggml_backend_t backend) const {
+        if (g.last_backend != nullptr && g.last_backend != backend) {
+            if (cuda_ashlar_stream_handoff != nullptr) {
+                cuda_ashlar_stream_handoff(g.last_backend, backend);
+            } else {
+                ggml_backend_synchronize(g.last_backend);
+            }
+        }
+        g.last_backend = backend;
     }
 
     // Issue an Ashlar host->device blob copy while never straddling a partial cudaHostRegister boundary
@@ -2004,10 +2029,7 @@ struct llama_moe_cache::impl {
         group & g = groups[l.ig];
 
         GGML_ASSERT(ggml_backend_get_device(backend) == ggml_backend_get_device(devices[g.id].backend));
-        if (g.last_backend != nullptr && g.last_backend != backend) {
-            ggml_backend_synchronize(g.last_backend);
-        }
-        g.last_backend = backend;
+        sync_group_backend(g, backend);
 
         // the get_rows that looks up the slots of the selected experts
         const int n_nodes = ggml_graph_n_nodes(graph);
@@ -2194,14 +2216,18 @@ struct llama_moe_cache::impl {
     }
 
     // Upload up to max_load entries from a sorted list of hot (il, expert, crf) entries into free slots of group g.
-    // When sync_dev is false (used by decode trickle-fill), async H2D copies queue on the compute stream with no host stall.
-    size_t warm_group_experts(size_t ig, const std::vector<hot_entry> & entries, size_t start_idx = 0, size_t max_load = SIZE_MAX, size_t * out_consumed = nullptr, bool sync_dev = true) {
+    // When sync_dev is false (used by decode trickle-fill), async H2D copies can use ashlar_copy_stream to overlap with compute.
+    size_t warm_group_experts(size_t ig, const std::vector<hot_entry> & entries, size_t start_idx = 0, size_t max_load = SIZE_MAX, size_t * out_consumed = nullptr, bool sync_dev = true, bool async_copy_stream = false) {
         group & g = groups[ig];
         if (g.n_slots <= 0 || no_alloc_flag) {
             if (out_consumed) { *out_consumed = entries.size(); }
             return 0;
         }
         ggml_backend_t dev_backend = devices[g.id].backend;
+        const bool use_cs = async_copy_stream && !sync_dev && g.is_blob && ashlar_use_copy_stream &&
+                            cuda_ashlar_copy_async != nullptr && cuda_ashlar_copy_commit != nullptr;
+        bool did_copy_stream = false;
+        bool synced_backend  = false;
         size_t loaded = 0;
         size_t idx = start_idx;
         for (; idx < entries.size(); ++idx) {
@@ -2225,21 +2251,29 @@ struct llama_moe_cache::impl {
             if (slot < 0 || g.lru.key_of[slot] >= 0) {
                 break;
             }
+            if (!synced_backend) {
+                sync_group_backend(g, dev_backend);
+                synced_backend = true;
+            }
             if (g.is_blob) {
                 const uint8_t * host_base = (const uint8_t *) l.experts[0]->data;
-                bool dummy_cs = false;
                 copy_blob_host_to_dev(dev_backend, g.blob_bank, host_base,
                     l.fully_pinned ? 0 : l.pinned_bytes,
                     (size_t) e.expert * g.blob_bytes,
                     (size_t) slot * g.blob_bytes,
                     g.blob_bytes,
-                    false, dummy_cs);
+                    use_cs, did_copy_stream);
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                     for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
                         if (ggml_tensor * sbank = g.scale_banks[ip][k]) {
                             const int64_t rows = g.scale_rows[ip][k];
                             const size_t  ssz  = rows * sizeof(float);
-                            ggml_backend_tensor_set_async(dev_backend, sbank, l.scales[ip][k].data() + e.expert * rows, slot * ssz, ssz);
+                            if (use_cs) {
+                                cuda_ashlar_copy_async(dev_backend, sbank, l.scales[ip][k].data() + e.expert * rows, slot * ssz, ssz, !did_copy_stream);
+                                did_copy_stream = true;
+                            } else {
+                                ggml_backend_tensor_set_async(dev_backend, sbank, l.scales[ip][k].data() + e.expert * rows, slot * ssz, ssz);
+                            }
                         }
                     }
                 }
@@ -2266,6 +2300,9 @@ struct llama_moe_cache::impl {
             g.lru.n_filled++;
             g.lru.move(slot, g.lru.class_of(key));
             loaded++;
+        }
+        if (did_copy_stream) {
+            cuda_ashlar_copy_commit(dev_backend);
         }
         if (out_consumed) {
             *out_consumed = idx;
@@ -2923,8 +2960,8 @@ struct llama_moe_cache::impl {
                 continue;
             }
             size_t consumed = borrow_trickle_pos[ig];
-            // sync_dev = false: async copies queue on the compute stream without stalling the decode loop.
-            total += warm_group_experts(ig, borrow_trickle_hot[ig], borrow_trickle_pos[ig], max_experts - total, &consumed, false);
+            // sync_dev = false, async_copy_stream = true: overlap trickle-fill PCIe traffic with decode compute.
+            total += warm_group_experts(ig, borrow_trickle_hot[ig], borrow_trickle_pos[ig], max_experts - total, &consumed, false, true);
             borrow_trickle_pos[ig] = consumed;
             if (borrow_trickle_pos[ig] >= borrow_trickle_hot[ig].size() || groups[ig].lru.n_filled >= groups[ig].n_slots) {
                 borrow_trickle_hot[ig].clear();
@@ -2935,7 +2972,7 @@ struct llama_moe_cache::impl {
     }
 
     void record_prompt_usage(const ggml_tensor * w, const int32_t * counts, int32_t n_expert, int64_t n_tokens) {
-        if (w == nullptr || counts == nullptr || n_expert <= 0 || n_tokens <= 0) {
+        if (!borrow_active || w == nullptr || counts == nullptr || n_expert <= 0 || n_tokens <= 0) {
             return;
         }
         const auto it = bindings.find(w);

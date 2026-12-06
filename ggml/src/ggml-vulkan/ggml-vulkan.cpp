@@ -18663,6 +18663,44 @@ static void ggml_backend_vk_ashlar_copy_commit(ggml_backend_t backend) {
     }
 }
 
+static void ggml_backend_vk_ashlar_copy_2d_async(
+        ggml_backend_t backend,
+        ggml_tensor * dst, size_t dst_off, size_t dst_pitch,
+        const ggml_tensor * src, size_t src_off, size_t src_pitch,
+        size_t width, size_t count, bool is_d2d) {
+    if (width == 0 || count == 0 || dst == nullptr || src == nullptr) {
+        return;
+    }
+    if (!is_d2d) {
+        if (src->data == nullptr) {
+            return;
+        }
+        ggml_backend_vk_set_tensor_2d_async(
+            backend, dst, (const uint8_t *) src->data + src_off,
+            dst_off, width, count, dst_pitch, src_pitch);
+        return;
+    }
+    ggml_backend_vk_context * ctx = (ggml_backend_vk_context *) backend->context;
+    ggml_backend_vk_buffer_context * dst_buf_ctx = (ggml_backend_vk_buffer_context *) dst->buffer->context;
+    ggml_backend_vk_buffer_context * src_buf_ctx = (ggml_backend_vk_buffer_context *) src->buffer->context;
+    GGML_ASSERT(src_buf_ctx->dev_buffer->device == dst_buf_ctx->dev_buffer->device);
+    ctx->ashlar_defer_transfer_wait = false;
+    vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);
+    const size_t base_dst = vk_tensor_offset(dst) + dst->view_offs + dst_off;
+    const size_t base_src = vk_tensor_offset(src) + src->view_offs + src_off;
+    std::vector<VkBufferCopy> regions(count);
+    for (size_t i = 0; i < count; ++i) {
+        regions[i].srcOffset = base_src + i * src_pitch;
+        regions[i].dstOffset = base_dst + i * dst_pitch;
+        regions[i].size      = width;
+    }
+    vkCmdCopyBuffer(
+        compute_ctx->s->buffer->buf,
+        (VkBuffer) src_buf_ctx->dev_buffer->buffer,
+        (VkBuffer) dst_buf_ctx->dev_buffer->buffer,
+        (uint32_t) count, regions.data());
+}
+
 static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     UNUSED(reg);
 #if !defined(_WIN32)
@@ -18696,6 +18734,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     }
     if (strcmp(name, "ggml_backend_ashlar_copy_commit") == 0) {
         return (void *) ggml_backend_vk_ashlar_copy_commit;
+    }
+    if (strcmp(name, "ggml_backend_ashlar_copy_2d_async") == 0) {
+        return (void *) ggml_backend_vk_ashlar_copy_2d_async;
     }
     return nullptr;
 }

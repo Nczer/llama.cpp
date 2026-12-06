@@ -3121,6 +3121,10 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
 static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
+    if (cuda_ctx->ashlar_copy_pending && cuda_ctx->ashlar_copy_done_event != nullptr) {
+        CUDA_CHECK(cudaEventSynchronize(cuda_ctx->ashlar_copy_done_event));
+        cuda_ctx->ashlar_copy_pending = false;
+    }
     CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
 
     GGML_UNUSED(backend);
@@ -4996,7 +5000,11 @@ static void ggml_backend_cuda_ashlar_copy_async(ggml_backend_t backend, ggml_ten
     ggml_cuda_set_device(cuda_ctx->device);
     if (cuda_ctx->ashlar_copy_stream == nullptr) {
         CUDA_CHECK(cudaStreamCreateWithFlags(&cuda_ctx->ashlar_copy_stream, cudaStreamNonBlocking));
+    }
+    if (cuda_ctx->ashlar_compute_ready_event == nullptr) {
         CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx->ashlar_compute_ready_event, cudaEventDisableTiming));
+    }
+    if (cuda_ctx->ashlar_copy_done_event == nullptr) {
         CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx->ashlar_copy_done_event, cudaEventDisableTiming));
     }
     cuda_ctx->ashlar_overlap_enabled = true;
@@ -5018,20 +5026,44 @@ static void ggml_backend_cuda_ashlar_copy_commit(ggml_backend_t backend) {
 
 static void ggml_backend_cuda_ashlar_copy_2d_async(
         ggml_backend_t backend,
-        void * dst_ptr, size_t dst_pitch,
-        const void * src_ptr, size_t src_pitch,
+        ggml_tensor * dst, size_t dst_off, size_t dst_pitch,
+        const ggml_tensor * src, size_t src_off, size_t src_pitch,
         size_t width, size_t count, bool is_d2d) {
-    if (width == 0 || count == 0) {
+    if (width == 0 || count == 0 || dst == nullptr || src == nullptr || dst->data == nullptr || src->data == nullptr) {
         return;
     }
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_cuda_set_device(cuda_ctx->device);
+    if (is_d2d && cuda_ctx->ashlar_copy_pending) {
+        cuda_ctx->ashlar_wait_copy_done();
+    }
     CUDA_CHECK(cudaMemcpy2DAsync(
-        dst_ptr, dst_pitch,
-        src_ptr, src_pitch,
+        (uint8_t *) dst->data + dst_off, dst_pitch,
+        (const uint8_t *) src->data + src_off, src_pitch,
         width, count,
         is_d2d ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice,
         cuda_ctx->stream()));
+}
+
+static void ggml_backend_cuda_ashlar_stream_handoff(ggml_backend_t prev_backend, ggml_backend_t next_backend) {
+    if (prev_backend == nullptr || next_backend == nullptr || prev_backend == next_backend) {
+        return;
+    }
+    ggml_backend_cuda_context * prev_ctx = (ggml_backend_cuda_context *) prev_backend->context;
+    ggml_backend_cuda_context * next_ctx = (ggml_backend_cuda_context *) next_backend->context;
+    if (prev_ctx->device != next_ctx->device) {
+        ggml_backend_cuda_synchronize(prev_backend);
+        return;
+    }
+    ggml_cuda_set_device(prev_ctx->device);
+    if (prev_ctx->ashlar_copy_pending && prev_ctx->ashlar_copy_done_event != nullptr) {
+        CUDA_CHECK(cudaStreamWaitEvent(next_ctx->stream(), prev_ctx->ashlar_copy_done_event, 0));
+    }
+    if (prev_ctx->ashlar_compute_ready_event == nullptr) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&prev_ctx->ashlar_compute_ready_event, cudaEventDisableTiming));
+    }
+    CUDA_CHECK(cudaEventRecord(prev_ctx->ashlar_compute_ready_event, prev_ctx->stream()));
+    CUDA_CHECK(cudaStreamWaitEvent(next_ctx->stream(), prev_ctx->ashlar_compute_ready_event, 0));
 }
 
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
@@ -5070,6 +5102,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_ashlar_copy_2d_async") == 0) {
         return (void *)ggml_backend_cuda_ashlar_copy_2d_async;
+    }
+    if (strcmp(name, "ggml_backend_ashlar_stream_handoff") == 0) {
+        return (void *)ggml_backend_cuda_ashlar_stream_handoff;
     }
     return nullptr;
 }
