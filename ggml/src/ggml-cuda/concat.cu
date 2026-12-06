@@ -251,6 +251,95 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
     }
 }
 
+// Tiled 2D shared-memory transpose + concat along dim 0 when src0 is contiguous along dim 0
+// and src1 is a 2D transpose (contiguous along dim 1, strided along dim 0), e.g. conv state prepending.
+template <typename T, int TILE = 32, int BLOCK_ROWS = 8>
+static __global__ void __launch_bounds__(TILE * BLOCK_ROWS)
+    concat_transpose_dim0(
+        const char * __restrict__ src0,
+        const char * __restrict__ src1,
+              char * __restrict__ dst,
+           int64_t   ne00,
+           int64_t   ne10,
+           int64_t   ne1,
+           int64_t   ne2,
+           int64_t   ne3,
+          uint64_t   nb01,
+          uint64_t   nb02,
+          uint64_t   nb03,
+          uint64_t   nb10,
+          uint64_t   nb12,
+          uint64_t   nb13,
+          uint64_t   nb1,
+          uint64_t   nb2,
+          uint64_t   nb3,
+           int64_t   tiles_x0) {
+    __shared__ T smem[TILE][TILE + 1];
+
+    const int64_t bx = blockIdx.x;
+    const int64_t by = blockIdx.y;
+    const int64_t n_planes = ne2 * ne3;
+
+    ggml_cuda_pdl_sync();
+
+    for (int64_t plane = blockIdx.z; plane < n_planes; plane += gridDim.z) {
+        const int64_t i2 = plane % ne2;
+        const int64_t i3 = plane / ne2;
+        char * dst_plane = dst + i3 * nb3 + i2 * nb2;
+
+        if (bx < tiles_x0) {
+            const char * src0_plane = src0 + i3 * nb03 + i2 * nb02;
+            const int64_t x0 = bx * TILE + threadIdx.x;
+            const int64_t y_base = by * TILE;
+
+            if (x0 < ne00) {
+#pragma unroll
+                for (int r = threadIdx.y; r < TILE; r += BLOCK_ROWS) {
+                    const int64_t y = y_base + r;
+                    if (y < ne1) {
+                        *((T *) (dst_plane + y * nb1) + x0) = *((const T *) (src0_plane + y * nb01) + x0);
+                    }
+                }
+            }
+        } else {
+            const char * src1_plane = src1 + i3 * nb13 + i2 * nb12;
+            const int64_t x1_base = (bx - tiles_x0) * TILE;
+            const int64_t y_base  = by * TILE;
+
+            // Coalesced load from src1 (contiguous along dim 1 = y)
+            const int64_t y_load = y_base + threadIdx.x;
+            if (y_load < ne1) {
+#pragma unroll
+                for (int r = threadIdx.y; r < TILE; r += BLOCK_ROWS) {
+                    const int64_t x_load = x1_base + r;
+                    if (x_load < ne10) {
+                        smem[threadIdx.x][r] = *((const T *) (src1_plane + x_load * nb10) + y_load);
+                    }
+                }
+            }
+
+            __syncthreads();
+
+            // Coalesced store to dst (contiguous along dim 0 = x)
+            const int64_t x_local = x1_base + threadIdx.x;
+            if (x_local < ne10) {
+                const int64_t x_dst = ne00 + x_local;
+#pragma unroll
+                for (int r = threadIdx.y; r < TILE; r += BLOCK_ROWS) {
+                    const int64_t y_store = y_base + r;
+                    if (y_store < ne1) {
+                        *((T *) (dst_plane + y_store * nb1) + x_dst) = smem[r][threadIdx.x];
+                    }
+                }
+            }
+
+            if (plane + gridDim.z < n_planes) {
+                __syncthreads();
+            }
+        }
+    }
+}
+
 template <typename T>
 static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, int dim, cudaStream_t stream) {
     if (dim != 3 && ggml_is_contiguous_to_3(src0) && ggml_is_contiguous_to_3(src1)) {
@@ -261,6 +350,33 @@ static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml
 
         CUDA_CHECK(cudaMemcpyAsync((char *) dst->data,         src0->data, size0, cudaMemcpyDeviceToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync((char *) dst->data + size0, src1->data, size1, cudaMemcpyDeviceToDevice, stream));
+    } else if (dim == 0 &&
+               src0->nb[0] == sizeof(T) &&
+               src1->nb[1] == sizeof(T) &&
+               src1->nb[0] != sizeof(T) &&
+               dst->nb[0]  == sizeof(T) &&
+               src1->ne[0] >= 32 &&
+               src1->ne[1] >= 32 &&
+               (dst->ne[1] + 31) / 32 <= 65535) {
+        constexpr int TILE = 32;
+        constexpr int BLOCK_ROWS = 8;
+        const int64_t tiles_x0 = (src0->ne[0] + TILE - 1) / TILE;
+        const int64_t tiles_x1 = (src1->ne[0] + TILE - 1) / TILE;
+        const int64_t tiles_y  = (dst->ne[1]  + TILE - 1) / TILE;
+        const int64_t n_planes = dst->ne[2] * dst->ne[3];
+        const dim3 grid_dim(
+            static_cast<unsigned int>(tiles_x0 + tiles_x1),
+            static_cast<unsigned int>(tiles_y),
+            static_cast<unsigned int>(std::min<int64_t>(n_planes, 65535)));
+        const dim3 block_dim(TILE, BLOCK_ROWS, 1);
+        const ggml_cuda_kernel_launch_params launch_params(grid_dim, block_dim, 0, stream);
+        ggml_cuda_kernel_launch(concat_transpose_dim0<T, TILE, BLOCK_ROWS>, launch_params,
+            (const char *) src0->data, (const char *) src1->data, (char *) dst->data,
+            src0->ne[0], src1->ne[0], dst->ne[1], dst->ne[2], dst->ne[3],
+            src0->nb[1], src0->nb[2], src0->nb[3],
+            src1->nb[0], src1->nb[2], src1->nb[3],
+            dst->nb[1],  dst->nb[2],  dst->nb[3],
+            tiles_x0);
     } else {
         GGML_ASSERT(!ggml_is_quantized(src0->type));
 
