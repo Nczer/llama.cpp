@@ -221,6 +221,7 @@ struct llama_context {
     int64_t  moe_cache_rebalance_host_pins(int64_t min_free_mib);
     uint32_t moe_cache_prefill_borrow_begin(uint32_t want_ubatch, int64_t total_reserve_mib, int64_t floor_mib, int64_t restore_reserve_mib, int32_t sync_warm_slots, llama_moe_cache_vram_status * out_status);
     int32_t  moe_cache_prefill_borrow_end(int64_t restore_reserve_mib, int32_t sync_warm_slots, llama_moe_cache_vram_status * out_status);
+    uint32_t moe_cache_prefill_borrow_set_child_ubatch(uint32_t target_ubatch);
     size_t   moe_cache_trickle_warm(size_t max_experts);
 
     //

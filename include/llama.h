@@ -1293,6 +1293,11 @@ extern "C" {
             int32_t sync_warm_slots,
             struct llama_moe_cache_vram_status * out_status);
 
+    // Sync a child MTP context sharing the target MoE cache with prefill-borrow (target_ubatch > 0 enters borrow, 0 restores compact decode reserve).
+    LLAMA_API uint32_t llama_moe_cache_prefill_borrow_set_child_ubatch(
+            struct llama_context * ctx,
+            uint32_t target_ubatch);
+
     LLAMA_API size_t llama_moe_cache_trickle_warm(
             struct llama_context * ctx,
             size_t max_experts);

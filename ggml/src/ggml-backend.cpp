@@ -1831,6 +1831,37 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                         }
                     }
                 }
+                // During large prefill with async host-weight overlap, keep paired MoE gate+up MUL_MAT_ID
+                // ops that feed a GLU in the same split so the backend can fuse gate+up+SwiGLU into one
+                // kernel (zero extra VRAM since multi-split lookahead already holds both weights live).
+                if (need_new_split &&
+                    sched->ashlar_prefill_overlap && sched->n_copies == 1 && sched->callback_copy != NULL &&
+                    node->op == GGML_OP_MUL_MAT_ID && node->src[0] != NULL && node->src[1] != NULL && node->src[2] != NULL &&
+                    node->src[2]->ne[1] > 1024 &&
+                    split->n_inputs == 1 && ggml_backend_sched_is_host_weight(split->inputs[0]) &&
+                    i > split->i_start && i + 1 < graph->n_nodes && graph->nodes[i + 1]->op == GGML_OP_GLU) {
+                    struct ggml_tensor * prev = graph->nodes[i - 1];
+                    struct ggml_tensor * glu  = graph->nodes[i + 1];
+                    struct ggml_tensor * prev_w = split->inputs[0];
+                    struct ggml_tensor * cur_w  = node->src[0];
+                    bool only_src0_host_w = true;
+                    for (int j = 1; j < GGML_MAX_SRC; j++) {
+                        struct ggml_tensor * s = node->src[j];
+                        if (s != NULL && s->buffer != NULL && s->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+                            tensor_backend_id(s) != cur_backend_id && !ggml_backend_sched_buffer_supported(sched, s, cur_backend_id)) {
+                            only_src0_host_w = false;
+                            break;
+                        }
+                    }
+                    if (only_src0_host_w &&
+                        prev->op == GGML_OP_MUL_MAT_ID &&
+                        prev->src[1] == node->src[1] && prev->src[2] == node->src[2] &&
+                        prev_w->type == cur_w->type &&
+                        ggml_are_same_shape(prev_w, cur_w) && ggml_are_same_stride(prev_w, cur_w) &&
+                        ((glu->src[0] == prev && glu->src[1] == node) || (glu->src[0] == node && glu->src[1] == prev))) {
+                        need_new_split = false;
+                    }
+                }
             }
 
             if (node_backend_id != cur_backend_id || need_new_split) {

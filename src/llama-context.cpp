@@ -366,7 +366,8 @@ llama_context::llama_context(
     if (params.prefill_borrow_decode_ubatch > 0) {
         cparams.prefill_borrow_decode_ubatch = std::min<uint32_t>(cparams.n_ubatch, params.prefill_borrow_decode_ubatch);
     } else if (cparams.prefill_borrow) {
-        cparams.prefill_borrow_decode_ubatch = std::min<uint32_t>(cparams.n_ubatch, 1024u);
+        const uint32_t def_dec_ub = (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) ? 256u : 1024u;
+        cparams.prefill_borrow_decode_ubatch = std::min<uint32_t>(cparams.n_ubatch, def_dec_ub);
     } else {
         cparams.prefill_borrow_decode_ubatch = cparams.n_ubatch;
     }
@@ -863,7 +864,8 @@ void llama_context::sched_reserve() {
 
     const uint32_t n_seqs = cparams.n_seq_max;
     uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
-    if (moe_cache_owned && moe_cache && moe_cache->is_borrowed() && sched_reserved_ubatch > cparams.prefill_borrow_decode_ubatch) {
+    const bool borrow_participant = moe_cache && (moe_cache_owned || (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && cparams.prefill_borrow));
+    if (borrow_participant && moe_cache->is_borrowed() && sched_reserved_ubatch > cparams.prefill_borrow_decode_ubatch) {
         // An active prefill borrow shrank the arena to fit the actual prompt n_kv (not full n_ctx);
         // skipping the init_full() reserve here prevents QSA/sparse-attention masks at n_ctx (262K)
         // from OOMing, while letting decode() allocate the exact right-sized compute buffer lazily.
@@ -878,7 +880,7 @@ void llama_context::sched_reserve() {
             /*.op_offload =*/ cparams.op_offload,
         });
         return;
-    } else if (moe_cache_owned && moe_cache && n_tokens > cparams.prefill_borrow_decode_ubatch) {
+    } else if (borrow_participant && n_tokens > cparams.prefill_borrow_decode_ubatch) {
         n_tokens = cparams.prefill_borrow_decode_ubatch;
     }
     sched_reserved_ubatch = n_tokens;
@@ -2401,7 +2403,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     llama_memory_context_ptr mctx;
 
-    const uint32_t eff_ubatch = (moe_cache_owned && moe_cache && sched_reserved_ubatch > 0)
+    const bool borrow_participant = moe_cache && (moe_cache_owned || (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && cparams.prefill_borrow));
+    const uint32_t eff_ubatch = (borrow_participant && sched_reserved_ubatch > 0)
         ? std::min(cparams.n_ubatch, sched_reserved_ubatch)
         : cparams.n_ubatch;
 
@@ -5686,6 +5689,43 @@ int32_t llama_context::moe_cache_prefill_borrow_end(int64_t restore_reserve_mib,
     return rc;
 }
 
+uint32_t llama_context::moe_cache_prefill_borrow_set_child_ubatch(uint32_t target_ubatch) {
+    if (moe_cache_owned || !moe_cache || cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || !cparams.prefill_borrow) {
+        return 0;
+    }
+    const uint32_t dec_ub = cparams.prefill_borrow_decode_ubatch;
+    const uint32_t max_ub = std::min(cparams.n_ctx, cparams.n_ubatch);
+
+    synchronize();
+    for (auto & res : gf_res_prev) {
+        res->reset();
+    }
+    gf_res_prev_active = nullptr;
+    gf_res_reserve->reset();
+    sched.reset();
+
+    sched_new({
+        /*.max_nodes  =*/ this->graph_max_nodes(),
+        /*.parallel   =*/ cparams.pipeline_parallel,
+        /*.op_offload =*/ cparams.op_offload,
+    });
+
+    if (target_ubatch > dec_ub) {
+        const uint32_t want = std::clamp(target_ubatch, dec_ub, max_ub);
+        sched_reserved_ubatch = want;
+        return want;
+    }
+
+    llama_memory_context_ptr mctx_full = memory ? memory->init_full() : nullptr;
+    const uint32_t n_outputs_res = std::min(dec_ub, cparams.n_outputs_max);
+    if (graph_reserve(dec_ub, cparams.n_seq_max, n_outputs_res, mctx_full.get()) != nullptr) {
+        sched_reserved_ubatch = dec_ub;
+    } else {
+        LLAMA_LOG_ERROR("%s: failed to reserve MTP decode graph (%u tok)\n", __func__, dec_ub);
+    }
+    return dec_ub;
+}
+
 size_t llama_context::moe_cache_trickle_warm(size_t max_experts) {
     return moe_cache ? moe_cache->trickle_warm(max_experts) : 0;
 }
@@ -5727,6 +5767,12 @@ int32_t llama_moe_cache_prefill_borrow_end(
         int32_t sync_warm_slots,
         struct llama_moe_cache_vram_status * out_status) {
     return ctx ? ctx->moe_cache_prefill_borrow_end(restore_reserve_mib, sync_warm_slots, out_status) : -1;
+}
+
+uint32_t llama_moe_cache_prefill_borrow_set_child_ubatch(
+        struct llama_context * ctx,
+        uint32_t target_ubatch) {
+    return ctx ? ctx->moe_cache_prefill_borrow_set_child_ubatch(target_ubatch) : 0;
 }
 
 size_t llama_moe_cache_trickle_warm(

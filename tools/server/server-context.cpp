@@ -1285,6 +1285,7 @@ public:
     std::atomic<int64_t> borrow_vram_reserve_mib {0};
     std::atomic<bool>    prefill_borrow_active   {false};
     int32_t              borrow_idle_ticks       = 0;
+    int32_t              borrow_active_ubatch    = 0;
 
     int64_t effective_vram_reserve_mib() const {
         return active_vram_reserve_mib.load(std::memory_order_acquire)
@@ -1298,7 +1299,11 @@ public:
         }
         prefill_borrow_active.store(false, std::memory_order_release);
         borrow_vram_reserve_mib.store(0, std::memory_order_release);
-        borrow_idle_ticks = 0;
+        borrow_idle_ticks    = 0;
+        borrow_active_ubatch = 0;
+        if (ctx_dft != nullptr && !params_base.speculative.has_dft()) {
+            llama_moe_cache_prefill_borrow_set_child_ubatch(ctx_dft, 0);
+        }
         llama_moe_cache_vram_status st = {};
         llama_moe_cache_prefill_borrow_end(ctx_tgt, effective_vram_reserve_mib(), params_base.prefill_borrow_sync_warm, &st);
         SRV_INF("[prefill-borrow] restored MoE cache (%s): arena -> %llu / %llu MiB (%d / %d slots)\n",
@@ -1820,15 +1825,17 @@ private:
             const int32_t dec_ub = params_base.decode_ubatch > 0
                 ? std::min<int32_t>(params_base.n_ubatch, params_base.decode_ubatch)
                 : std::min<int32_t>(params_base.n_ubatch, 1024);
-            if (builtin_mtp && params_base.speculative.draft.n_ubatch <= 0) {
-                params_base.speculative.draft.n_ubatch = dec_ub;
-            }
+            const int32_t dft_dec_ub = params_base.decode_ubatch > 0
+                ? dec_ub
+                : std::min<int32_t>(params_base.n_ubatch, 256);
             SRV_INF("[prefill-borrow] active (batch=%d, ubatch=%d, decode_ubatch=%d, min_tokens=%s, floor_mib=%s, sync_warm=%s%s)\n",
                     params_base.n_batch, params_base.n_ubatch, dec_ub,
                     params_base.prefill_borrow_min_tokens < 0 ? "auto" : std::to_string(params_base.prefill_borrow_min_tokens).c_str(),
                     params_base.prefill_borrow_floor_mib  < 0 ? "auto" : std::to_string(params_base.prefill_borrow_floor_mib).c_str(),
                     params_base.prefill_borrow_sync_warm  < 0 ? "auto" : std::to_string(params_base.prefill_borrow_sync_warm).c_str(),
-                    builtin_mtp ? string_format(", mtp_ubatch=%d", params_base.speculative.draft.n_ubatch).c_str() : "");
+                    builtin_mtp ? string_format(", mtp_ubatch=%d..%d",
+                            params_base.speculative.draft.n_ubatch > 0 ? params_base.speculative.draft.n_ubatch : dft_dec_ub,
+                            params_base.speculative.draft.n_ubatch > 0 ? params_base.speculative.draft.n_ubatch : params_base.n_ubatch).c_str() : "");
         }
 
         // Auto reserve: leave room for -md draft model, MTP scratch, and eager mmproj before moe-cache-mib auto allocates
@@ -1837,9 +1844,12 @@ private:
         int64_t startup_spec_reserve_mib  = 0;
         if (params_base.moe_cache_auto) {
             if (has_spec) {
+                const uint32_t dec_ub_est = params_base.decode_ubatch > 0
+                    ? (uint32_t) std::min<int32_t>(params_base.n_ubatch, params_base.decode_ubatch)
+                    : (uint32_t) std::min<int32_t>(params_base.n_ubatch, 256);
                 const uint32_t dft_ubatch = params_base.speculative.draft.n_ubatch > 0
                     ? (uint32_t) params_base.speculative.draft.n_ubatch
-                    : (uint32_t) params_base.n_ubatch;
+                    : (params_base.prefill_borrow && !params_base.speculative.has_dft() ? dec_ub_est : (uint32_t) params_base.n_ubatch);
                 const int64_t eff_ctx = params_base.n_ctx > 0 ? (int64_t) params_base.n_ctx : 32768;
                 const bool dft_kv_quant = ggml_is_quantized(params_base.speculative.draft.cache_type_k)
                                        || ggml_is_quantized(params_base.speculative.draft.cache_type_v);
@@ -1865,7 +1875,7 @@ private:
                     const int64_t mtp_kv_mib     = std::max<int64_t>(64, (int64_t) (((eff_mtp_ctx + 1023) / 1024) * (dft_kv_quant ? 1.5 : 2.6)));
                     const int64_t mtp_comp_mib   = std::max<int64_t>(256, (int64_t) (dft_ubatch * 1.05)) + (dft_kv_quant ? 576 : 64);
                     const int64_t mtp_hnextn_mib = std::max<int64_t>(32, ((int64_t) params_base.n_batch * 32 + 1023) / 1024);
-                    startup_spec_reserve_mib = mtp_kv_mib + mtp_comp_mib + mtp_hnextn_mib + 64;
+                    startup_spec_reserve_mib = mtp_kv_mib + mtp_comp_mib + mtp_hnextn_mib + 512;
 
                     SRV_INF("[moe-cache-auto] estimated built-in MTP VRAM: %lld MiB (kv~%lld MiB @ mtp_ctx=%lld, compute~%lld MiB @ dft_ubatch=%u, h_nextn~%lld MiB @ n_batch=%d, kv_quant=%s)\n",
                             (long long) startup_spec_reserve_mib, (long long) mtp_kv_mib, (long long) eff_mtp_ctx,
@@ -5319,7 +5329,7 @@ private:
                 borrow_idle_ticks = 0;
             }
 
-            if (!prefill_borrow_active.load(std::memory_order_acquire) && any_prompt_slot && generating.empty() && !mmproj_loaded_on_gpu) {
+            if (!prefill_borrow_active.load(std::memory_order_acquire) && any_prompt_slot && generating.empty()) {
                 llama_moe_cache_vram_status st_cur = {};
                 const bool have_st = llama_moe_cache_vram_get_status(ctx_tgt, &st_cur) && st_cur.active;
                 if (have_st) {
@@ -5368,24 +5378,36 @@ private:
                             && llama_model_meta_val_str(model_tgt, "general.architecture", arch_buf, sizeof(arch_buf)) > 0
                             && std::strcmp(arch_buf, "qwen4exp") == 0;
                         const size_t eff_n_kv = (size_t) std::clamp<int32_t>(max_prompt_n_kv, 1024, std::max<int32_t>(n_ctx, 1024));
-                        auto calc_pp_mib = [is_qwen4exp, eff_n_kv](uint32_t ub) -> int64_t {
+                        const int64_t mmproj_pad_mib = mmproj_loaded_on_gpu ? 256 : 0;
+                        auto calc_pp_mib = [is_qwen4exp, eff_n_kv, mmproj_pad_mib](uint32_t ub) -> int64_t {
                             if (is_qwen4exp) {
                                 // Base 3-split lookahead expert slots + MMQ scratch + activations (~2800 + 0.42 MiB/tok)
                                 // plus QSA mask tensors (~4.2 bytes * eff_n_kv * ub with safety margin).
-                                const size_t base_bytes = 2800ULL * 1024ULL * 1024ULL + (size_t) ub * 440402ULL;
+                                const size_t base_bytes = (2800ULL + (size_t) mmproj_pad_mib) * 1024ULL * 1024ULL + (size_t) ub * 440402ULL;
                                 const size_t qsa_bytes  = (size_t) ub * eff_n_kv * 42ULL / 10ULL;
                                 return (int64_t) ((base_bytes + qsa_bytes + 1048575ULL) / 1048576ULL);
                             }
-                            const size_t pp_bytes = 2000ULL * 1024ULL * 1024ULL + (size_t) ub * 1024ULL * 1024ULL * 68ULL / 100ULL;
+                            const size_t pp_bytes = (2000ULL + (size_t) mmproj_pad_mib) * 1024ULL * 1024ULL + (size_t) ub * 1024ULL * 1024ULL * 68ULL / 100ULL;
                             return (int64_t) ((pp_bytes + 1048575ULL) / 1048576ULL);
                         };
 
                         // Pre-clamp want_ub to what actually fits in reclaimable VRAM (current free + borrowable arena
                         // + reclaimed decode graph) so we don't over-shrink the arena past what the chosen chunk needs.
-                        const int64_t cur_free_mib  = (int64_t) (st_cur.vram_free_bytes / (1024ULL * 1024ULL));
-                        const int64_t cur_arena_mib = (int64_t) (st_cur.expert_cache_bytes / (1024ULL * 1024ULL));
-                        const int64_t dec_graph_mib = is_qwen4exp ? 1216 : 1024;
-                        const int64_t max_avail_mib = cur_free_mib + std::max<int64_t>(0, cur_arena_mib - eff_floor_mib) + dec_graph_mib;
+                        const uint32_t dft_dec_ub    = params_base.decode_ubatch > 0
+                            ? (uint32_t) dec_ub
+                            : (uint32_t) std::min<int32_t>(n_ubatch, 256);
+                        const bool has_builtin_mtp   = ctx_dft != nullptr && !params_base.speculative.has_dft() &&
+                                                       llama_n_ubatch(ctx_dft) > dft_dec_ub;
+                        auto calc_dft_mib = [is_qwen4exp, eff_n_kv](uint32_t ub) -> int64_t {
+                            const size_t base_bytes = 700ULL * 1024ULL * 1024ULL + (size_t) ub * 146800ULL;
+                            const size_t qsa_bytes  = is_qwen4exp ? ((size_t) ub * eff_n_kv * 42ULL / 10ULL) : 0ULL;
+                            return (int64_t) ((base_bytes + qsa_bytes + 1048575ULL) / 1048576ULL);
+                        };
+                        const int64_t cur_free_mib   = (int64_t) (st_cur.vram_free_bytes / (1024ULL * 1024ULL));
+                        const int64_t cur_arena_mib  = (int64_t) (st_cur.expert_cache_bytes / (1024ULL * 1024ULL));
+                        const int64_t dec_graph_mib  = is_qwen4exp ? 1216 : 1024;
+                        const int64_t dft_graph_mib  = has_builtin_mtp ? (dft_dec_ub <= 256u ? 512 : (is_qwen4exp ? 1400 : 800)) : 0;
+                        const int64_t max_avail_mib  = cur_free_mib + std::max<int64_t>(0, cur_arena_mib - eff_floor_mib) + dec_graph_mib;
 
                         uint32_t want_ub = (uint32_t) std::min<int32_t>(max_prompt_rem, n_ubatch);
                         while (want_ub > (uint32_t) dec_ub && calc_pp_mib(want_ub) > max_avail_mib) {
@@ -5394,31 +5416,67 @@ private:
 
                         if (want_ub > (uint32_t) dec_ub) {
                             const int64_t pp_mib = calc_pp_mib(want_ub);
+                            // Also size built-in MTP draft chunk to fit alongside ctx_tgt (reclaiming its own startup reserve).
+                            uint32_t dft_want_ub = 0;
+                            int64_t  dft_pp_mib  = 0;
+                            if (has_builtin_mtp) {
+                                const int64_t dft_avail_mib = (max_avail_mib + dft_graph_mib) - pp_mib;
+                                uint32_t du = std::min<uint32_t>(want_ub, llama_n_ubatch(ctx_dft));
+                                while (du > dft_dec_ub && calc_dft_mib(du) > dft_avail_mib) {
+                                    du = std::max<uint32_t>(dft_dec_ub, du > 2048u ? (du - 1024u) : (du / 2u));
+                                }
+                                if (du > dft_dec_ub) {
+                                    dft_want_ub = du;
+                                    dft_pp_mib  = calc_dft_mib(du);
+                                }
+                            }
+                            const int64_t total_pp_mib = pp_mib + dft_pp_mib;
                             const int64_t restore_res = active_vram_reserve_mib.load(std::memory_order_acquire)
                                                       + mmproj_vram_held_mib.load(std::memory_order_acquire);
-                            // Add 128 MiB headroom above pp_mib so segment-aligned rebuild_device reliably lands free_mib >= pp_mib
-                            borrow_vram_reserve_mib.store(pp_mib + 128, std::memory_order_release);
+                            uint32_t dft_got_ub = 0;
+                            if (dft_want_ub > 0) {
+                                dft_got_ub = llama_moe_cache_prefill_borrow_set_child_ubatch(ctx_dft, dft_want_ub);
+                            }
+                            // Add 128 MiB headroom above total_pp_mib so segment-aligned rebuild_device reliably lands free_mib >= total_pp_mib
+                            borrow_vram_reserve_mib.store(total_pp_mib + 128, std::memory_order_release);
                             llama_moe_cache_vram_status st = {};
                             const uint32_t got_ub = llama_moe_cache_prefill_borrow_begin(
                                     ctx_tgt, want_ub, effective_vram_reserve_mib(), eff_floor_mib,
                                     restore_res, params_base.prefill_borrow_sync_warm, &st);
                             if (got_ub > 0) {
+                                if (dft_got_ub > got_ub) {
+                                    dft_got_ub = llama_moe_cache_prefill_borrow_set_child_ubatch(ctx_dft, got_ub);
+                                }
                                 prefill_borrow_active.store(true, std::memory_order_release);
-                                SRV_INF("[prefill-borrow] borrowed MoE cache for %d-tok prompt (chunk=%u, min_tok=%d, pp_margin=%lld MiB, floor=%lld MiB, arena -> %llu MiB)\n",
-                                        max_prompt_rem, got_ub, eff_min_tokens, (long long) pp_mib, (long long) eff_floor_mib,
+                                borrow_active_ubatch = (int32_t) got_ub;
+                                SRV_INF("[prefill-borrow] borrowed MoE cache for %d-tok prompt (chunk=%u%s, min_tok=%d, pp_margin=%lld MiB, floor=%lld MiB, arena -> %llu MiB)\n",
+                                        max_prompt_rem, got_ub,
+                                        dft_got_ub > 0 ? string_format(", mtp_chunk=%u", dft_got_ub).c_str() : "",
+                                        eff_min_tokens, (long long) total_pp_mib, (long long) eff_floor_mib,
                                         (unsigned long long) (st.expert_cache_bytes / (1024ULL * 1024ULL)));
                             } else {
+                                if (dft_got_ub > 0) {
+                                    llama_moe_cache_prefill_borrow_set_child_ubatch(ctx_dft, 0);
+                                }
                                 borrow_vram_reserve_mib.store(0, std::memory_order_release);
                             }
                         }
                     }
                 }
-            } else if (prefill_borrow_active.load(std::memory_order_acquire) && !any_prompt_slot) {
-                if (!generating.empty() || ++borrow_idle_ticks >= 2) {
+            } else if (prefill_borrow_active.load(std::memory_order_acquire) && (!any_prompt_slot || (max_prompt_rem > 0 && max_prompt_rem <= 64))) {
+                if (any_prompt_slot && max_prompt_rem <= 64) {
+                    prefill_borrow_release_if_active("prompt tail handoff");
+                } else if (!generating.empty() || ++borrow_idle_ticks >= 2) {
                     prefill_borrow_release_if_active(!generating.empty() ? "prompt->decode handoff" : "idle hysteresis");
                 }
             } else if (!prefill_borrow_active.load(std::memory_order_acquire) && !generating.empty()) {
                 llama_moe_cache_trickle_warm(ctx_tgt, 16);
+            }
+            // Align prompt batching and checkpoint offsets to the active borrowed ubatch ceiling
+            // so llama_decode() does not split each batch into (got_ub + tiny remainder).
+            if (prefill_borrow_active.load(std::memory_order_acquire) && borrow_active_ubatch > 0) {
+                n_batch  = std::min(n_batch,  borrow_active_ubatch);
+                n_ubatch = std::min(n_ubatch, borrow_active_ubatch);
             }
         }
 
@@ -5981,12 +6039,22 @@ private:
                         slot.prompt.tokens.push_back(cur_tok);
 
                         // break at the last user message, or at user messages at least min step past the last checkpoint
-                        // Skip tiny prefixes (< 256 tok, e.g. empty chat header) so offloaded MoE models don't burn a full PCIe pass on 3 tokens.
+                        // Skip tiny prefixes (< 256 tok, e.g. empty chat header) and tiny fragments right before a media
+                        // chunk so offloaded MoE models don't burn a full PCIe pass on 3-12 tokens.
                         if (do_checkpoint && slot.prompt.n_tokens() >= 256 && spans.is_user_start(slot.prompt.n_tokens())) {
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
-
-                            if (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) {
+                            bool near_media = false;
+                            if (pos != last_user_pos && input_tokens.has_mtmd) {
+                                const int32_t look = std::min<int32_t>(slot.task->n_tokens(), pos + 256);
+                                for (int32_t k = pos; k < look; ++k) {
+                                    if (input_tokens[k] == LLAMA_TOKEN_NULL) {
+                                        near_media = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!near_media && (pos == last_user_pos || (batch.size() >= 256 && (checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step)))) {
                                 break;
                             }
                         }
@@ -5997,7 +6065,7 @@ private:
                         //  - 4
                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
                         if (do_checkpoint) {
-                            static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
+                            const int checkpoint_offsets[] = {4 + n_ubatch, 4};
 
                             bool should_break = false;
                             for (int offset : checkpoint_offsets) {
