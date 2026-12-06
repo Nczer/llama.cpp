@@ -1478,6 +1478,7 @@ struct ggml_backend_cuda_context {
     cudaEvent_t  ashlar_spin_event          = nullptr;
     bool         ashlar_copy_pending        = false;
     bool         ashlar_overlap_enabled     = false;
+    bool         ashlar_prefetch_mode       = false;
 
     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};

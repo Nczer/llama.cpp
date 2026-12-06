@@ -5354,8 +5354,8 @@ private:
                             && std::strcmp(arch_buf, "qwen4exp") == 0;
                         auto calc_pp_mib = [is_qwen4exp](uint32_t ub) -> int64_t {
                             const size_t pp_bytes = is_qwen4exp
-                                ? (1750ULL * 1024ULL * 1024ULL + (size_t) ub * 1024ULL * 1024ULL * 90ULL / 100ULL)
-                                : (1040ULL * 1024ULL * 1024ULL + (size_t) ub * 1024ULL * 1024ULL * 68ULL / 100ULL);
+                                ? (2250ULL * 1024ULL * 1024ULL + (size_t) ub * 1024ULL * 1024ULL * 90ULL / 100ULL)
+                                : (1550ULL * 1024ULL * 1024ULL + (size_t) ub * 1024ULL * 1024ULL * 68ULL / 100ULL);
                             return (int64_t) ((pp_bytes + 1048575ULL) / 1048576ULL);
                         };
 

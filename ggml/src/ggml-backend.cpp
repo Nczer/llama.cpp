@@ -1204,6 +1204,7 @@ struct ggml_backend_sched_split {
     struct ggml_backend_sched_split_input * inputs;
     int n_inputs;
     int inputs_capacity;
+    bool prefetch_from_prev; // double-buffer host weights onto ashlar_copy_stream while previous split computes
     // graph view of this split
     struct ggml_cgraph graph;
 };
@@ -1283,6 +1284,14 @@ struct ggml_backend_sched {
     int n_prefetched;
     int prefetch_split;     // the split that reads the prefetched inputs
     int prefetch_backend_id; // the backend that copies them
+
+    // Ashlar double-buffered async host-weight prefill overlap hooks (per backend)
+    using ashlar_prefetch_fn = void (*)(ggml_backend_t);
+    ashlar_prefetch_fn ashlar_prefetch_mark_ready[GGML_SCHED_MAX_BACKENDS];
+    ashlar_prefetch_fn ashlar_prefetch_begin     [GGML_SCHED_MAX_BACKENDS];
+    ashlar_prefetch_fn ashlar_prefetch_end       [GGML_SCHED_MAX_BACKENDS];
+    ashlar_prefetch_fn ashlar_prefetch_wait      [GGML_SCHED_MAX_BACKENDS];
+    bool               ashlar_prefill_overlap;
 };
 
 #define hash_id(tensor) ggml_hash_find_or_insert(&sched->hash_set, tensor)
@@ -2011,8 +2020,48 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     for (int i = 0; i < sched->n_splits; i++) {
         struct ggml_backend_sched_split * split = &sched->splits[i];
         split->graph = ggml_graph_view(graph, split->i_start, split->i_end);
+        split->prefetch_from_prev = false;
 
         ggml_backend_graph_optimize(sched->backends[split->backend_id], &split->graph, &opt_params);
+    }
+
+    // Ashlar large-batch prefill overlap: mark consecutive same-GPU MoE expert weight splits so
+    // split[i]'s host-weight input_cpy is allocated before split[i-1] computes and copied on
+    // ashlar_copy_stream concurrently with split[i-1]'s GPU compute.
+    if (sched->ashlar_prefill_overlap && sched->n_copies == 1 && sched->callback_copy != NULL) {
+        for (int i = 1; i < sched->n_splits; i++) {
+            struct ggml_backend_sched_split * prev  = &sched->splits[i - 1];
+            struct ggml_backend_sched_split * split = &sched->splits[i];
+            const int bid = split->backend_id;
+            if (prev->backend_id != bid || sched->ashlar_prefetch_begin[bid] == NULL || split->graph.n_nodes <= 0) {
+                continue;
+            }
+            struct ggml_tensor * node0 = split->graph.nodes[0];
+            if (node0 == NULL || node0->op != GGML_OP_MUL_MAT_ID || node0->src[2] == NULL) {
+                continue;
+            }
+            // Only engage on large prefill batches (n_tokens > 1024 and all experts densely hit)
+            // so startup/decode compute buffers (<= 1024 tok) allocate zero extra VRAM.
+            if (node0->src[2]->ne[1] <= 1024) {
+                continue;
+            }
+            bool has_large_host_w = false;
+            bool has_non_weight_copy = false;
+            for (int j = 0; j < split->n_inputs; j++) {
+                struct ggml_tensor * inp = split->inputs[j];
+                if (ggml_backend_sched_is_host_weight(inp)) {
+                    if (inp->ne[2] > 1 && ggml_nbytes(inp) >= 16ULL * 1024 * 1024 &&
+                        ggml_nelements(node0->src[2]) >= 8 * inp->ne[2]) {
+                        has_large_host_w = true;
+                    }
+                } else if (sched->hv_tensor_requires_copy[hash_id(inp)]) {
+                    has_non_weight_copy = true;
+                }
+            }
+            if (has_large_host_w && !has_non_weight_copy) {
+                split->prefetch_from_prev = true;
+            }
+        }
     }
 
     const auto & alloc_deps = opt_state.alloc_deps;
@@ -2063,6 +2112,9 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
             assert(graph_copy->size > (graph_copy->n_nodes + 1));
 
             struct ggml_tensor * input = split->inputs[j].tensor;
+            if (split->prefetch_from_prev && ggml_backend_sched_is_host_weight(input)) {
+                continue; // hoisted into split i-1 below for double-buffered async prefetch
+            }
             const size_t input_id = hash_id(input);
             struct ggml_tensor * input_cpy = ggml_backend_sched_split_input_copy(sched, split, j);
 
@@ -2075,6 +2127,29 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
             // add a dependency to the input copy so that it is allocated at the start of the split
             sched->node_backend_ids[graph_copy->n_nodes] = split->backend_id;
             graph_copy->nodes[graph_copy->n_nodes++] = input_cpy;
+        }
+
+        // Hoist split[i+1]'s prefetched host-weight input_cpy before split[i]'s compute nodes so
+        // ggml-alloc keeps it strictly disjoint from every buffer live during split[i].
+        if (i + 1 < sched->n_splits && sched->splits[i + 1].prefetch_from_prev) {
+            struct ggml_backend_sched_split * next = &sched->splits[i + 1];
+            for (int j = 0; j < next->n_inputs; j++) {
+                struct ggml_tensor * input = next->inputs[j];
+                if (!ggml_backend_sched_is_host_weight(input)) {
+                    continue;
+                }
+                assert(graph_copy->size > (graph_copy->n_nodes + 1));
+                const size_t input_id = hash_id(input);
+                struct ggml_tensor * input_cpy = tensor_id_copy(input_id, next->backend_id, sched->cur_copy);
+
+                struct ggml_tensor * input_dep = ggml_view_tensor(sched->ctx, input);
+                input_dep->src[0] = input;
+                sched->node_backend_ids[graph_copy->n_nodes] = sched->hv_tensor_backend_ids[input_id];
+                graph_copy->nodes[graph_copy->n_nodes++] = input_dep;
+
+                sched->node_backend_ids[graph_copy->n_nodes] = next->backend_id;
+                graph_copy->nodes[graph_copy->n_nodes++] = input_cpy;
+            }
         }
 
         for (int j = split->i_start; j < split->i_end; j++) {
@@ -2360,6 +2435,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     struct ggml_backend_sched_split * splits = sched->splits;
 
     int prev_backend_id = -1;
+    bool prev_host_prefetched = false;
 
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &splits[split_id];
@@ -2392,17 +2468,43 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // after the copies above, which may read host memory reused by the copies of the next split
         // before the weights, whose copy callback may queue large uploads
         ggml_backend_sched_prefetch_inputs(sched, split_id);
-        for (int input_id = 0; input_id < split->n_inputs; input_id++) {
-            struct ggml_tensor * input = split->inputs[input_id].tensor;
-            if (ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
-                ggml_backend_sched_copy_input(sched, split, input_id);
+        if (prev_host_prefetched) {
+            sched->ashlar_prefetch_wait[split_backend_id](split_backend);
+            prev_host_prefetched = false;
+        } else {
+            for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+                struct ggml_tensor * input = split->inputs[input_id].tensor;
+                if (ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
+                    ggml_backend_sched_copy_input(sched, split, input_id);
+                }
             }
+        }
+
+        const bool do_prefetch_next = !sched->callback_eval &&
+            split_id + 1 < sched->n_splits &&
+            splits[split_id + 1].prefetch_from_prev &&
+            splits[split_id + 1].backend_id == split_backend_id &&
+            sched->ashlar_prefetch_begin[split_backend_id] != NULL;
+        if (do_prefetch_next) {
+            sched->ashlar_prefetch_mark_ready[split_backend_id](split_backend);
         }
 
         if (!sched->callback_eval) {
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
             if (ec != GGML_STATUS_SUCCESS) {
                 return ec;
+            }
+            if (do_prefetch_next) {
+                struct ggml_backend_sched_split * next = &splits[split_id + 1];
+                sched->ashlar_prefetch_begin[split_backend_id](split_backend);
+                for (int input_id = 0; input_id < next->n_inputs; input_id++) {
+                    struct ggml_tensor * input = next->inputs[input_id].tensor;
+                    if (ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &next->inputs[input_id])) {
+                        ggml_backend_sched_copy_input(sched, next, input_id);
+                    }
+                }
+                sched->ashlar_prefetch_end[split_backend_id](split_backend);
+                prev_host_prefetched = true;
             }
         } else {
             // similar to ggml_backend_compare_graph_backend
@@ -2511,12 +2613,30 @@ ggml_backend_sched_t ggml_backend_sched_new(
         ggml_backend_dev_get_props(ggml_backend_get_device(backends[b]), &props);
         sched->fast_async_host_input[b] = props.caps.fast_async_host_input && backends[b]->iface.set_tensor_async != NULL && !ggml_backend_is_meta(backends[b]);
 
+        ggml_backend_dev_t dev = ggml_backend_get_device(backends[b]);
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : NULL;
+        if (reg != NULL && !ggml_backend_is_meta(backends[b])) {
+            auto fn_mark  = (ggml_backend_sched::ashlar_prefetch_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_ashlar_prefetch_mark_ready");
+            auto fn_begin = (ggml_backend_sched::ashlar_prefetch_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_ashlar_prefetch_begin");
+            auto fn_end   = (ggml_backend_sched::ashlar_prefetch_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_ashlar_prefetch_end");
+            auto fn_wait  = (ggml_backend_sched::ashlar_prefetch_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_ashlar_prefetch_wait");
+            if (fn_mark && fn_begin && fn_end && fn_wait) {
+                sched->ashlar_prefetch_mark_ready[b] = fn_mark;
+                sched->ashlar_prefetch_begin[b]      = fn_begin;
+                sched->ashlar_prefetch_end[b]        = fn_end;
+                sched->ashlar_prefetch_wait[b]       = fn_wait;
+            }
+        }
+
         if (sched->n_copies > 1) {
             for (int c = 0; c < sched->n_copies; c++) {
                 sched->events[b][c] = ggml_backend_event_new(backends[b]->device);
             }
         }
     }
+
+    const char * env_prefill_overlap = getenv("LLAMA_ASHLAR_PREFILL_OVERLAP");
+    sched->ashlar_prefill_overlap = (env_prefill_overlap == NULL || *env_prefill_overlap == '\0') ? true : (atoi(env_prefill_overlap) != 0);
 
     sched->galloc = ggml_gallocr_new_n(sched->bufts, n_backends);
     sched->op_offload = op_offload;

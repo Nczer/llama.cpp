@@ -3017,7 +3017,9 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
-    CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
+    cudaStream_t st = (cuda_ctx->ashlar_prefetch_mode && cuda_ctx->ashlar_copy_stream != nullptr)
+        ? cuda_ctx->ashlar_copy_stream : cuda_ctx->stream();
+    CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, st));
 }
 
 static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
@@ -3113,7 +3115,9 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
         CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx_dst->stream(), cuda_ctx_src->copy_event, 0));
     } else {
         // src and dst are on the same backend
-        CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, ggml_nbytes(dst), cudaMemcpyDeviceToDevice, cuda_ctx_src->stream()));
+        cudaStream_t st = (cuda_ctx_src->ashlar_prefetch_mode && cuda_ctx_src->ashlar_copy_stream != nullptr)
+            ? cuda_ctx_src->ashlar_copy_stream : cuda_ctx_src->stream();
+        CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, ggml_nbytes(dst), cudaMemcpyDeviceToDevice, st));
     }
     return true;
 }
@@ -3688,7 +3692,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 static void ggml_backend_cuda_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
-    CUDA_CHECK(cudaEventRecord((cudaEvent_t)event->context, cuda_ctx->stream()));
+    cudaStream_t st = (cuda_ctx->ashlar_prefetch_mode && cuda_ctx->ashlar_copy_stream != nullptr)
+        ? cuda_ctx->ashlar_copy_stream : cuda_ctx->stream();
+    CUDA_CHECK(cudaEventRecord((cudaEvent_t)event->context, st));
 }
 
 static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_event_t event) {
@@ -5034,7 +5040,8 @@ static void ggml_backend_cuda_ashlar_copy_2d_async(
     }
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_cuda_set_device(cuda_ctx->device);
-    if (is_d2d && cuda_ctx->ashlar_copy_pending) {
+    const bool on_copy_stream = cuda_ctx->ashlar_prefetch_mode && cuda_ctx->ashlar_copy_stream != nullptr;
+    if (!on_copy_stream && is_d2d && cuda_ctx->ashlar_copy_pending) {
         cuda_ctx->ashlar_wait_copy_done();
     }
     CUDA_CHECK(cudaMemcpy2DAsync(
@@ -5042,7 +5049,53 @@ static void ggml_backend_cuda_ashlar_copy_2d_async(
         (const uint8_t *) src->data + src_off, src_pitch,
         width, count,
         is_d2d ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice,
-        cuda_ctx->stream()));
+        on_copy_stream ? cuda_ctx->ashlar_copy_stream : cuda_ctx->stream()));
+}
+
+static void ggml_backend_cuda_ashlar_ensure_copy_stream(ggml_backend_cuda_context * cuda_ctx) {
+    if (cuda_ctx->ashlar_copy_stream == nullptr) {
+        CUDA_CHECK(cudaStreamCreateWithFlags(&cuda_ctx->ashlar_copy_stream, cudaStreamNonBlocking));
+    }
+    if (cuda_ctx->ashlar_compute_ready_event == nullptr) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx->ashlar_compute_ready_event, cudaEventDisableTiming));
+    }
+    if (cuda_ctx->ashlar_copy_done_event == nullptr) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx->ashlar_copy_done_event, cudaEventDisableTiming));
+    }
+}
+
+static void ggml_backend_cuda_ashlar_prefetch_mark_ready(ggml_backend_t backend) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+    ggml_backend_cuda_ashlar_ensure_copy_stream(cuda_ctx);
+    CUDA_CHECK(cudaEventRecord(cuda_ctx->ashlar_compute_ready_event, cuda_ctx->stream()));
+}
+
+static void ggml_backend_cuda_ashlar_prefetch_begin(ggml_backend_t backend) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+    ggml_backend_cuda_ashlar_ensure_copy_stream(cuda_ctx);
+    CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->ashlar_copy_stream, cuda_ctx->ashlar_compute_ready_event, 0));
+    cuda_ctx->ashlar_prefetch_mode = true;
+}
+
+static void ggml_backend_cuda_ashlar_prefetch_end(ggml_backend_t backend) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+    cuda_ctx->ashlar_prefetch_mode = false;
+    if (cuda_ctx->ashlar_copy_stream != nullptr && cuda_ctx->ashlar_copy_done_event != nullptr) {
+        CUDA_CHECK(cudaEventRecord(cuda_ctx->ashlar_copy_done_event, cuda_ctx->ashlar_copy_stream));
+        cuda_ctx->ashlar_copy_pending = true;
+    }
+}
+
+static void ggml_backend_cuda_ashlar_prefetch_wait(ggml_backend_t backend) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+    if (cuda_ctx->ashlar_copy_pending && cuda_ctx->ashlar_copy_done_event != nullptr) {
+        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), cuda_ctx->ashlar_copy_done_event, 0));
+        cuda_ctx->ashlar_copy_pending = false;
+    }
 }
 
 static void ggml_backend_cuda_ashlar_stream_handoff(ggml_backend_t prev_backend, ggml_backend_t next_backend) {
@@ -5105,6 +5158,18 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_ashlar_stream_handoff") == 0) {
         return (void *)ggml_backend_cuda_ashlar_stream_handoff;
+    }
+    if (strcmp(name, "ggml_backend_ashlar_prefetch_mark_ready") == 0) {
+        return (void *)ggml_backend_cuda_ashlar_prefetch_mark_ready;
+    }
+    if (strcmp(name, "ggml_backend_ashlar_prefetch_begin") == 0) {
+        return (void *)ggml_backend_cuda_ashlar_prefetch_begin;
+    }
+    if (strcmp(name, "ggml_backend_ashlar_prefetch_end") == 0) {
+        return (void *)ggml_backend_cuda_ashlar_prefetch_end;
+    }
+    if (strcmp(name, "ggml_backend_ashlar_prefetch_wait") == 0) {
+        return (void *)ggml_backend_cuda_ashlar_prefetch_wait;
     }
     return nullptr;
 }

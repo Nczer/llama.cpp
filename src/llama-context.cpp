@@ -3476,22 +3476,28 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     };
 
     if (ids != st.ids || (int64_t) st.used.size() != n_expert) {
-        st.ids_data.resize(ggml_nbytes(ids)/sizeof(int32_t));
-        ggml_backend_tensor_get_async(backend, ids, st.ids_data.data(), 0, ggml_nbytes(ids));
-        ggml_backend_synchronize(backend);
+        if (ggml_nelements(ids) >= 8 * n_expert) {
+            // Large prefill batch: every expert is densely selected; skip the D2H router-IDs
+            // stall so async host-weight prefetch overlaps cleanly across all MoE splits.
+            st.used.assign(n_expert, true);
+        } else {
+            st.ids_data.resize(ggml_nbytes(ids)/sizeof(int32_t));
+            ggml_backend_tensor_get_async(backend, ids, st.ids_data.data(), 0, ggml_nbytes(ids));
+            ggml_backend_synchronize(backend);
 
-        st.used.assign(n_expert, false);
-        st.counts.assign(n_expert, 0);
-        for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
-            for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
-                const int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
-                GGML_ASSERT(id >= 0 && id < n_expert);
-                st.used[id] = true;
-                st.counts[id]++;
+            st.used.assign(n_expert, false);
+            st.counts.assign(n_expert, 0);
+            for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
+                for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
+                    const int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
+                    GGML_ASSERT(id >= 0 && id < n_expert);
+                    st.used[id] = true;
+                    st.counts[id]++;
+                }
             }
-        }
-        if (lctx->moe_cache) {
-            lctx->moe_cache->record_prompt_usage(src, st.counts.data(), (int32_t) n_expert, ids->ne[1]);
+            if (lctx->moe_cache) {
+                lctx->moe_cache->record_prompt_usage(src, st.counts.data(), (int32_t) n_expert, ids->ne[1]);
+            }
         }
 
         st.ids = ids;
@@ -5582,15 +5588,15 @@ uint32_t llama_context::moe_cache_prefill_borrow_begin(
     moe_cache->borrow_begin(total_reserve_mib, floor_mib, out_status);
     moe_cache_gen = moe_cache->get_generation();
 
-    // Verify actual free VRAM covers both the pp graph and runtime MMQ pool scratch (~640 MiB)
+    // Verify actual free VRAM covers the double-buffered pp graph (+~480 MiB overlap slot) and runtime MMQ pool scratch (~640 MiB)
     // before reserving; step target_ub down if floor_mib prevented freeing enough VRAM.
-    // Match the startup auto-sizer curve: qwen4exp needs ~850 + 0.90 MiB/tok (+640 MiB scratch).
+    // Match the startup auto-sizer curve: qwen4exp needs ~850 + 0.90 MiB/tok (+1400 MiB overlap + MMQ scratch).
     const bool is_qwen4exp = model.arch == LLM_ARCH_QWEN4EXP;
     auto pp_total_mib = [is_qwen4exp](uint32_t chunk) -> int64_t {
         const size_t c = std::max<uint32_t>(chunk, 512u);
         const size_t bytes = is_qwen4exp
-            ? (1750ULL * 1024ULL * 1024ULL + c * 1024ULL * 1024ULL * 90ULL / 100ULL)
-            : (1040ULL * 1024ULL * 1024ULL + c * 1024ULL * 1024ULL * 68ULL / 100ULL);
+            ? (2250ULL * 1024ULL * 1024ULL + c * 1024ULL * 1024ULL * 90ULL / 100ULL)
+            : (1550ULL * 1024ULL * 1024ULL + c * 1024ULL * 1024ULL * 68ULL / 100ULL);
         return (int64_t) ((bytes + 1048575ULL) / 1048576ULL);
     };
     llama_moe_cache_vram_status st_after = {};
