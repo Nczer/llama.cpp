@@ -5287,6 +5287,7 @@ private:
         // restore ONCE when prompt slots drain (with hysteresis for back-to-back prompts), and async trickle-fill.
         if (params_base.prefill_borrow && ctx_tgt != nullptr) {
             int32_t max_prompt_rem = 0;
+            int32_t max_prompt_n_kv = 0;
             bool any_prompt_slot = false;
             for (const auto & slot : slots) {
                 if (!slot.is_processing()) {
@@ -5295,8 +5296,21 @@ private:
                 if (slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT) {
                     any_prompt_slot = true;
                     if (slot.task) {
-                        const int32_t rem = std::max<int32_t>(0, (int32_t) slot.task->n_tokens() - (int32_t) slot.prompt.n_tokens());
-                        max_prompt_rem = std::max(max_prompt_rem, rem);
+                        const int32_t total_tok = (int32_t) slot.task->n_tokens();
+                        int32_t cached_tok = 0;
+                        if (slot.state == SLOT_STATE_PROCESSING_PROMPT) {
+                            cached_tok = (int32_t) slot.prompt.n_tokens();
+                        } else if (slot.task->params.cache_prompt && slot.prompt.n_tokens() > 0) {
+                            // SLOT_STATE_STARTED has not yet trimmed slot.prompt against the new task:
+                            // compute actual common prefix so a new prompt on a reused slot still triggers borrow.
+                            cached_tok = (int32_t) slot.prompt.tokens.get_common_prefix(slot.task->tokens);
+                            if (cached_tok >= total_tok && total_tok > 0) {
+                                cached_tok = total_tok - 1;
+                            }
+                        }
+                        const int32_t rem = std::max<int32_t>(0, total_tok - cached_tok);
+                        max_prompt_rem  = std::max(max_prompt_rem, rem);
+                        max_prompt_n_kv = std::max(max_prompt_n_kv, total_tok);
                     }
                 }
             }
@@ -5347,15 +5361,22 @@ private:
                             eff_floor_mib = std::max<int64_t>(seg_mib, (auto_floor / seg_mib) * seg_mib);
                         }
 
-                        // Price pp graph + ~640 MiB runtime MMQ pool headroom (matching llama-context.cpp).
+                        // Price pp graph + runtime MMQ pool headroom using actual prompt peak n_kv
+                        // (so sparse-attention QSA masks scale with real n_kv instead of worst-case n_ctx).
                         char arch_buf[64] = {};
                         const bool is_qwen4exp = model_tgt != nullptr
                             && llama_model_meta_val_str(model_tgt, "general.architecture", arch_buf, sizeof(arch_buf)) > 0
                             && std::strcmp(arch_buf, "qwen4exp") == 0;
-                        auto calc_pp_mib = [is_qwen4exp](uint32_t ub) -> int64_t {
-                            const size_t pp_bytes = is_qwen4exp
-                                ? (2250ULL * 1024ULL * 1024ULL + (size_t) ub * 1024ULL * 1024ULL * 90ULL / 100ULL)
-                                : (1550ULL * 1024ULL * 1024ULL + (size_t) ub * 1024ULL * 1024ULL * 68ULL / 100ULL);
+                        const size_t eff_n_kv = (size_t) std::clamp<int32_t>(max_prompt_n_kv, 1024, std::max<int32_t>(n_ctx, 1024));
+                        auto calc_pp_mib = [is_qwen4exp, eff_n_kv](uint32_t ub) -> int64_t {
+                            if (is_qwen4exp) {
+                                // Base 3-split lookahead expert slots + MMQ scratch + activations (~2800 + 0.42 MiB/tok)
+                                // plus QSA mask tensors (~4.2 bytes * eff_n_kv * ub with safety margin).
+                                const size_t base_bytes = 2800ULL * 1024ULL * 1024ULL + (size_t) ub * 440402ULL;
+                                const size_t qsa_bytes  = (size_t) ub * eff_n_kv * 42ULL / 10ULL;
+                                return (int64_t) ((base_bytes + qsa_bytes + 1048575ULL) / 1048576ULL);
+                            }
+                            const size_t pp_bytes = 2000ULL * 1024ULL * 1024ULL + (size_t) ub * 1024ULL * 1024ULL * 68ULL / 100ULL;
                             return (int64_t) ((pp_bytes + 1048575ULL) / 1048576ULL);
                         };
 
@@ -5806,7 +5827,7 @@ private:
                         alora_disabled_id = enabled_loras[0];
                     }
 
-                    bool do_checkpoint = params_base.n_ctx_checkpoints > 0;
+                    bool do_checkpoint = params_base.n_ctx_checkpoints > 0 && slot.task->params.cache_prompt;
 
                     // make checkpoints only for completion tasks
                     do_checkpoint = do_checkpoint && slot.task->type == SERVER_TASK_TYPE_COMPLETION;
@@ -5960,7 +5981,8 @@ private:
                         slot.prompt.tokens.push_back(cur_tok);
 
                         // break at the last user message, or at user messages at least min step past the last checkpoint
-                        if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
+                        // Skip tiny prefixes (< 256 tok, e.g. empty chat header) so offloaded MoE models don't burn a full PCIe pass on 3 tokens.
+                        if (do_checkpoint && slot.prompt.n_tokens() >= 256 && spans.is_user_start(slot.prompt.n_tokens())) {
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
 

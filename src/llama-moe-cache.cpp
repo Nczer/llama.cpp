@@ -2889,7 +2889,7 @@ struct llama_moe_cache::impl {
                         borrow_saved_hot[ig].clear();
                     }
                     used_borrow_snapshot = true;
-                } else if (!prev_hot[ig].empty()) {
+                } else if (!borrow_active && !prev_hot[ig].empty()) {
                     total_rewarmed += warm_group_experts(ig, prev_hot[ig]);
                 }
             }

@@ -864,10 +864,20 @@ void llama_context::sched_reserve() {
     const uint32_t n_seqs = cparams.n_seq_max;
     uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
     if (moe_cache_owned && moe_cache && moe_cache->is_borrowed() && sched_reserved_ubatch > cparams.prefill_borrow_decode_ubatch) {
-        // an active prefill borrow shrank the arena to fit exactly this pp graph; a reserve request
-        // arriving mid-prefill (e.g. the DFlash layer-input taps on the target) must keep the
-        // borrowed size, or the rest of the prompt is stranded in decode-sized ubatches
-        n_tokens = sched_reserved_ubatch;
+        // An active prefill borrow shrank the arena to fit the actual prompt n_kv (not full n_ctx);
+        // skipping the init_full() reserve here prevents QSA/sparse-attention masks at n_ctx (262K)
+        // from OOMing, while letting decode() allocate the exact right-sized compute buffer lazily.
+        gf_res_prev_active = nullptr;
+        gf_res_reserve->reset();
+        for (auto & res : gf_res_prev) {
+            res->reset();
+        }
+        sched_new({
+            /*.max_nodes  =*/ this->graph_max_nodes(),
+            /*.parallel   =*/ cparams.pipeline_parallel,
+            /*.op_offload =*/ cparams.op_offload,
+        });
+        return;
     } else if (moe_cache_owned && moe_cache && n_tokens > cparams.prefill_borrow_decode_ubatch) {
         n_tokens = cparams.prefill_borrow_decode_ubatch;
     }
@@ -3311,10 +3321,12 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     if (st.copy_2d_backend != backend) {
         st.copy_2d_backend = backend;
         st.copy_2d_fn      = nullptr;
+        st.stage_2d_fn     = nullptr;
         ggml_backend_dev_t dev = ggml_backend_get_device(backend);
         ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
         if (reg != nullptr) {
-            st.copy_2d_fn = (copy_experts_info::ashlar_copy_2d_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_ashlar_copy_2d_async");
+            st.copy_2d_fn  = (copy_experts_info::ashlar_copy_2d_fn)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_ashlar_copy_2d_async");
+            st.stage_2d_fn = (copy_experts_info::ashlar_stage_2d_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_ashlar_stage_2d_async");
         }
     }
 
@@ -3341,6 +3353,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             }
             if (b == 0 && has_dio && lctx->moe_cache->upload_experts_strided(src, dst, cur_s, cur_d, step)) {
                 // queued for pipelined direct I/O
+            } else if (b == 0 && st.stage_2d_fn != nullptr && src->data != nullptr) {
+                // Stage unpinned host slice through pinned ring so async H2D never blocks the stream
+                st.stage_2d_fn(backend, dst, cur_d, step, src, cur_s, step, step, 1);
             } else {
                 ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + cur_s, cur_d, step);
             }
@@ -3376,6 +3391,10 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                             ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + s_off, d_off, width);
                         }
                     }
+                } else if (st.stage_2d_fn != nullptr) {
+                    // Stage unpinned mmap tail through pinned host ring so async H2D never stalls the stream
+                    st.stage_2d_fn(backend, dst, (size_t) cur_e * dst_stride, dst_stride,
+                                   src, cur_beg, src_stride, width, (size_t) (end_e - cur_e));
                 } else {
                     st.copy_2d_fn(backend, dst, (size_t) cur_e * dst_stride, dst_stride,
                                   src, cur_beg, src_stride, width, (size_t) (end_e - cur_e), false);
@@ -5588,22 +5607,17 @@ uint32_t llama_context::moe_cache_prefill_borrow_begin(
     moe_cache->borrow_begin(total_reserve_mib, floor_mib, out_status);
     moe_cache_gen = moe_cache->get_generation();
 
-    // Verify actual free VRAM covers the double-buffered pp graph (+~480 MiB overlap slot) and runtime MMQ pool scratch (~640 MiB)
-    // before reserving; step target_ub down if floor_mib prevented freeing enough VRAM.
-    // Match the startup auto-sizer curve: qwen4exp needs ~850 + 0.90 MiB/tok (+1400 MiB overlap + MMQ scratch).
-    const bool is_qwen4exp = model.arch == LLM_ARCH_QWEN4EXP;
-    auto pp_total_mib = [is_qwen4exp](uint32_t chunk) -> int64_t {
-        const size_t c = std::max<uint32_t>(chunk, 512u);
-        const size_t bytes = is_qwen4exp
-            ? (2250ULL * 1024ULL * 1024ULL + c * 1024ULL * 1024ULL * 90ULL / 100ULL)
-            : (1550ULL * 1024ULL * 1024ULL + c * 1024ULL * 1024ULL * 68ULL / 100ULL);
-        return (int64_t) ((bytes + 1048575ULL) / 1048576ULL);
-    };
+    // Verify actual free VRAM covers the requested reserve; if floor_mib prevented freeing enough
+    // VRAM, scale target_ub down proportionally so the upcoming decode graph fits cleanly.
     llama_moe_cache_vram_status st_after = {};
-    if (moe_cache->get_vram_status(&st_after) && st_after.vram_free_bytes > 0) {
+    if (moe_cache->get_vram_status(&st_after) && st_after.vram_free_bytes > 0 && total_reserve_mib > 0) {
         const int64_t free_mib = (int64_t) (st_after.vram_free_bytes / (1024ULL * 1024ULL));
-        while (target_ub > min_ub && pp_total_mib(target_ub) > free_mib) {
-            target_ub = std::max(min_ub, (target_ub > 2048u ? target_ub - 1024u : target_ub / 2u));
+        const int64_t need_mib = std::max<int64_t>(0, total_reserve_mib - 256);
+        if (free_mib < need_mib) {
+            const double ratio = std::max(0.25, (double) free_mib / (double) std::max<int64_t>(need_mib, 1));
+            uint32_t scaled = (uint32_t) ((double) target_ub * ratio);
+            scaled = (scaled / 512u) * 512u;
+            target_ub = std::clamp(scaled, min_ub, target_ub);
         }
     }
 
@@ -5613,30 +5627,20 @@ uint32_t llama_context::moe_cache_prefill_borrow_begin(
         return 0;
     }
 
-    while (true) {
-        sched_new({
-            /*.max_nodes  =*/ this->graph_max_nodes(),
-            /*.parallel   =*/ cparams.pipeline_parallel,
-            /*.op_offload =*/ cparams.op_offload,
-        });
-        llama_memory_context_ptr mctx_full = memory ? memory->init_full() : nullptr;
-        const uint32_t n_outputs_res = std::min(target_ub, cparams.n_outputs_max);
-        if (graph_reserve(target_ub, cparams.n_seq_max, n_outputs_res, mctx_full.get()) != nullptr) {
-            sched_reserved_ubatch = target_ub;
-            if (out_status) {
-                moe_cache->get_vram_status(out_status);
-            }
-            return target_ub;
-        }
-        if (target_ub <= min_ub) {
-            LLAMA_LOG_ERROR("%s: failed to reserve borrowed graph, restoring arena cleanly\n", __func__);
-            moe_cache_prefill_borrow_end(restore_reserve_mib, sync_warm_slots, out_status);
-            return 0;
-        }
-        target_ub = std::max(min_ub, target_ub / 2u);
-        LLAMA_LOG_WARN("%s: pp graph reserve failed, stepping borrowed chunk down to %u\n", __func__, target_ub);
-        sched.reset();
+    // Create a fresh scheduler without pre-reserving with memory->init_full(): on sparse-attention
+    // architectures with 128K-262K context, init_full() prices QSA masks at full n_ctx (8-13 GiB)
+    // even when the prompt only needs n_kv = n_past + chunk (0.3-1 GiB). The upcoming decode()
+    // allocates the exact compute buffer for the real memory context on its first ubatch.
+    sched_new({
+        /*.max_nodes  =*/ this->graph_max_nodes(),
+        /*.parallel   =*/ cparams.pipeline_parallel,
+        /*.op_offload =*/ cparams.op_offload,
+    });
+    sched_reserved_ubatch = target_ub;
+    if (out_status) {
+        moe_cache->get_vram_status(out_status);
     }
+    return target_ub;
 }
 
 int32_t llama_context::moe_cache_prefill_borrow_end(int64_t restore_reserve_mib, int32_t sync_warm_slots, llama_moe_cache_vram_status * out_status) {

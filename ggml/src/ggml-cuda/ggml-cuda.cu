@@ -1000,9 +1000,69 @@ static std::mutex ggml_cuda_lock;
 static std::condition_variable ggml_cuda_lock_cv;
 static std::atomic<int> ggml_cuda_lock_counter;
 
+struct ashlar_cuda_extra_state {
+    static constexpr int    FIFO_CAP    = 8;
+    static constexpr int    STAGE_SLOTS = 16;
+    static constexpr size_t STAGE_BYTES = 16ULL * 1024ULL * 1024ULL;
+    cudaEvent_t fifo_ev[FIFO_CAP]      = {};
+    int         fifo_head              = 0;
+    int         fifo_tail              = 0;
+    int         fifo_count             = 0;
+
+    uint8_t *   stage_buf[STAGE_SLOTS]    = {};
+    cudaEvent_t stage_ev[STAGE_SLOTS]     = {};
+    bool        stage_in_use[STAGE_SLOTS] = {};
+    int         stage_cursor              = 0;
+
+    void destroy() {
+        for (int i = 0; i < FIFO_CAP; ++i) {
+            if (fifo_ev[i] != nullptr) {
+                CUDA_CHECK(cudaEventDestroy(fifo_ev[i]));
+                fifo_ev[i] = nullptr;
+            }
+        }
+        for (int s = 0; s < STAGE_SLOTS; ++s) {
+            if (stage_ev[s] != nullptr) {
+                CUDA_CHECK(cudaEventDestroy(stage_ev[s]));
+                stage_ev[s] = nullptr;
+            }
+            if (stage_buf[s] != nullptr) {
+                CUDA_CHECK(cudaFreeHost(stage_buf[s]));
+                stage_buf[s] = nullptr;
+            }
+            stage_in_use[s] = false;
+        }
+        fifo_head = fifo_tail = fifo_count = stage_cursor = 0;
+    }
+};
+
+static std::mutex & ashlar_extra_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+static std::unordered_map<const ggml_backend_cuda_context *, ashlar_cuda_extra_state> & ashlar_extra_map() {
+    static std::unordered_map<const ggml_backend_cuda_context *, ashlar_cuda_extra_state> m;
+    return m;
+}
+
+static ashlar_cuda_extra_state & ashlar_get_extra(const ggml_backend_cuda_context * ctx) {
+    std::lock_guard<std::mutex> lk(ashlar_extra_mutex());
+    return ashlar_extra_map()[ctx];
+}
+
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
+
+    {
+        std::lock_guard<std::mutex> lk(ashlar_extra_mutex());
+        auto it = ashlar_extra_map().find(this);
+        if (it != ashlar_extra_map().end()) {
+            it->second.destroy();
+            ashlar_extra_map().erase(it);
+        }
+    }
 
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
@@ -3129,6 +3189,13 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
         CUDA_CHECK(cudaEventSynchronize(cuda_ctx->ashlar_copy_done_event));
         cuda_ctx->ashlar_copy_pending = false;
     }
+    if (cuda_ctx->ashlar_copy_stream != nullptr) {
+        auto & ex = ashlar_get_extra(cuda_ctx);
+        if (ex.fifo_count > 0) {
+            CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->ashlar_copy_stream));
+            ex.fifo_head = ex.fifo_tail = ex.fifo_count = 0;
+        }
+    }
     CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
 
     GGML_UNUSED(backend);
@@ -5052,6 +5119,82 @@ static void ggml_backend_cuda_ashlar_copy_2d_async(
         on_copy_stream ? cuda_ctx->ashlar_copy_stream : cuda_ctx->stream()));
 }
 
+static void ggml_backend_cuda_ashlar_stage_2d_async(
+        ggml_backend_t backend,
+        ggml_tensor * dst, size_t dst_off, size_t dst_pitch,
+        const ggml_tensor * src, size_t src_off, size_t src_pitch,
+        size_t width, size_t count) {
+    if (width == 0 || count == 0 || dst == nullptr || src == nullptr || dst->data == nullptr || src->data == nullptr) {
+        return;
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+    const bool on_copy_stream = cuda_ctx->ashlar_prefetch_mode && cuda_ctx->ashlar_copy_stream != nullptr;
+    cudaStream_t st = on_copy_stream ? cuda_ctx->ashlar_copy_stream : cuda_ctx->stream();
+
+    if (width > ashlar_cuda_extra_state::STAGE_BYTES) {
+        CUDA_CHECK(cudaMemcpy2DAsync(
+            (uint8_t *) dst->data + dst_off, dst_pitch,
+            (const uint8_t *) src->data + src_off, src_pitch,
+            width, count, cudaMemcpyHostToDevice, st));
+        return;
+    }
+
+    const size_t max_rows_per_slot = ashlar_cuda_extra_state::STAGE_BYTES / width;
+    auto & ex = ashlar_get_extra(cuda_ctx);
+    size_t row = 0;
+    while (row < count) {
+        const size_t n_rows = std::min(count - row, max_rows_per_slot);
+        const int si = ex.stage_cursor % ashlar_cuda_extra_state::STAGE_SLOTS;
+        ex.stage_cursor = (si + 1) % ashlar_cuda_extra_state::STAGE_SLOTS;
+
+        if (ex.stage_buf[si] == nullptr) {
+            void * ptr = nullptr;
+            if (cudaHostAlloc(&ptr, ashlar_cuda_extra_state::STAGE_BYTES, cudaHostAllocWriteCombined) != cudaSuccess) {
+                if (cudaHostAlloc(&ptr, ashlar_cuda_extra_state::STAGE_BYTES, cudaHostAllocDefault) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    CUDA_CHECK(cudaMemcpy2DAsync(
+                        (uint8_t *) dst->data + dst_off + row * dst_pitch, dst_pitch,
+                        (const uint8_t *) src->data + src_off + row * src_pitch, src_pitch,
+                        width, count - row, cudaMemcpyHostToDevice, st));
+                    return;
+                }
+            }
+            ex.stage_buf[si] = (uint8_t *) ptr;
+            CUDA_CHECK(cudaEventCreateWithFlags(&ex.stage_ev[si], cudaEventDisableTiming));
+            ex.stage_in_use[si] = false;
+        }
+
+        if (ex.stage_in_use[si]) {
+            CUDA_CHECK(cudaEventSynchronize(ex.stage_ev[si]));
+            ex.stage_in_use[si] = false;
+        }
+
+        uint8_t * sbuf = ex.stage_buf[si];
+        const uint8_t * hsrc = (const uint8_t *) src->data + src_off + row * src_pitch;
+        if (src_pitch == width) {
+            memcpy(sbuf, hsrc, n_rows * width);
+        } else {
+            for (size_t r = 0; r < n_rows; ++r) {
+                memcpy(sbuf + r * width, hsrc + r * src_pitch, width);
+            }
+        }
+
+        if (dst_pitch == width) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                (uint8_t *) dst->data + dst_off + row * dst_pitch,
+                sbuf, n_rows * width, cudaMemcpyHostToDevice, st));
+        } else {
+            CUDA_CHECK(cudaMemcpy2DAsync(
+                (uint8_t *) dst->data + dst_off + row * dst_pitch, dst_pitch,
+                sbuf, width, width, n_rows, cudaMemcpyHostToDevice, st));
+        }
+        CUDA_CHECK(cudaEventRecord(ex.stage_ev[si], st));
+        ex.stage_in_use[si] = true;
+        row += n_rows;
+    }
+}
+
 static void ggml_backend_cuda_ashlar_ensure_copy_stream(ggml_backend_cuda_context * cuda_ctx) {
     if (cuda_ctx->ashlar_copy_stream == nullptr) {
         CUDA_CHECK(cudaStreamCreateWithFlags(&cuda_ctx->ashlar_copy_stream, cudaStreamNonBlocking));
@@ -5083,16 +5226,28 @@ static void ggml_backend_cuda_ashlar_prefetch_end(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_cuda_set_device(cuda_ctx->device);
     cuda_ctx->ashlar_prefetch_mode = false;
-    if (cuda_ctx->ashlar_copy_stream != nullptr && cuda_ctx->ashlar_copy_done_event != nullptr) {
-        CUDA_CHECK(cudaEventRecord(cuda_ctx->ashlar_copy_done_event, cuda_ctx->ashlar_copy_stream));
-        cuda_ctx->ashlar_copy_pending = true;
+    if (cuda_ctx->ashlar_copy_stream != nullptr) {
+        auto & ex = ashlar_get_extra(cuda_ctx);
+        const int idx = ex.fifo_tail % ashlar_cuda_extra_state::FIFO_CAP;
+        if (ex.fifo_ev[idx] == nullptr) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&ex.fifo_ev[idx], cudaEventDisableTiming));
+        }
+        CUDA_CHECK(cudaEventRecord(ex.fifo_ev[idx], cuda_ctx->ashlar_copy_stream));
+        ex.fifo_tail = (idx + 1) % ashlar_cuda_extra_state::FIFO_CAP;
+        ex.fifo_count++;
     }
 }
 
 static void ggml_backend_cuda_ashlar_prefetch_wait(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_cuda_set_device(cuda_ctx->device);
-    if (cuda_ctx->ashlar_copy_pending && cuda_ctx->ashlar_copy_done_event != nullptr) {
+    auto & ex = ashlar_get_extra(cuda_ctx);
+    if (ex.fifo_count > 0) {
+        const int idx = ex.fifo_head % ashlar_cuda_extra_state::FIFO_CAP;
+        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), ex.fifo_ev[idx], 0));
+        ex.fifo_head = (idx + 1) % ashlar_cuda_extra_state::FIFO_CAP;
+        ex.fifo_count--;
+    } else if (cuda_ctx->ashlar_copy_pending && cuda_ctx->ashlar_copy_done_event != nullptr) {
         CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), cuda_ctx->ashlar_copy_done_event, 0));
         cuda_ctx->ashlar_copy_pending = false;
     }
@@ -5155,6 +5310,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_ashlar_copy_2d_async") == 0) {
         return (void *)ggml_backend_cuda_ashlar_copy_2d_async;
+    }
+    if (strcmp(name, "ggml_backend_ashlar_stage_2d_async") == 0) {
+        return (void *)ggml_backend_cuda_ashlar_stage_2d_async;
     }
     if (strcmp(name, "ggml_backend_ashlar_stream_handoff") == 0) {
         return (void *)ggml_backend_cuda_ashlar_stream_handoff;
