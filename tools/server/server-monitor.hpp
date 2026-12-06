@@ -560,29 +560,29 @@ static constexpr const char * SERVER_MONITOR_HTML = R"HTML(<!doctype html>
   --lm-font: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --lm-mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
 
-  /* Light (llama.cpp native neutral) */
-  --bg: #f6f7f9;
+  /* Light (llama.cpp native pure neutral) */
+  --bg: #fafafa;
   --surface: #ffffff;
-  --surface-2: #eceff3;
-  --raised: #dde2e9;
-  --line: #d6dce4;
-  --line-soft: #e6eaf0;
-  --fg: #14181f;
-  --fg-2: #4b5563;
-  --fg-3: #6c7684;
+  --surface-2: #f2f2f2;
+  --raised: #e5e5e5;
+  --line: #e0e0e0;
+  --line-soft: #eeeeee;
+  --fg: #171717;
+  --fg-2: #525252;
+  --fg-3: #737373;
   --accent: #d95a22;
   --accent-line: rgba(217, 90, 34, .42);
-  --accent-tint: rgba(217, 90, 34, .12);
-  --info: #3a6ea5;
-  --info-tint: rgba(58, 110, 165, .12);
-  --ok: #4f7d2f;
-  --ok-tint: rgba(79, 125, 47, .12);
+  --accent-tint: rgba(217, 90, 34, .11);
+  --info: #3b6ea5;
+  --info-tint: rgba(59, 110, 165, .11);
+  --ok: #3f8a4c;
+  --ok-tint: rgba(63, 138, 76, .11);
   --warn: #b38018;
-  --warn-tint: rgba(179, 128, 24, .14);
-  --err: #c23352;
-  --err-tint: rgba(194, 51, 82, .12);
-  --t-vram: #334150;
-  --t-ram: #9aa5b4;
+  --warn-tint: rgba(179, 128, 24, .13);
+  --err: #c93b3b;
+  --err-tint: rgba(201, 59, 59, .11);
+  --t-vram: #383838;
+  --t-ram: #9e9e9e;
   --t-miss: #d95a22;
   --gut: 32px;
   --head: 54px;
@@ -591,28 +591,29 @@ static constexpr const char * SERVER_MONITOR_HTML = R"HTML(<!doctype html>
 }
 
 [data-theme="dark"] {
-  --bg: #0e1114;
-  --surface: #151a1f;
-  --surface-2: #1c2229;
-  --raised: #29323b;
-  --line: #262e36;
-  --line-soft: #1c232a;
-  --fg: #e9ecee;
-  --fg-2: #a5aeb8;
-  --fg-3: #79848f;
+  /* Dark (llama.cpp native neutral-925 / 900 / 800 — zero blue cast) */
+  --bg: #111111;
+  --surface: #171717;
+  --surface-2: #212121;
+  --raised: #2e2e2e;
+  --line: rgba(255, 255, 255, .11);
+  --line-soft: rgba(255, 255, 255, .06);
+  --fg: #f5f5f5;
+  --fg-2: #b4b4b4;
+  --fg-3: #858585;
   --accent: #f27138;
   --accent-line: rgba(242, 113, 56, .45);
   --accent-tint: rgba(242, 113, 56, .14);
-  --info: #6e9cc9;
-  --info-tint: rgba(110, 156, 201, .14);
-  --ok: #98b852;
-  --ok-tint: rgba(152, 184, 82, .14);
-  --warn: #e6bd44;
-  --warn-tint: rgba(230, 189, 68, .15);
-  --err: #dc4b68;
-  --err-tint: rgba(220, 75, 104, .15);
-  --t-vram: #c2cad0;
-  --t-ram: #5a6672;
+  --info: #6aa0e6;
+  --info-tint: rgba(106, 160, 230, .14);
+  --ok: #6cc97c;
+  --ok-tint: rgba(108, 201, 124, .14);
+  --warn: #e8c15a;
+  --warn-tint: rgba(232, 193, 90, .15);
+  --err: #e56363;
+  --err-tint: rgba(229, 99, 99, .15);
+  --t-vram: #c8c8c8;
+  --t-ram: #646464;
   --t-miss: #ff7a3d;
   color-scheme: dark;
 }
