@@ -92,8 +92,9 @@ public:
     int64_t rebalance_host_pins(int64_t min_free_mib);
     uint64_t get_generation() const;
     void    record_prompt_usage(const ggml_tensor * w, const int32_t * counts, int32_t n_expert, int64_t n_tokens);
-    // Returns bytes pinned from w->data (0 if unpinned or wholly pinned beyond w's span) for safe partial-pin copy splitting.
-    size_t  get_partial_pin_boundary(const ggml_tensor * w) const;
+    // Populates sorted host-pin chunk end offsets relative to w->data (at most max_bounds) so callers
+    // never issue a single cudaMemcpyAsync / cudaMemcpy2DAsync across distinct cudaHostRegister chunks.
+    size_t  get_pin_boundaries(const ggml_tensor * w, size_t * out_bounds, size_t max_bounds) const;
 
 private:
     struct impl;

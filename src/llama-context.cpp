@@ -3318,17 +3318,30 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         }
     }
 
-    const size_t pin_lim = lctx->moe_cache ? lctx->moe_cache->get_partial_pin_boundary(src) : 0;
-    auto emit_pin_safe_slice = [&](size_t s_off, size_t d_off, size_t sz) {
-        if (sz == 0) {
-            return;
+    size_t pin_bounds[16];
+    const size_t n_pin_bounds = lctx->moe_cache ? lctx->moe_cache->get_pin_boundaries(src, pin_bounds, 16) : 0;
+    auto next_pin_bound = [&](size_t off) -> size_t {
+        for (size_t i = 0; i < n_pin_bounds; ++i) {
+            if (pin_bounds[i] > off) {
+                return pin_bounds[i];
+            }
         }
-        if (pin_lim > 0 && s_off < pin_lim && s_off + sz > pin_lim) {
-            const size_t first = pin_lim - s_off;
-            ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + s_off, d_off, first);
-            ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + s_off + first, d_off + first, sz - first);
-        } else {
-            ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + s_off, d_off, sz);
+        return 0;
+    };
+    auto emit_pin_safe_slice = [&](size_t s_off, size_t d_off, size_t sz) {
+        size_t cur_s = s_off;
+        size_t cur_d = d_off;
+        size_t rem   = sz;
+        while (rem > 0) {
+            size_t step = rem;
+            const size_t b = next_pin_bound(cur_s);
+            if (b > 0 && b < cur_s + step) {
+                step = b - cur_s;
+            }
+            ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + cur_s, cur_d, step);
+            cur_s += step;
+            cur_d += step;
+            rem   -= step;
         }
     };
     auto emit_pin_safe_2d = [&](int64_t from_e, int64_t n_e, size_t src_stride, size_t dst_stride, size_t width) {
@@ -3342,28 +3355,28 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             }
             return;
         }
-        const size_t run_beg = (size_t) from_e * src_stride;
-        const size_t run_end = (size_t) (from_e + n_e - 1) * src_stride + width;
-        if (pin_lim == 0 || run_end <= pin_lim || run_beg >= pin_lim) {
-            st.copy_2d_fn(backend, dst, (size_t) from_e * dst_stride, dst_stride,
-                          src, run_beg, src_stride, width, (size_t) n_e, false);
-            return;
-        }
-        // Split around partial-pin boundary: [fully pinned 2D] + [boundary expert] + [fully unpinned 2D]
-        const int64_t split_e = (int64_t) (pin_lim / src_stride);
-        if (split_e > from_e) {
-            const int64_t n_left = std::min(split_e - from_e, n_e);
-            st.copy_2d_fn(backend, dst, (size_t) from_e * dst_stride, dst_stride,
-                          src, run_beg, src_stride, width, (size_t) n_left, false);
-        }
-        if (split_e >= from_e && split_e < from_e + n_e) {
-            emit_pin_safe_slice((size_t) split_e * src_stride, (size_t) split_e * dst_stride, width);
-        }
-        const int64_t right_beg = std::max(from_e, split_e + 1);
-        if (right_beg < from_e + n_e) {
-            const int64_t n_right = (from_e + n_e) - right_beg;
-            st.copy_2d_fn(backend, dst, (size_t) right_beg * dst_stride, dst_stride,
-                          src, (size_t) right_beg * src_stride, src_stride, width, (size_t) n_right, false);
+        int64_t cur_e = from_e;
+        const int64_t end_e = from_e + n_e;
+        while (cur_e < end_e) {
+            const size_t cur_beg = (size_t) cur_e * src_stride;
+            const size_t run_end = (size_t) (end_e - 1) * src_stride + width;
+            const size_t b = next_pin_bound(cur_beg);
+            if (b == 0 || run_end <= b) {
+                st.copy_2d_fn(backend, dst, (size_t) cur_e * dst_stride, dst_stride,
+                              src, cur_beg, src_stride, width, (size_t) (end_e - cur_e), false);
+                break;
+            }
+            const int64_t split_e = (int64_t) (b / src_stride);
+            if (split_e > cur_e) {
+                const int64_t n_left = std::min(split_e - cur_e, end_e - cur_e);
+                st.copy_2d_fn(backend, dst, (size_t) cur_e * dst_stride, dst_stride,
+                              src, cur_beg, src_stride, width, (size_t) n_left, false);
+                cur_e += n_left;
+            } else {
+                // Single expert straddles a pin boundary (fallback if blob_bytes wasn't page-aligned)
+                emit_pin_safe_slice(cur_beg, (size_t) cur_e * dst_stride, width);
+                cur_e++;
+            }
         }
     };
 
@@ -5560,7 +5573,7 @@ uint32_t llama_context::moe_cache_prefill_borrow_begin(
     if (moe_cache->get_vram_status(&st_after) && st_after.vram_free_bytes > 0) {
         const int64_t free_mib = (int64_t) (st_after.vram_free_bytes / (1024ULL * 1024ULL));
         while (target_ub > min_ub && pp_total_mib(target_ub) > free_mib) {
-            target_ub = std::max(min_ub, (target_ub > 2048u ? target_ub - 2048u : target_ub / 2u));
+            target_ub = std::max(min_ub, (target_ub > 2048u ? target_ub - 1024u : target_ub / 2u));
         }
     }
 

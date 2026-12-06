@@ -1731,17 +1731,27 @@ struct llama_moe_cache::impl {
                 layers[il].pin_chunks.clear();
 
                 const size_t n_ch = std::min<size_t>(k_chunks_per_layer, std::max<size_t>(1, total_len / std::max<size_t>(page_sz, 16ULL << 20)));
+                // Align every chunk boundary to BOTH page_sz AND whole experts (g.blob_bytes) so no
+                // single expert ever straddles two distinct cudaHostRegister allocations.
+                size_t ga = g.blob_bytes, gb = page_sz;
+                while (gb != 0) { const size_t t = ga % gb; ga = gb; gb = t; }
+                const size_t exp_align = std::max<size_t>(1, page_sz / std::max<size_t>(1, ga));
                 size_t off = 0;
                 for (size_t c = 0; c < n_ch && off < total_len; ++c) {
-                    size_t end_off = (c + 1 == n_ch) ? total_len : (((c + 1) * total_len) / n_ch);
+                    size_t end_off = total_len;
                     if (c + 1 < n_ch) {
-                        end_off &= ~(page_sz - 1);
+                        size_t e_end = ((c + 1) * (size_t) n_exp) / n_ch;
+                        e_end = (e_end / exp_align) * exp_align;
+                        end_off = e_end * g.blob_bytes;
                     }
-                    if (end_off <= off) {
+                    if (end_off <= off || end_off > total_len) {
                         continue;
                     }
                     layers[il].pin_chunks.push_back({ base + off, end_off - off, end_off, false });
                     off = end_off;
+                }
+                if (off < total_len) {
+                    layers[il].pin_chunks.push_back({ base + off, total_len - off, total_len, false });
                 }
             }
         }
@@ -2138,11 +2148,12 @@ struct llama_moe_cache::impl {
         g.last_backend = backend;
     }
 
-    // Issue an Ashlar host->device blob copy while never straddling a partial cudaHostRegister boundary
-    // (CUDA returns cudaErrorInvalidValue when one cudaMemcpyAsync spans registered and unregistered pages).
+    // Issue an Ashlar host->device blob copy while never straddling any cudaHostRegister chunk boundary
+    // (CUDA returns cudaErrorInvalidValue when one cudaMemcpyAsync spans two distinct registrations
+    // or crosses between registered and unregistered pages).
     void copy_blob_host_to_dev(
             ggml_backend_t backend, ggml_tensor * bank,
-            const uint8_t * host_base, size_t pinned_boundary,
+            const layer & l, const uint8_t * host_base,
             size_t src_off, size_t dst_off, size_t total_sz,
             bool use_copy_stream, bool & did_copy_stream) const {
         auto emit = [&](size_t s_off, size_t d_off, size_t sz) {
@@ -2156,22 +2167,43 @@ struct llama_moe_cache::impl {
                 ggml_backend_tensor_set_async(backend, bank, host_base + s_off, d_off, sz);
             }
         };
-        if (pinned_boundary > 0 && src_off < pinned_boundary && src_off + total_sz > pinned_boundary) {
-            const size_t first_sz = pinned_boundary - src_off;
-            emit(src_off, dst_off, first_sz);
-            emit(src_off + first_sz, dst_off + first_sz, total_sz - first_sz);
-        } else {
+        if (l.pinned_bytes == 0 || l.pin_chunks.empty()) {
             emit(src_off, dst_off, total_sz);
+            return;
+        }
+        size_t cur_s = src_off;
+        size_t cur_d = dst_off;
+        size_t rem   = total_sz;
+        while (rem > 0) {
+            size_t step = rem;
+            for (const auto & ch : l.pin_chunks) {
+                if (!ch.pinned) {
+                    break;
+                }
+                if (ch.end_off > cur_s) {
+                    if (ch.end_off < cur_s + step) {
+                        step = ch.end_off - cur_s;
+                    }
+                    break;
+                }
+            }
+            emit(cur_s, cur_d, step);
+            cur_s += step;
+            cur_d += step;
+            rem   -= step;
         }
     }
 
-    size_t get_partial_pin_boundary(const ggml_tensor * w) const {
+    size_t get_pin_boundaries(const ggml_tensor * w, size_t * out_bounds, size_t max_bounds) const {
+        if (!out_bounds || max_bounds == 0) {
+            return 0;
+        }
         const auto it = bindings.find(w);
         if (it == bindings.end()) {
             return 0;
         }
         const layer & l = layers[it->second.il];
-        if (l.pinned_bytes == 0 || l.fully_pinned || l.experts.empty() || l.experts[0]->data == nullptr || w->data == nullptr) {
+        if (l.pinned_bytes == 0 || l.pin_chunks.empty() || l.experts.empty() || l.experts[0]->data == nullptr || w->data == nullptr) {
             return 0;
         }
         const uint8_t * base = (const uint8_t *) l.experts[0]->data;
@@ -2180,7 +2212,16 @@ struct llama_moe_cache::impl {
             return 0;
         }
         const size_t sub_off = (size_t) (cur - base);
-        return l.pinned_bytes > sub_off ? (l.pinned_bytes - sub_off) : 0;
+        size_t n = 0;
+        for (const auto & ch : l.pin_chunks) {
+            if (!ch.pinned) {
+                break;
+            }
+            if (ch.end_off > sub_off && n < max_bounds) {
+                out_bounds[n++] = ch.end_off - sub_off;
+            }
+        }
+        return n;
     }
 
     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
@@ -2281,8 +2322,7 @@ struct llama_moe_cache::impl {
                 while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
                     n++;
                 }
-                const size_t pin_lim = l.fully_pinned ? 0 : l.pinned_bytes;
-                copy_blob_host_to_dev(backend, g.blob_bank, host_base, pin_lim,
+                copy_blob_host_to_dev(backend, g.blob_bank, l, host_base,
                     (size_t) fills[i].expert * g.blob_bytes,
                     (size_t) fills[i].slot * g.blob_bytes,
                     n * g.blob_bytes,
@@ -2422,8 +2462,7 @@ struct llama_moe_cache::impl {
             }
             if (g.is_blob) {
                 const uint8_t * host_base = (const uint8_t *) l.experts[0]->data;
-                copy_blob_host_to_dev(dev_backend, g.blob_bank, host_base,
-                    l.fully_pinned ? 0 : l.pinned_bytes,
+                copy_blob_host_to_dev(dev_backend, g.blob_bank, l, host_base,
                     (size_t) e.expert * g.blob_bytes,
                     (size_t) slot * g.blob_bytes,
                     g.blob_bytes,
@@ -3115,8 +3154,38 @@ struct llama_moe_cache::impl {
             return 0;
         }
         borrow_active = false;
-        borrow_sync_warm_cap = sync_warm_slots;
-        borrow_sync_warm_remaining = sync_warm_slots > 0 ? (size_t) sync_warm_slots : SIZE_MAX;
+        size_t eff_sync_warm = SIZE_MAX;
+        if (sync_warm_slots < 0) {
+            // Auto sync-warm budget: target ~512 MiB of pinned hot experts (~25-35 ms on PCIe 4.0)
+            // or ~256 MiB if some blobs are unpinned/mmap to avoid stalling token 1 on page faults;
+            // remainder async trickle-fills during decode.
+            size_t tot_full_bytes = 0;
+            size_t tot_full_slots = 0;
+            for (const auto & d : devices) {
+                tot_full_bytes += d.full_buf_size;
+            }
+            for (const auto & g : groups) {
+                if (g.full_n_slots > 0) {
+                    tot_full_slots += (size_t) g.full_n_slots;
+                }
+            }
+            const size_t avg_slot_bytes = (tot_full_slots > 0 && tot_full_bytes > 0)
+                ? std::max<size_t>(tot_full_bytes / tot_full_slots, 256ULL * 1024ULL)
+                : (2ULL * 1024ULL * 1024ULL);
+            bool has_unpinned = false;
+            for (const auto & l : layers) {
+                if (l.total_blob_bytes > 0 && l.pinned_bytes < l.total_blob_bytes) {
+                    has_unpinned = true;
+                    break;
+                }
+            }
+            const size_t target_bytes = (has_unpinned ? 256ULL : 512ULL) * 1024ULL * 1024ULL;
+            eff_sync_warm = std::clamp<size_t>(target_bytes / avg_slot_bytes, 64, 512);
+        } else if (sync_warm_slots > 0) {
+            eff_sync_warm = (size_t) sync_warm_slots;
+        }
+        borrow_sync_warm_cap = (eff_sync_warm == SIZE_MAX) ? 0 : (int32_t) eff_sync_warm;
+        borrow_sync_warm_remaining = eff_sync_warm;
         const int32_t rc = resize_vram_impl(restore_reserve_mib, -1, 0, out_status);
         borrow_sync_warm_cap = 0;
         borrow_sync_warm_remaining = SIZE_MAX;
@@ -3397,6 +3466,6 @@ void llama_moe_cache::record_prompt_usage(const ggml_tensor * w, const int32_t *
     pimpl->record_prompt_usage(w, counts, n_expert, n_tokens);
 }
 
-size_t llama_moe_cache::get_partial_pin_boundary(const ggml_tensor * w) const {
-    return pimpl->get_partial_pin_boundary(w);
+size_t llama_moe_cache::get_pin_boundaries(const ggml_tensor * w, size_t * out_bounds, size_t max_bounds) const {
+    return pimpl->get_pin_boundaries(w, out_bounds, max_bounds);
 }

@@ -17,11 +17,12 @@
   - `--moe-cache-profile-load FILE` / `--moe-cache-profile-save FILE`: Saves/replays top hot expert IDs in `MCWP1` binary format (~100–250 KB).
   - `--moe-cache-max-batch N`, `--prefill-auto-ubatch`, `--prefill-max-ubatch N`.
 
-### B. Prefill Arena Borrowing (`--prefill-borrow`)
-- **Files:** `include/llama.h`, `src/llama-cparams.h`, `src/llama-context.cpp`, `src/llama-moe-cache.cpp`, `tools/server/server-context.cpp`, `common/arg.cpp`
+### B. Prefill Arena Borrowing (`--prefill-borrow` / `--no-prefill-borrow`)
+- **Files:** `include/llama.h`, `src/llama-cparams.h`, `src/llama-context.cpp`, `src/llama-moe-cache.cpp`, `tools/server/server-context.cpp`, `common/arg.cpp`, `common/common.h`
 - **What it adds:**
-  - `--prefill-borrow`, `--decode-ubatch N`, `--prefill-borrow-min-tokens N`, `--prefill-borrow-floor-mib N`, `--prefill-borrow-sync-warm N`.
-  - Temporarily shrinks the elastic MoE cache during long prompts (`>= prefill-borrow-min-tokens`) to allocate a larger prefill compute graph, restores the arena at the prompt→decode handoff with prompt-seeded `warm_group_experts()` (recording routing heat only while `borrow_active` is true, blending prompt frequencies with decayed prior LRFU heat), overlaps post-borrow `trickle_warm()` PCIe traffic with decode compute via the async copy stream / transfer queue, and preserves the borrowed graph if `sched_reserve()` re-runs mid-prompt.
+  - Auto-enabled in `llama-server` whenever `--moe-cache-mib auto` + elastic VRAM + CPU-MoE overrides are active (disable via `--no-prefill-borrow`).
+  - Auto-sizes `-b`/`-ub` (up to `16384`, or `12288` with built-in MTP + auto-capped `spec-draft-n-ubatch = decode_ubatch`), `--prefill-borrow-min-tokens -1` (`auto` from off-VRAM/disk blob size & `decode_ubatch`), `--prefill-borrow-floor-mib -1` (`auto` ~5% of arena clamped to `256–512 MiB`), and `--prefill-borrow-sync-warm -1` (`auto` ~`512 MiB` pinned / `256 MiB` partial-pinned byte budget), while preserving all explicit CLI flags as overrides.
+  - Temporarily shrinks the elastic MoE cache during long prompts to allocate a larger prefill compute graph (pre-clamping `want_ub` in 1024-token steps to reclaimable VRAM), restores the arena at the prompt→decode handoff with prompt-seeded `warm_group_experts()`, overlaps post-borrow `trickle_warm()` PCIe traffic with decode compute via the async copy stream / transfer queue, and preserves the borrowed graph if `sched_reserve()` re-runs mid-prompt.
 
 ### C. Ashlar Exclusive 1-DMA Expert Blobs, Auto-Pinning & Async Overlap
 - **Files:** `scripts/ashlar_pack.py`, `src/llama-model-loader.h`, `src/llama-model-loader.cpp`, `src/llama-mmap.h`, `src/llama-mmap.cpp`, `src/llama-moe-cache.h`, `src/llama-moe-cache.cpp`, `src/llama-context.h`, `src/llama-context.cpp`, `src/llama-graph.h`, `src/llama-graph.cpp`, `src/models/qwen4exp.cpp`, `src/models/qwen35moe.cpp`, `ggml/src/ggml-backend.cpp`, `ggml/src/ggml-cuda/{common.cuh,graph.cuh,ggml-cuda.cu}`, `ggml/src/ggml-vulkan/{ggml-vulkan-types.h,ggml-vulkan.cpp}`

@@ -506,6 +506,8 @@ struct common_params {
     int32_t n_ctx                 =     0; // context size, 0 == context the model was trained with
     int32_t n_batch               =  2048; // logical batch size for prompt processing (must be >=32 to use BLAS)
     int32_t n_ubatch              =   512; // physical batch size for prompt processing (must be >=32 to use BLAS)
+    bool    n_batch_set           = false; // true if user explicitly passed -b/--batch-size
+    bool    n_ubatch_set          = false; // true if user explicitly passed -ub/--ubatch-size
     int32_t n_keep                =     0; // number of tokens to keep from initial prompt
     int32_t n_chunks              =    -1; // max number of chunks to process (-1 = unlimited)
     int32_t n_parallel            =     1; // number of parallel sequences to decode
@@ -657,11 +659,12 @@ struct common_params {
     int32_t mmproj_vram_reserve    = 2048;              // MiB to free from elastic MoE cache before loading GPU mmproj (default: 2048)
     bool    prefill_auto_ubatch    = false;             // auto-scale n_ubatch/n_batch from free VRAM for high prefill
     int32_t prefill_max_ubatch     = 8192;              // max ubatch size for --prefill-auto-ubatch (default: 8192, up to 32768)
-    bool    prefill_borrow         = false;             // server-coordinated MoE cache borrowing for long prompts
+    bool    prefill_borrow         = false;             // server-coordinated MoE cache borrowing for long prompts (auto-on with --moe-cache-mib auto)
+    bool    prefill_borrow_set     = false;             // true if user explicitly passed --prefill-borrow or --no-prefill-borrow
     int32_t decode_ubatch          = 0;                 // startup/decode compute graph ubatch cap (0 = n_ubatch, or min(n_ubatch, 1024) with --prefill-borrow)
-    int32_t prefill_borrow_min_tokens = 4096;           // minimum remaining prompt tokens to trigger prefill borrow
-    int32_t prefill_borrow_floor_mib  = 2048;           // minimum MoE cache floor in MiB during prefill borrow (segment-aligned)
-    int32_t prefill_borrow_sync_warm  = 256;            // global max slots synchronously re-warmed on restore before async trickle-fill
+    int32_t prefill_borrow_min_tokens = -1;             // minimum remaining prompt tokens to trigger prefill borrow (-1 = auto)
+    int32_t prefill_borrow_floor_mib  = -1;             // minimum MoE cache floor in MiB during prefill borrow, segment-aligned (-1 = auto)
+    int32_t prefill_borrow_sync_warm  = -1;             // global max slots synchronously re-warmed on restore (-1 = auto, 0 = full, >0 = explicit)
     int32_t checkpoint_interval    = 0;                 // RAM-only periodic mid-prompt checkpoint interval in tokens (e.g. 16384; 0 = disabled, zero disk writes)
     std::string moe_cache_profile_load;                 // path to pre-warm MoE cache on startup
     std::string moe_cache_profile_save;                 // path to save hot MoE experts once on exit

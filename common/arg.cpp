@@ -1660,14 +1660,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"-b", "--batch-size"}, "N",
         string_format("logical maximum batch size (default: %d)", params.n_batch),
         [](common_params & params, int value) {
-            params.n_batch = value;
+            params.n_batch     = value;
+            params.n_batch_set = true;
         }
     ).set_env("LLAMA_ARG_BATCH"));
     add_opt(common_arg(
         {"-ub", "--ubatch-size"}, "N",
         string_format("physical maximum batch size (default: %d)", params.n_ubatch),
         [](common_params & params, int value) {
-            params.n_ubatch = value;
+            params.n_ubatch     = value;
+            params.n_ubatch_set = true;
         }
     ).set_env("LLAMA_ARG_UBATCH"));
     add_opt(common_arg(
@@ -2920,40 +2922,49 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_DECODE_UBATCH"));
     add_opt(common_arg(
         {"--prefill-borrow"},
-        "server-coordinated MoE cache borrowing for long prompts, restoring with bounded sync warm + async trickle-fill for decode (default: disabled)",
+        "server-coordinated MoE cache borrowing for long prompts, restoring with bounded sync warm + async trickle-fill for decode (auto-enabled by --moe-cache-mib auto; use --no-prefill-borrow to disable)",
         [](common_params & params) {
-            params.prefill_borrow = true;
+            params.prefill_borrow     = true;
+            params.prefill_borrow_set = true;
             if (!params.vram_elastic_set) {
                 params.vram_elastic = true;
             }
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_PREFILL_BORROW"));
     add_opt(common_arg(
+        {"--no-prefill-borrow"},
+        "disable automatic --prefill-borrow even when --moe-cache-mib auto is set",
+        [](common_params & params) {
+            params.prefill_borrow     = false;
+            params.prefill_borrow_set = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--prefill-borrow-min-tokens"}, "N",
-        string_format("minimum remaining prompt tokens to trigger --prefill-borrow (default: %d)", params.prefill_borrow_min_tokens),
+        "minimum remaining prompt tokens to trigger --prefill-borrow (default: -1 = auto, or >= 512)",
         [](common_params & params, int value) {
-            if (value < 512) {
-                throw std::invalid_argument("--prefill-borrow-min-tokens must be >= 512");
+            if (value != -1 && value < 512) {
+                throw std::invalid_argument("--prefill-borrow-min-tokens must be -1 (auto) or >= 512");
             }
             params.prefill_borrow_min_tokens = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_PREFILL_BORROW_MIN_TOKENS"));
     add_opt(common_arg(
         {"--prefill-borrow-floor-mib"}, "N",
-        string_format("minimum MoE expert cache floor in MiB during --prefill-borrow, segment-aligned (default: %d)", params.prefill_borrow_floor_mib),
+        "minimum MoE expert cache floor in MiB during --prefill-borrow, segment-aligned (default: -1 = auto, or >= 0)",
         [](common_params & params, int value) {
-            if (value < 0) {
-                throw std::invalid_argument("--prefill-borrow-floor-mib must be >= 0");
+            if (value < -1) {
+                throw std::invalid_argument("--prefill-borrow-floor-mib must be -1 (auto) or >= 0");
             }
             params.prefill_borrow_floor_mib = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_PREFILL_BORROW_FLOOR_MIB"));
     add_opt(common_arg(
         {"--prefill-borrow-sync-warm"}, "N",
-        string_format("global max expert slots synchronously re-warmed on borrow restore; remainder async trickle-fills during decode (default: %d, 0 = full)", params.prefill_borrow_sync_warm),
+        "global max expert slots synchronously re-warmed on borrow restore; remainder async trickle-fills during decode (default: -1 = auto, 0 = full)",
         [](common_params & params, int value) {
-            if (value < 0) {
-                throw std::invalid_argument("--prefill-borrow-sync-warm must be >= 0");
+            if (value < -1) {
+                throw std::invalid_argument("--prefill-borrow-sync-warm must be -1 (auto) or >= 0");
             }
             params.prefill_borrow_sync_warm = value;
         }
