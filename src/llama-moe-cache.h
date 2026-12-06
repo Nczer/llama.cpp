@@ -75,6 +75,9 @@ public:
     // for large batches: queue an upload of size bytes at offset of the host experts w to the copy dst of w with direct I/O
     // returns false if direct I/O is not used for w
     bool upload_experts(const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size);
+    // Strided variant for Ashlar blobs: queues unpinned slices via direct I/O; returns false for pinned slices or when direct I/O is off
+    bool upload_experts_strided(const ggml_tensor * w, ggml_tensor * dst, size_t src_offset, size_t dst_offset, size_t size);
+    bool has_direct_io() const;
 
     // issue the queued uploads, so that the reads of all of them are pipelined with their uploads
     void flush_uploads(ggml_backend_t backend);

@@ -3328,6 +3328,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         }
         return 0;
     };
+    const bool has_dio = lctx->moe_cache && lctx->moe_cache->has_direct_io();
     auto emit_pin_safe_slice = [&](size_t s_off, size_t d_off, size_t sz) {
         size_t cur_s = s_off;
         size_t cur_d = d_off;
@@ -3338,7 +3339,11 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             if (b > 0 && b < cur_s + step) {
                 step = b - cur_s;
             }
-            ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + cur_s, cur_d, step);
+            if (b == 0 && has_dio && lctx->moe_cache->upload_experts_strided(src, dst, cur_s, cur_d, step)) {
+                // queued for pipelined direct I/O
+            } else {
+                ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + cur_s, cur_d, step);
+            }
             cur_s += step;
             cur_d += step;
             rem   -= step;
@@ -3361,7 +3366,23 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             const size_t cur_beg = (size_t) cur_e * src_stride;
             const size_t run_end = (size_t) (end_e - 1) * src_stride + width;
             const size_t b = next_pin_bound(cur_beg);
-            if (b == 0 || run_end <= b) {
+            if (b == 0) {
+                // Unpinned tail: use pipelined direct I/O if enabled, else 2D mmap DMA
+                if (has_dio) {
+                    for (int64_t k = cur_e; k < end_e; ++k) {
+                        const size_t s_off = (size_t) k * src_stride;
+                        const size_t d_off = (size_t) k * dst_stride;
+                        if (!lctx->moe_cache->upload_experts_strided(src, dst, s_off, d_off, width)) {
+                            ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + s_off, d_off, width);
+                        }
+                    }
+                } else {
+                    st.copy_2d_fn(backend, dst, (size_t) cur_e * dst_stride, dst_stride,
+                                  src, cur_beg, src_stride, width, (size_t) (end_e - cur_e), false);
+                }
+                break;
+            }
+            if (run_end <= b) {
                 st.copy_2d_fn(backend, dst, (size_t) cur_e * dst_stride, dst_stride,
                               src, cur_beg, src_stride, width, (size_t) (end_e - cur_e), false);
                 break;
@@ -3388,6 +3409,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             const size_t dst_stride = dst->nb[2];
             if (src->ne[2] > 0) {
                 emit_pin_safe_2d(0, src->ne[2], src_stride, dst_stride, dst_stride);
+                if (lctx->moe_cache) {
+                    lctx->moe_cache->flush_uploads(backend);
+                }
             }
             return true;
         }

@@ -1519,16 +1519,29 @@ struct llama_moe_cache::impl {
             // when the unpinned mmap'd experts do not fit in the remaining page cache, read them with direct I/O
             // close to the limit the page cache still serves most of the misses after the first batches, so mmap stays faster in decode
             // LLAMA_MOE_CACHE_DIRECT_IO=0/1 turns it off/on
-            size_t mapped = 0;
+            size_t mapped          = 0;
+            size_t unpinned_mapped = 0;
             for (const layer & l : layers) {
-                for (const ggml_tensor * t : l.experts) {
-                    if (pins.has(t)) {
-                        continue;
+                if (l.ig >= 0 && groups[l.ig].is_blob && !l.experts.empty() && l.experts[0]->data != nullptr && l.total_blob_bytes > 0) {
+                    // Count each Ashlar strided blob layer once (not 3x across gate/up/down) and subtract pinned RAM bytes.
+                    const uint8_t * data = (const uint8_t *) l.experts[0]->data;
+                    for (const auto & m : mappings) {
+                        if (data >= (const uint8_t *) m.addr && data + l.total_blob_bytes <= (const uint8_t *) m.addr + m.size) {
+                            mapped          += l.total_blob_bytes;
+                            unpinned_mapped += l.total_blob_bytes > l.pinned_bytes ? (l.total_blob_bytes - l.pinned_bytes) : 0;
+                            break;
+                        }
                     }
+                    continue;
+                }
+                for (const ggml_tensor * t : l.experts) {
                     const uint8_t * data = (const uint8_t *) t->data;
                     for (const auto & m : mappings) {
                         if (data >= (const uint8_t *) m.addr && data + ggml_nbytes(t) <= (const uint8_t *) m.addr + m.size) {
                             mapped += ggml_nbytes(t);
+                            if (!pins.has(t)) {
+                                unpinned_mapped += ggml_nbytes(t);
+                            }
                             break;
                         }
                     }
@@ -1544,12 +1557,12 @@ struct llama_moe_cache::impl {
                     const size_t deferred = newly_pinned > dropped ? newly_pinned - dropped : 0;
                     mem_avail = mem_after > deferred ? mem_after - deferred : 0;
                 }
-                bool direct_io = mem_after > 0 && (double) mapped > 1.2*(double) mem_avail;
+                bool direct_io = mem_after > 0 && unpinned_mapped > 0 && (double) unpinned_mapped > 1.2*(double) mem_avail;
                 if (env_direct_io != nullptr && *env_direct_io != '\0') {
                     direct_io = atoi(env_direct_io) != 0;
                 }
-                LLAMA_LOG_INFO("%s: %.2f GiB of %smmap'd host experts, %.2f GiB of memory available, direct I/O %s%s\n", __func__,
-                    mapped/1024.0/1024.0/1024.0, pins.empty() ? "" : "unpinned ", mem_avail/1024.0/1024.0/1024.0, direct_io ? "on" : "off",
+                LLAMA_LOG_INFO("%s: %.2f GiB of mmap'd host experts (%.2f GiB unpinned), %.2f GiB of memory available, direct I/O %s%s\n", __func__,
+                    mapped/1024.0/1024.0/1024.0, unpinned_mapped/1024.0/1024.0/1024.0, mem_avail/1024.0/1024.0/1024.0, direct_io ? "on" : "off",
                     env_direct_io != nullptr && *env_direct_io != '\0' ? " (LLAMA_MOE_CACHE_DIRECT_IO)" : "");
                 if (direct_io) {
                     std::vector<ggml_backend_t> cache_backends;
@@ -2155,9 +2168,14 @@ struct llama_moe_cache::impl {
             ggml_backend_t backend, ggml_tensor * bank,
             const layer & l, const uint8_t * host_base,
             size_t src_off, size_t dst_off, size_t total_sz,
-            bool use_copy_stream, bool & did_copy_stream) const {
-        auto emit = [&](size_t s_off, size_t d_off, size_t sz) {
+            bool use_copy_stream, bool & did_copy_stream,
+            std::vector<moe_cache_reader::range> * dio_uploads = nullptr) const {
+        auto emit = [&](size_t s_off, size_t d_off, size_t sz, bool is_pinned) {
             if (sz == 0) {
+                return;
+            }
+            if (!is_pinned && dio_uploads != nullptr && reader != nullptr) {
+                dio_uploads->push_back({ bank, d_off, host_base + s_off, sz });
                 return;
             }
             if (use_copy_stream) {
@@ -2168,7 +2186,7 @@ struct llama_moe_cache::impl {
             }
         };
         if (l.pinned_bytes == 0 || l.pin_chunks.empty()) {
-            emit(src_off, dst_off, total_sz);
+            emit(src_off, dst_off, total_sz, false);
             return;
         }
         size_t cur_s = src_off;
@@ -2176,18 +2194,20 @@ struct llama_moe_cache::impl {
         size_t rem   = total_sz;
         while (rem > 0) {
             size_t step = rem;
+            bool   seg_pinned = false;
             for (const auto & ch : l.pin_chunks) {
                 if (!ch.pinned) {
                     break;
                 }
                 if (ch.end_off > cur_s) {
+                    seg_pinned = true;
                     if (ch.end_off < cur_s + step) {
                         step = ch.end_off - cur_s;
                     }
                     break;
                 }
             }
-            emit(cur_s, cur_d, step);
+            emit(cur_s, cur_d, step, seg_pinned);
             cur_s += step;
             cur_d += step;
             rem   -= step;
@@ -2326,7 +2346,7 @@ struct llama_moe_cache::impl {
                     (size_t) fills[i].expert * g.blob_bytes,
                     (size_t) fills[i].slot * g.blob_bytes,
                     n * g.blob_bytes,
-                    use_copy_stream, did_copy_stream);
+                    use_copy_stream, did_copy_stream, &uploads);
                 bytes += n * g.blob_bytes;
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                     for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
@@ -3399,6 +3419,32 @@ bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, s
     }
     pimpl->uploads.push_back({ dst, offset, (const uint8_t *) w->data + offset, size });
     return true;
+}
+
+bool llama_moe_cache::upload_experts_strided(const ggml_tensor * w, ggml_tensor * dst, size_t src_offset, size_t dst_offset, size_t size) {
+    if (!pimpl->reader || !w || !w->data || size == 0) {
+        return false;
+    }
+    const auto it = pimpl->bindings.find(w);
+    if (it != pimpl->bindings.end()) {
+        const auto & l = pimpl->layers[it->second.il];
+        if (l.pinned_bytes > 0 && !l.experts.empty() && l.experts[0]->data != nullptr) {
+            const uint8_t * base = (const uint8_t *) l.experts[0]->data;
+            const uint8_t * cur  = (const uint8_t *) w->data;
+            if (cur >= base) {
+                const size_t blob_off = (size_t) (cur - base) + src_offset;
+                if (blob_off < l.pinned_bytes) {
+                    return false; // pinned in host RAM: keep zero-copy pinned DMA
+                }
+            }
+        }
+    }
+    pimpl->uploads.push_back({ dst, dst_offset, (const uint8_t *) w->data + src_offset, size });
+    return true;
+}
+
+bool llama_moe_cache::has_direct_io() const {
+    return pimpl->reader != nullptr;
 }
 
 void llama_moe_cache::flush_uploads(ggml_backend_t backend) {
