@@ -41,9 +41,11 @@
   - Accounts for built-in MTP KV/indexer, compute buffer (`spec-draft-n-ubatch`), and `h_nextn` (`n_batch`) during `moe-cache-mib = auto` startup reserve, logging measured `[spec-mtp]` VRAM and warnings when oversized.
   - `--mtp-window N` / `--spec-draft-n-ctx N`: Caps built-in MTP KV + indexer cache to an SWA sliding window (`LLAMA_SWA_TYPE_STANDARD`, 0 KLD).
 
-### E. Adaptive Speculative Decoding, Bounded Short N-Gram Replay & Periodic Checkpoints
+### E. Adaptive Speculative Decoding, Bounded Short N-Gram Replay, Periodic Checkpoints & Unified KV (`-kvu`) Reuse
 - **Files:** `common/speculative.cpp`, `common/arg.cpp`, `common/common.h`, `tools/server/server-context.cpp`
-- **What it adds:** `--spec-adaptive`, `--spec-adaptive-min-rate F`, `--checkpoint-interval N`, and `need_n_rs_seq()` support for short `ngram-simple`/`ngram-mod` drafts (`<= 16` tokens) so suffix speculation reuses `rs_replay` instead of triggering full GDN checkpoints.
+- **What it adds:**
+  - `--spec-adaptive`, `--spec-adaptive-min-rate F`, `--checkpoint-interval N`, and `need_n_rs_seq()` support for short `ngram-simple`/`ngram-mod` drafts (`<= 16` tokens) so suffix speculation reuses `rs_replay` instead of triggering full GDN checkpoints.
+  - **Unified KV (`-kvu`) LRU save-before-purge & cross-slot zero-copy prefix sharing:** `try_clear_idle_slots()` picks the LRU idle slot and saves it to RAM `prompt_cache` before clearing (and `update_prompt_cache()` evicts idle LRU slots one-by-one to retry `prompt_load()` when `--no-cache-idle-slots` is set). `try_share_prefix_from_other_slot()` lets staggered concurrent `-kvu` requests zero-copy share a live slot's matching prefix via `seq_cp` (checkpoint-restoring recurrent/GDN + MTP speculative state on hybrid models like Qwen4) instead of re-prefilling and duplicating attention KV cells.
 
 ### F. On-Demand Multimodal Projector (`--mmproj-on-demand`)
 - **Files:** `common/arg.cpp`, `common/common.h`, `tools/server/server-context.cpp`, `tools/server/server-task.h`, `tools/server/server-task.cpp`

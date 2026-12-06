@@ -2230,14 +2230,25 @@ private:
             slot.prompt_clear();
 
             // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
-            // the cache entry is kept on failure, so free those slots and retry once
-            if (params_base.kv_unified && params_base.cache_idle_slots) {
-                cache_idle_slots(slot.id);
+            // the cache entry is kept on failure, so free those slots and retry
+            if (params_base.kv_unified) {
+                if (params_base.cache_idle_slots) {
+                    cache_idle_slots(slot.id);
 
-                SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
+                    SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
 
-                if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
-                    slot.prompt_clear();
+                    if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+                        slot.prompt_clear();
+                    }
+                } else {
+                    while (try_clear_idle_slots(slot.id)) {
+                        SLT_INF(slot, "%s", "retrying prompt restore after saving/clearing idle LRU slot\n");
+
+                        if (slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+                            break;
+                        }
+                        slot.prompt_clear();
+                    }
                 }
             }
         }
@@ -2248,35 +2259,166 @@ private:
     }
 
     // return true if at least one slot has been cleared
-    // TODO: improve logic
-    //       - smarter decision which slot to clear (LRU or longest prompt?)
-    //       - move slot to level 2 cache instead of removing?
-    //       - instead of purging, try to store and resume later?
-    bool try_clear_idle_slots() {
-        bool res = false;
-
+    bool try_clear_idle_slots(int32_t id_slot_keep = -1) {
         if (!params_base.kv_unified) {
-            return res;
+            return false;
         }
 
+        // pick the least-recently-used idle slot that still holds KV tokens
+        server_slot * victim = nullptr;
         for (auto & slot : slots) {
-            if (slot.is_processing()) {
+            if (slot.id == id_slot_keep || slot.is_processing() || slot.prompt.n_tokens() == 0) {
                 continue;
             }
 
-            if (slot.prompt.n_tokens() > 0) {
-                SRV_WRN("purging slot %d with %zu tokens\n", slot.id, slot.prompt.tokens.size());
-
-                slot.prompt_clear();
-
-                res = true;
-
-                // clear slots one by one
-                break;
+            if (victim == nullptr || slot.t_last_used < victim->t_last_used) {
+                victim = &slot;
             }
         }
 
-        return res;
+        if (victim == nullptr) {
+            return false;
+        }
+
+        if (prompt_cache && params_base.cache_ram_mib != 0) {
+            SRV_INF("saving idle LRU slot %d (%zu tokens) to prompt cache before clearing unified KV\n",
+                    victim->id, victim->prompt.tokens.size());
+            if (victim->prompt_save(*prompt_cache)) {
+                prompt_cache->update();
+            }
+        } else {
+            SRV_WRN("purging idle LRU slot %d with %zu tokens\n",
+                    victim->id, victim->prompt.tokens.size());
+        }
+
+        victim->prompt_clear();
+
+        return true;
+    }
+
+    // in unified KV mode, reuse a longer common prefix already live in another slot via zero-copy seq_cp
+    // (avoids both duplicate attention KV cells and redundant prefill for staggered requests sharing a prefix)
+    bool try_share_prefix_from_other_slot(server_slot & slot, const server_tokens & input_tokens) {
+        if (!params_base.kv_unified || slots.size() < 2 || !slot.task) {
+            return false;
+        }
+        if (slot.task->is_parent() || slot.task->n_tokens_shared > 0 ||
+            slot.alora_invocation_start > 0 || slot.task->params.n_cache_reuse > 0 ||
+            slot.task->type != SERVER_TASK_TYPE_COMPLETION || input_tokens.has_mtmd) {
+            return false;
+        }
+
+        const bool is_hybrid_or_recr = llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt);
+
+        int32_t self_n_past = 0;
+        {
+            const int32_t self_common = slot.prompt.tokens.get_common_prefix(input_tokens);
+            if (self_common > 0 && self_common <= slot.prompt.n_tokens()) {
+                const auto self_pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+                if (self_pos_min != -1) {
+                    const bool self_has_new = self_common < slot.task->n_tokens();
+                    self_n_past = slot.prompt.get_reuse(self_common, self_has_new, n_swa_reuse, self_pos_min).n_past;
+                }
+            }
+        }
+
+        const int32_t min_share_tokens = 64;
+        const server_slot * best_other = nullptr;
+        server_prompt_reuse best_reuse = {};
+
+        for (const auto & other : slots) {
+            if (other.id == slot.id || other.state == SLOT_STATE_WAIT_OTHER ||
+                other.prompt.n_tokens() < min_share_tokens || other.prompt.tokens.has_mtmd) {
+                continue;
+            }
+            if (!are_lora_equal(other.prompt.lora, slot.lora)) {
+                continue;
+            }
+
+            const int32_t common = other.prompt.tokens.get_common_prefix(input_tokens);
+            if (common < min_share_tokens || common <= self_n_past || common <= best_reuse.n_past) {
+                continue;
+            }
+
+            const auto other_pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), other.id);
+            const auto other_pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), other.id);
+            if (other_pos_min == -1 || other_pos_max < 0) {
+                continue;
+            }
+
+            // only share tokens already decoded into ctx_tgt, and leave at least 1 token for logits
+            const int32_t other_decoded = (int32_t) other.prompt.tokens.size_up_to_pos(other_pos_max + 1);
+            const int32_t max_share = std::min({ common, other_decoded, slot.task->n_tokens() - 1 });
+            if (max_share < min_share_tokens || max_share <= self_n_past || max_share <= best_reuse.n_past) {
+                continue;
+            }
+
+            // on hybrid/recurrent models, query checkpoints even when other is currently positioned right at max_share
+            // so slot.id gets its own recurrent state via load_tgt() without sharing other.id's live recurrent tail
+            const llama_pos query_pos_min = is_hybrid_or_recr ? (other_pos_max + 2) : other_pos_min;
+            auto reuse = other.prompt.get_reuse(max_share, /*has_new_tokens=*/true, n_swa_reuse, query_pos_min);
+            if (reuse.n_past < min_share_tokens || reuse.n_past <= self_n_past || reuse.n_past <= best_reuse.n_past) {
+                continue;
+            }
+            if (reuse.pos_next <= 0 || other_pos_max < reuse.pos_next - 1) {
+                continue;
+            }
+
+            if (is_hybrid_or_recr && !reuse.ckpt) {
+                continue;
+            }
+
+            if (ctx_dft != nullptr) {
+                const auto dft_pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_dft), other.id);
+                const auto dft_pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), other.id);
+                if (dft_pos_min == -1 || dft_pos_max < reuse.pos_next - 2) {
+                    continue;
+                }
+                if (!reuse.ckpt && (dft_pos_min != 0 || other_decoded != reuse.n_past)) {
+                    continue;
+                }
+            }
+
+            best_other = &other;
+            best_reuse = reuse;
+        }
+
+        if (best_other == nullptr) {
+            return false;
+        }
+
+        if (slot.prompt.n_tokens() > 0 && prompt_cache && params_base.cache_ram_mib != 0) {
+            if (slot.prompt_save(*prompt_cache)) {
+                prompt_cache->update();
+            }
+        }
+
+        slot.mem.seq_rm(slot.id, -1, -1);
+        slot.mem.seq_cp(best_other->id, slot.id, -1, -1);
+
+        if (best_reuse.ckpt) {
+            const auto & cur = *best_reuse.ckpt;
+            if (!cur.load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
+                !cur.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+                SLT_WRN(slot, "failed to restore shared checkpoint from slot %d, falling back\n", best_other->id);
+                slot.mem.seq_rm(slot.id, -1, -1);
+                return false;
+            }
+            common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
+        } else if (spec != nullptr) {
+            std::vector<uint8_t> spec_state;
+            common_speculative_get_state(spec.get(), best_other->id, spec_state);
+            common_speculative_set_state(spec.get(), slot.id, spec_state);
+        }
+
+        slot.mem.seq_rm(slot.id, best_reuse.pos_next, -1);
+        slot.prompt = best_other->prompt.clone();
+        slot.prompt.tokens.keep_first(best_reuse.n_past);
+
+        SLT_INF(slot, "sharing %d cached prefix tokens from slot %d via unified KV seq_cp (pos [0, %d), ckpt=%s)\n",
+                best_reuse.n_past, best_other->id, best_reuse.pos_next, best_reuse.ckpt ? "yes" : "no");
+
+        return true;
     }
 
     std::vector<common_adapter_lora_info> construct_lora_list(const std::map<int, float> & config) const {
@@ -4881,6 +5023,9 @@ private:
                             }
 
                             if (slot.task->params.cache_prompt && !slot.task->is_stateless()) {
+                                // in unified KV mode, check if another live slot already holds a longer reusable prefix
+                                try_share_prefix_from_other_slot(slot, input_tokens);
+
                                 // reuse any previously computed tokens that are common with the new prompt
                                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
 
