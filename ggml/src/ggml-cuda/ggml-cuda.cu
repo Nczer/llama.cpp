@@ -1000,6 +1000,105 @@ static std::mutex ggml_cuda_lock;
 static std::condition_variable ggml_cuda_lock_cv;
 static std::atomic<int> ggml_cuda_lock_counter;
 
+struct ashlar_stage_pool {
+    struct job {
+        uint8_t *       dst;
+        const uint8_t * src;
+        size_t          src_pitch;
+        size_t          width;
+        size_t          n_rows;
+        int             n_threads;
+    };
+
+    std::mutex              mtx;
+    std::condition_variable cv_work;
+    std::condition_variable cv_done;
+    std::vector<std::thread> workers;
+    job                     cur = {};
+    uint64_t                gen = 0;
+    int                     done_cnt = 0;
+    bool                    stop = false;
+
+    explicit ashlar_stage_pool(int n_helpers) {
+        workers.reserve(n_helpers);
+        for (int wi = 0; wi < n_helpers; ++wi) {
+            workers.emplace_back([this, tid = wi + 1]() {
+                uint64_t my_gen = 0;
+                for (;;) {
+                    job j;
+                    {
+                        std::unique_lock<std::mutex> lk(mtx);
+                        cv_work.wait(lk, [&]() { return stop || gen != my_gen; });
+                        if (stop) {
+                            return;
+                        }
+                        my_gen = gen;
+                        j = cur;
+                    }
+                    run_slice(j, tid);
+                    {
+                        std::lock_guard<std::mutex> lk(mtx);
+                        if (++done_cnt == (int) workers.size()) {
+                            cv_done.notify_one();
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    ~ashlar_stage_pool() {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            stop = true;
+        }
+        cv_work.notify_all();
+        for (auto & t : workers) {
+            if (t.joinable()) {
+                t.join();
+            }
+        }
+    }
+
+    static void run_slice(const job & j, int tid) {
+        if (tid >= j.n_threads) {
+            return;
+        }
+        if (j.src_pitch == j.width) {
+            const size_t total = j.n_rows * j.width;
+            const size_t chunk = ((total + j.n_threads - 1) / j.n_threads + 4095) & ~size_t(4095);
+            const size_t off   = std::min(total, (size_t) tid * chunk);
+            const size_t end   = std::min(total, off + chunk);
+            if (end > off) {
+                memcpy(j.dst + off, j.src + off, end - off);
+            }
+        } else {
+            const size_t r0 = (j.n_rows * (size_t) tid) / (size_t) j.n_threads;
+            const size_t r1 = (j.n_rows * (size_t) (tid + 1)) / (size_t) j.n_threads;
+            for (size_t r = r0; r < r1; ++r) {
+                memcpy(j.dst + r * j.width, j.src + r * j.src_pitch, j.width);
+            }
+        }
+    }
+
+    void copy_2d(uint8_t * dst, const uint8_t * src, size_t src_pitch, size_t width, size_t n_rows) {
+        const int n_threads = (int) workers.size() + 1;
+        job j{ dst, src, src_pitch, width, n_rows, n_threads };
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            cur = j;
+            done_cnt = 0;
+            gen++;
+        }
+        cv_work.notify_all();
+        run_slice(j, 0);
+        {
+            std::unique_lock<std::mutex> lk(mtx);
+            cv_done.wait(lk, [&]() { return done_cnt == (int) workers.size(); });
+        }
+    }
+};
+
 struct ashlar_cuda_extra_state {
     static constexpr int    FIFO_CAP    = 8;
     static constexpr int    STAGE_SLOTS = 16;
@@ -1013,8 +1112,10 @@ struct ashlar_cuda_extra_state {
     cudaEvent_t stage_ev[STAGE_SLOTS]     = {};
     bool        stage_in_use[STAGE_SLOTS] = {};
     int         stage_cursor              = 0;
+    std::unique_ptr<ashlar_stage_pool> stage_pool;
 
     void destroy() {
+        stage_pool.reset();
         for (int i = 0; i < FIFO_CAP; ++i) {
             if (fifo_ev[i] != nullptr) {
                 CUDA_CHECK(cudaEventDestroy(fifo_ev[i]));
@@ -5146,10 +5247,44 @@ static void ggml_backend_cuda_ashlar_stage_2d_async(
 
     const size_t max_rows_per_slot = ashlar_cuda_extra_state::STAGE_BYTES / width;
     auto & ex = ashlar_get_extra(cuda_ctx);
+    static const int stage_threads = []() -> int {
+        if (const char * env = std::getenv("LLAMA_ASHLAR_STAGE_THREADS"); env != nullptr && *env != '\0') {
+            return std::max(1, std::min(8, std::atoi(env)));
+        }
+        return 4;
+    }();
     size_t row = 0;
     while (row < count) {
         const size_t n_rows = std::min(count - row, max_rows_per_slot);
-        const int si = ex.stage_cursor % ashlar_cuda_extra_state::STAGE_SLOTS;
+
+        // Prefer an already-allocated free/completed slot, else an unallocated slot, else wait on cursor
+        int si = -1;
+        int first_unalloc = -1;
+        for (int probe = 0; probe < ashlar_cuda_extra_state::STAGE_SLOTS; ++probe) {
+            const int cand = (ex.stage_cursor + probe) % ashlar_cuda_extra_state::STAGE_SLOTS;
+            if (ex.stage_buf[cand] == nullptr) {
+                if (first_unalloc < 0) {
+                    first_unalloc = cand;
+                }
+                continue;
+            }
+            if (!ex.stage_in_use[cand]) {
+                si = cand;
+                break;
+            }
+            const cudaError_t q = cudaEventQuery(ex.stage_ev[cand]);
+            if (q == cudaSuccess) {
+                ex.stage_in_use[cand] = false;
+                si = cand;
+                break;
+            }
+            if (q != cudaErrorNotReady) {
+                CUDA_CHECK(q);
+            }
+        }
+        if (si < 0) {
+            si = first_unalloc >= 0 ? first_unalloc : (ex.stage_cursor % ashlar_cuda_extra_state::STAGE_SLOTS);
+        }
         ex.stage_cursor = (si + 1) % ashlar_cuda_extra_state::STAGE_SLOTS;
 
         if (ex.stage_buf[si] == nullptr) {
@@ -5176,8 +5311,14 @@ static void ggml_backend_cuda_ashlar_stage_2d_async(
 
         uint8_t * sbuf = ex.stage_buf[si];
         const uint8_t * hsrc = (const uint8_t *) src->data + src_off + row * src_pitch;
-        if (src_pitch == width) {
-            memcpy(sbuf, hsrc, n_rows * width);
+        const size_t copy_bytes = n_rows * width;
+        if (stage_threads > 1 && copy_bytes >= 4ULL * 1024ULL * 1024ULL && (src_pitch == width || n_rows >= (size_t) stage_threads)) {
+            if (!ex.stage_pool) {
+                ex.stage_pool = std::make_unique<ashlar_stage_pool>(stage_threads - 1);
+            }
+            ex.stage_pool->copy_2d(sbuf, hsrc, src_pitch, width, n_rows);
+        } else if (src_pitch == width) {
+            memcpy(sbuf, hsrc, copy_bytes);
         } else {
             for (size_t r = 0; r < n_rows; ++r) {
                 memcpy(sbuf + r * width, hsrc + r * src_pitch, width);

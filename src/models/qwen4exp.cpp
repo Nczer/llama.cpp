@@ -1537,14 +1537,21 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
             hist, hc_dim, il);
 
     ggml_tensor * w = model.layers[il].ple_conv1d;
+    if (w->type != GGML_TYPE_F32) {
+        w = ggml_cast(ctx0, w, GGML_TYPE_F32);
+    }
 
-    ggml_tensor * padded2 = ggml_reshape_3d(ctx0, padded, padded->ne[0], 1, hc_dim * n_seqs);
-    ggml_tensor * kshape = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, kern, 1);
-    ggml_tensor * im = ggml_im2col(ctx0, kshape, padded2, 1, 0, 0, 0, dil, 0, false, GGML_TYPE_F32);
-    ggml_tensor * x = ggml_reshape_4d(ctx0, im, kern, n_seq_tokens, hc_dim, n_seqs);
-    ggml_tensor * y = ggml_mul_mat(ctx0, w, x);
-    y = ggml_cont(ctx0, ggml_permute(ctx0, y, 2, 1, 0, 3));
-    ggml_tensor * conv_out = ggml_reshape_3d(ctx0, y, hc_dim, n_seq_tokens, n_seqs);
+    // Sum kern contiguous time-shifted slices instead of materializing an O(kern * hc_dim * n_tokens) im2col buffer.
+    ggml_tensor * padded_t = ggml_cont(ctx0, ggml_transpose(ctx0, padded)); // [hc_dim, hist + n_seq_tokens, n_seqs]
+    ggml_tensor * w_t      = ggml_cont(ctx0, ggml_transpose(ctx0, ggml_reshape_2d(ctx0, w, kern, hc_dim))); // [hc_dim, kern]
+    ggml_tensor * conv_out = nullptr;
+    for (int64_t k = 0; k < kern; ++k) {
+        ggml_tensor * slice = ggml_view_3d(ctx0, padded_t, hc_dim, n_seq_tokens, n_seqs,
+                padded_t->nb[1], padded_t->nb[2], (size_t) (k * dil) * padded_t->nb[1]);
+        ggml_tensor * wk = ggml_view_2d(ctx0, w_t, hc_dim, 1, w_t->nb[1], (size_t) k * w_t->nb[1]);
+        ggml_tensor * prod = ggml_mul(ctx0, slice, wk);
+        conv_out = conv_out ? ggml_add(ctx0, conv_out, prod) : prod;
+    }
 
     conv_out = ggml_silu(ctx0, conv_out);
     conv_out = ggml_reshape_3d(ctx0, conv_out, n_embd, hc, n_tokens);

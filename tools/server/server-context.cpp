@@ -1600,7 +1600,9 @@ private:
             return;
         }
         t_last_pin_rebalance_ms = now_ms;
-        llama_moe_cache_rebalance_host_pins(ctx_tgt, 6144);
+        // Startup pinning reserves 6 GiB headroom; trigger runtime shrink only below 4.5 GiB
+        // so normal staging/runtime buffers (~256-512 MiB) don't spuriously unpin + MADV_DONTNEED blobs.
+        llama_moe_cache_rebalance_host_pins(ctx_tgt, 4608);
     }
 
     void destroy() {
