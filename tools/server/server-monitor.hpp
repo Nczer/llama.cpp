@@ -560,30 +560,30 @@ static constexpr const char * SERVER_MONITOR_HTML = R"HTML(<!doctype html>
   --lm-font: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --lm-mono: ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
 
-  /* Light (llama.cpp native pure neutral) */
-  --bg: #fafafa;
+  /* Light (Mountain Fuji derived light neutral) */
+  --bg: #f4f4f4;
   --surface: #ffffff;
-  --surface-2: #f2f2f2;
-  --raised: #e5e5e5;
-  --line: #e0e0e0;
-  --line-soft: #eeeeee;
-  --fg: #171717;
-  --fg-2: #525252;
-  --fg-3: #737373;
-  --accent: #d95a22;
-  --accent-line: rgba(217, 90, 34, .42);
-  --accent-tint: rgba(217, 90, 34, .11);
-  --info: #3b6ea5;
-  --info-tint: rgba(59, 110, 165, .11);
-  --ok: #3f8a4c;
-  --ok-tint: rgba(63, 138, 76, .11);
-  --warn: #b38018;
-  --warn-tint: rgba(179, 128, 24, .13);
-  --err: #c93b3b;
-  --err-tint: rgba(201, 59, 59, .11);
-  --t-vram: #383838;
-  --t-ram: #9e9e9e;
-  --t-miss: #d95a22;
+  --surface-2: #ececec;
+  --raised: #dcdcdc;
+  --line: #d4d4d4;
+  --line-soft: #e6e6e6;
+  --fg: #191919;
+  --fg-2: #4c4c4c;
+  --fg-3: #767676;
+  --accent: #4d6b6a;
+  --accent-line: rgba(77, 107, 106, .45);
+  --accent-tint: rgba(77, 107, 106, .12);
+  --info: #4d5f74;
+  --info-tint: rgba(77, 95, 116, .12);
+  --ok: #4b6e4c;
+  --ok-tint: rgba(75, 110, 76, .12);
+  --warn: #8a6c3e;
+  --warn-tint: rgba(138, 108, 62, .14);
+  --err: #825254;
+  --err-tint: rgba(130, 82, 84, .13);
+  --t-vram: #4d6b6a;
+  --t-ram: #a8a8a8;
+  --t-miss: #b8733e;
   --gut: 32px;
   --head: 54px;
   --foot: 32px;
@@ -591,30 +591,31 @@ static constexpr const char * SERVER_MONITOR_HTML = R"HTML(<!doctype html>
 }
 
 [data-theme="dark"] {
-  /* Dark (llama.cpp native neutral-925 / 900 / 800 — zero blue cast) */
-  --bg: #111111;
-  --surface: #171717;
-  --surface-2: #212121;
-  --raised: #2e2e2e;
-  --line: rgba(255, 255, 255, .11);
-  --line-soft: rgba(255, 255, 255, .06);
-  --fg: #f5f5f5;
-  --fg-2: #b4b4b4;
-  --fg-3: #858585;
-  --accent: #f27138;
-  --accent-line: rgba(242, 113, 56, .45);
-  --accent-tint: rgba(242, 113, 56, .14);
-  --info: #6aa0e6;
-  --info-tint: rgba(106, 160, 230, .14);
-  --ok: #6cc97c;
-  --ok-tint: rgba(108, 201, 124, .14);
-  --warn: #e8c15a;
-  --warn-tint: rgba(232, 193, 90, .15);
-  --err: #e56363;
-  --err-tint: rgba(229, 99, 99, .15);
-  --t-vram: #c8c8c8;
-  --t-ram: #646464;
-  --t-miss: #ff7a3d;
+  /* Dark (Mountain Fuji: yoru #0f0f0f / kesseki #191919 / iwa #262626 / tetsu #393939,
+     mizu #8aacab, take #8aac8b, shinkai #8a98ac, aki #c6a679, kaen #ac8a8c) */
+  --bg: #0f0f0f;
+  --surface: #191919;
+  --surface-2: #262626;
+  --raised: #393939;
+  --line: #393939;
+  --line-soft: #262626;
+  --fg: #e7e7e7;
+  --fg-2: #bfbfbf;
+  --fg-3: #8c8c8c;
+  --accent: #8aacab;
+  --accent-line: rgba(138, 172, 171, .48);
+  --accent-tint: rgba(138, 172, 171, .14);
+  --info: #8a98ac;
+  --info-tint: rgba(138, 152, 172, .15);
+  --ok: #8aac8b;
+  --ok-tint: rgba(138, 172, 139, .15);
+  --warn: #c6a679;
+  --warn-tint: rgba(198, 166, 121, .16);
+  --err: #ac8a8c;
+  --err-tint: rgba(172, 138, 140, .18);
+  --t-vram: #8aacab;
+  --t-ram: #595959;
+  --t-miss: #c6a679;
   color-scheme: dark;
 }
 
@@ -881,6 +882,20 @@ main {
 .slot-strip-hd { display: flex; justify-content: space-between; font: 400 11px/1 var(--lm-mono); color: var(--fg-3); }
 .slot-strip-ch { position: relative; height: 34px; }
 .slot-strip-ch svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+
+/* KV & RAM Prompt Cache Strip */
+.kv-panel {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 32px;
+  padding: 16px 0; border-top: 1px solid var(--line-soft); border-bottom: 1px solid var(--line-soft);
+}
+.kv-blk { display: flex; flex-direction: column; gap: 7px; min-width: 0; }
+.kv-states { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 2px; }
+.kv-chip {
+  padding: 2px 7px; border-radius: 5px; background: var(--surface);
+  border: 1px solid var(--line-soft); font: 400 11px/1.3 var(--lm-mono); color: var(--fg-2);
+}
+.kv-chip b { color: var(--fg); font-weight: 500; }
+@media (max-width: 960px) { .kv-panel { grid-template-columns: minmax(0, 1fr); gap: 16px; } }
 
 /* ---------- Clean Borderless Table (Basalt style) ---------- */
 .sec-hd {
@@ -1217,9 +1232,10 @@ main {
     <span class="small mono muted" id="mm-chip"></span>
   </nav>
 
-  <!-- Tab 1: Per-Slot Cards + Recent Requests -->
+  <!-- Tab 1: Per-Slot Cards + KV & Prompt Cache + Recent Requests -->
   <section class="tab-panel is-active" id="panel-slots">
     <div class="scards" id="slot-cards"></div>
+    <div class="kv-panel" id="kv-panel"></div>
     <div>
       <div class="sec-hd">
         <h3>Recent requests</h3>
@@ -1599,6 +1615,11 @@ function renderSlots(d) {
       return `<line x1="${x.toFixed(1)}" y1="34" x2="${x.toFixed(1)}" y2="${(34 - h).toFixed(1)}" stroke="var(--fg-3)" stroke-width="1.2" opacity=".45"/>`;
     }).join('');
 
+    const ckCnt = s.checkpoints_count || 0;
+    const ckBytes = s.checkpoints_bytes || 0;
+    const ckPos = Array.isArray(s.checkpoints_pos) ? s.checkpoints_pos : [];
+    const ckTitle = ckPos.length ? `Checkpoint positions: ${ckPos.map((p) => fmt(p)).join(', ')}` : 'No checkpoints yet';
+
     return `<article class="scard${isBusy ? '' : ' idle'}">
       <div class="scard-hd">
         <b>Slot ${s.id}</b>
@@ -1626,7 +1647,7 @@ function renderSlots(d) {
           <dl class="kv-sm">
             <div><dt>Cached</dt><dd><b>${fmt(cached)}</b></dd></div>
             <div><dt>New / Gen</dt><dd>${fmt(read)} / ${fmt(gen)}</dd></div>
-            <div><dt>Window</dt><dd>${maxCtx ? ctxfmt(maxCtx) : '&ndash;'}</dd></div>
+            <div title="${esc(ckTitle)}"><dt>Checkpoints</dt><dd><b>${ckCnt}</b>${ckBytes > 0 ? ` (${mb(ckBytes, 0)} MiB)` : ''}</dd></div>
           </dl>
         </div>
         <div class="scard-sec">
@@ -1650,6 +1671,66 @@ function renderSlots(d) {
       </div>
     </article>`;
   }).join('');
+
+  // Render KV & RAM Prompt Cache summary panel
+  const kv = d.kv_cache || null;
+  const kvEl = $('kv-panel');
+  if (!kv) {
+    kvEl.hidden = true;
+    return;
+  }
+  kvEl.hidden = false;
+  const poolUsed = kv.pool_cells_used || 0;
+  const poolTot  = kv.pool_cells_total || 0;
+  const poolPct  = poolTot > 0 ? Math.min(100, (100 * poolUsed) / poolTot) : 0;
+
+  const ramLim   = kv.ram_limit_mib != null ? kv.ram_limit_mib : 0;
+  const ramBytes = kv.ram_bytes || 0;
+  const ramMib   = ramBytes / (1024 * 1024);
+  const ramPct   = ramLim > 0 ? Math.min(100, (100 * ramMib) / ramLim) : (ramBytes > 0 ? 100 : 0);
+  const ramCapTxt = ramLim < 0 ? 'unlimited' : (ramLim === 0 ? 'off' : `${fmt(ramLim)} MiB cap`);
+
+  const liveCk = kv.live_ckpt_count || 0;
+  const liveCkMib = (kv.live_ckpt_bytes || 0) / (1024 * 1024);
+  const totKvRamMib = (kv.total_kv_ram_bytes || 0) / (1024 * 1024);
+  const states = Array.isArray(kv.states) ? kv.states : [];
+
+  kvEl.innerHTML = `
+    <div class="kv-blk">
+      <div class="sec-hd" style="margin:0">
+        <h3>KV Pool ${kv.unified ? '(-kvu)' : ''}</h3>
+        <span>${fmt(poolUsed)} / ${poolTot ? ctxfmt(poolTot) : '–'} (${poolPct.toFixed(1)}%)</span>
+      </div>
+      <div class="sbar" style="height:7px"><i style="width:${poolPct.toFixed(2)}%;background:var(--accent)"></i></div>
+      <dl class="kv-sm">
+        <div><dt>Mode</dt><dd>${kv.unified ? 'Unified' : 'Per-slot'}${kv.cache_idle_slots ? ' · cache-idle-slots' : ''}</dd></div>
+        <div><dt>Total KV+Ckpt RAM</dt><dd><b>${totKvRamMib >= 1024 ? (totKvRamMib / 1024).toFixed(2) + ' GiB' : fmt(totKvRamMib, 1) + ' MiB'}</b></dd></div>
+      </dl>
+    </div>
+    <div class="kv-blk">
+      <div class="sec-hd" style="margin:0">
+        <h3>RAM Prompt Cache</h3>
+        <span>${fmt(ramMib, 1)} MiB · ${ramCapTxt}</span>
+      </div>
+      <div class="sbar" style="height:7px"><i style="width:${ramPct.toFixed(2)}%;background:var(--ok)"></i></div>
+      <dl class="kv-sm">
+        <div><dt>Saved states</dt><dd><b>${fmt(kv.ram_states || 0)}</b> (${fmt(kv.ram_tokens || 0)} tok)</dd></div>
+      </dl>
+      ${states.length ? `<div class="kv-states">${states.slice(0, 6).map((st, idx) =>
+        `<span class="kv-chip" title="KV ${mb(st.data_bytes || 0, 1)} MiB + Ckpts ${mb(st.ckpt_bytes || 0, 1)} MiB">#${idx + 1} <b>${ctxfmt(st.tokens) || fmt(st.tokens)}</b> · ${st.checkpoints} ckpt · ${mb(st.bytes || 0, 0)} MiB</span>`
+      ).join('')}</div>` : ''}
+    </div>
+    <div class="kv-blk">
+      <div class="sec-hd" style="margin:0">
+        <h3>Context Checkpoints</h3>
+        <span>max ${fmt(kv.ckpt_max || 0)} · step ${ctxfmt(kv.ckpt_min_step || 0) || fmt(kv.ckpt_min_step || 0)}</span>
+      </div>
+      <dl class="kv-sm">
+        <div><dt>Live slot checkpoints</dt><dd><b>${fmt(liveCk)}</b> (${fmt(liveCkMib, 1)} MiB RAM)</dd></div>
+        <div><dt>Prompt-cache checkpoints</dt><dd><b>${fmt(kv.ram_ckpt_count || 0)}</b> unique in RAM</dd></div>
+        <div><dt>Coverage</dt><dd>${kv.ckpt_max && kv.ckpt_min_step ? ctxfmt(kv.ckpt_max * kv.ckpt_min_step) : '–'}</dd></div>
+      </dl>
+    </div>`;
 }
 
 // ---------- Hardware Diagnostics Tab (NVML GPUs + RAM Breakdown + CPU + Disk) ----------
@@ -1767,8 +1848,9 @@ function renderHardware(d) {
       `<i style="width:${pP.toFixed(2)}%;background:var(--accent)" title="llama-server RSS: ${gb(rProc)} GB"></i>` +
       `<i style="width:${pO.toFixed(2)}%;background:var(--info)" title="Other processes: ${gb(rOther)} GB"></i>` +
       `<i style="width:${pC.toFixed(2)}%;background:var(--ok)" title="OS Page Cache: ${gb(rCache)} GB"></i>`;
+    const kvRamB = (d.kv_cache && d.kv_cache.total_kv_ram_bytes) || 0;
     $('hw-ram-leg').innerHTML =
-      `<span><i style="--c:var(--accent)"></i>Server RSS <b>${gb(rProc)} GB</b></span>` +
+      `<span><i style="--c:var(--accent)"></i>Server RSS <b>${gb(rProc)} GB</b>${kvRamB > 0 ? ` (KV+ckpt ${mb(kvRamB, 0)} MiB)` : ''}</span>` +
       `<span><i style="--c:var(--info)"></i>Other <b>${gb(rOther)} GB</b></span>` +
       `<span><i style="--c:var(--ok)"></i>Page cache <b>${gb(rCache)} GB</b></span>` +
       `<span><i style="--c:var(--surface-2)"></i>Free <b>${gb(rFree)} GB</b></span>` +
@@ -2252,6 +2334,66 @@ function renderToolsPane(req) {
       </table></div>` : '<div class="muted small" style="padding:10px 12px">No parameters</div>'}
     </div>`;
   }).join('');
+
+  // Render KV & RAM Prompt Cache summary panel
+  const kv = d.kv_cache || null;
+  const kvEl = $('kv-panel');
+  if (!kv) {
+    kvEl.hidden = true;
+    return;
+  }
+  kvEl.hidden = false;
+  const poolUsed = kv.pool_cells_used || 0;
+  const poolTot  = kv.pool_cells_total || 0;
+  const poolPct  = poolTot > 0 ? Math.min(100, (100 * poolUsed) / poolTot) : 0;
+
+  const ramLim   = kv.ram_limit_mib != null ? kv.ram_limit_mib : 0;
+  const ramBytes = kv.ram_bytes || 0;
+  const ramMib   = ramBytes / (1024 * 1024);
+  const ramPct   = ramLim > 0 ? Math.min(100, (100 * ramMib) / ramLim) : (ramBytes > 0 ? 100 : 0);
+  const ramCapTxt = ramLim < 0 ? 'unlimited' : (ramLim === 0 ? 'off' : `${fmt(ramLim)} MiB cap`);
+
+  const liveCk = kv.live_ckpt_count || 0;
+  const liveCkMib = (kv.live_ckpt_bytes || 0) / (1024 * 1024);
+  const totKvRamMib = (kv.total_kv_ram_bytes || 0) / (1024 * 1024);
+  const states = Array.isArray(kv.states) ? kv.states : [];
+
+  kvEl.innerHTML = `
+    <div class="kv-blk">
+      <div class="sec-hd" style="margin:0">
+        <h3>KV Pool ${kv.unified ? '(-kvu)' : ''}</h3>
+        <span>${fmt(poolUsed)} / ${poolTot ? ctxfmt(poolTot) : '–'} (${poolPct.toFixed(1)}%)</span>
+      </div>
+      <div class="sbar" style="height:7px"><i style="width:${poolPct.toFixed(2)}%;background:var(--accent)"></i></div>
+      <dl class="kv-sm">
+        <div><dt>Mode</dt><dd>${kv.unified ? 'Unified' : 'Per-slot'}${kv.cache_idle_slots ? ' · cache-idle-slots' : ''}</dd></div>
+        <div><dt>Total KV+Ckpt RAM</dt><dd><b>${totKvRamMib >= 1024 ? (totKvRamMib / 1024).toFixed(2) + ' GiB' : fmt(totKvRamMib, 1) + ' MiB'}</b></dd></div>
+      </dl>
+    </div>
+    <div class="kv-blk">
+      <div class="sec-hd" style="margin:0">
+        <h3>RAM Prompt Cache</h3>
+        <span>${fmt(ramMib, 1)} MiB · ${ramCapTxt}</span>
+      </div>
+      <div class="sbar" style="height:7px"><i style="width:${ramPct.toFixed(2)}%;background:var(--ok)"></i></div>
+      <dl class="kv-sm">
+        <div><dt>Saved states</dt><dd><b>${fmt(kv.ram_states || 0)}</b> (${fmt(kv.ram_tokens || 0)} tok)</dd></div>
+      </dl>
+      ${states.length ? `<div class="kv-states">${states.slice(0, 6).map((st, idx) =>
+        `<span class="kv-chip" title="KV ${mb(st.data_bytes || 0, 1)} MiB + Ckpts ${mb(st.ckpt_bytes || 0, 1)} MiB">#${idx + 1} <b>${ctxfmt(st.tokens) || fmt(st.tokens)}</b> · ${st.checkpoints} ckpt · ${mb(st.bytes || 0, 0)} MiB</span>`
+      ).join('')}</div>` : ''}
+    </div>
+    <div class="kv-blk">
+      <div class="sec-hd" style="margin:0">
+        <h3>Context Checkpoints</h3>
+        <span>max ${fmt(kv.ckpt_max || 0)} · step ${ctxfmt(kv.ckpt_min_step || 0) || fmt(kv.ckpt_min_step || 0)}</span>
+      </div>
+      <dl class="kv-sm">
+        <div><dt>Live slot checkpoints</dt><dd><b>${fmt(liveCk)}</b> (${fmt(liveCkMib, 1)} MiB RAM)</dd></div>
+        <div><dt>Prompt-cache checkpoints</dt><dd><b>${fmt(kv.ram_ckpt_count || 0)}</b> unique in RAM</dd></div>
+        <div><dt>Coverage</dt><dd>${kv.ckpt_max && kv.ckpt_min_step ? ctxfmt(kv.ckpt_max * kv.ckpt_min_step) : '–'}</dd></div>
+      </dl>
+    </div>`;
 }
 
 function renderDetail() {

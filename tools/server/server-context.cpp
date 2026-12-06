@@ -4317,6 +4317,10 @@ private:
                     serialize_sys_telemetry_json(sys, gpus_json, cpu_json, ram_json, disk_json);
 
                     json slot_details_json = json::array();
+                    std::unordered_set<const void *> seen_ckpts;
+                    size_t live_ckpt_count = 0;
+                    size_t live_ckpt_bytes = 0;
+                    uint64_t live_kv_cells = 0;
                     for (const auto & slot : slots) {
                         const bool active = slot.is_processing();
                         const std::string s_state =
@@ -4340,6 +4344,20 @@ private:
                         const auto &   s_acc_pos     = active ? slot.n_accepted_per_pos        : slot.last_snap.accept_per_pos;
                         const auto &   s_acc_hist    = active ? slot.spec_accept_hist          : slot.last_snap.accept_hist;
 
+                        size_t slot_ckpt_bytes = 0;
+                        json slot_ckpt_pos = json::array();
+                        for (const auto & ckpt : slot.prompt.checkpoints) {
+                            if (!ckpt) continue;
+                            const size_t sz = ckpt->size();
+                            slot_ckpt_bytes += sz;
+                            slot_ckpt_pos.push_back(ckpt->pos_max);
+                            if (seen_ckpts.insert(ckpt.get()).second) {
+                                live_ckpt_count++;
+                                live_ckpt_bytes += sz;
+                            }
+                        }
+                        live_kv_cells += (uint64_t) slot.prompt.n_tokens();
+
                         auto trim_acc_pos = [](const std::vector<uint64_t> & v) {
                             size_t n = v.size();
                             while (n > 0 && v[n - 1] == 0) n--;
@@ -4358,6 +4376,9 @@ private:
                             {"session_id",       slot.session_id},
                             {"n_ctx",            slot.n_ctx},
                             {"kv_tokens",        slot.prompt.n_tokens()},
+                            {"checkpoints_count",slot.prompt.checkpoints.size()},
+                            {"checkpoints_bytes",slot_ckpt_bytes},
+                            {"checkpoints_pos",  std::move(slot_ckpt_pos)},
                             {"prompt_total",     s_prompt_total},
                             {"prompt_cached",    s_prompt_cached},
                             {"prompt_read",      s_prompt_read},
@@ -4379,6 +4400,33 @@ private:
                     const auto vc = vision_cache.get_stats();
                     const size_t pc_states = prompt_cache ? prompt_cache->states.size() : 0;
                     const size_t pc_bytes  = prompt_cache ? prompt_cache->size() : 0;
+                    const size_t pc_tokens = prompt_cache ? prompt_cache->n_tokens() : 0;
+                    size_t pc_dedup_bytes  = live_ckpt_bytes;
+                    size_t pc_ckpt_count   = 0;
+                    json ram_states_json = json::array();
+                    if (prompt_cache) {
+                        for (const auto & st : prompt_cache->states) {
+                            pc_dedup_bytes += st.data.size();
+                            size_t st_ckpt_bytes = 0;
+                            for (const auto & ckpt : st.prompt.checkpoints) {
+                                if (!ckpt) continue;
+                                const size_t sz = ckpt->size();
+                                st_ckpt_bytes += sz;
+                                if (seen_ckpts.insert(ckpt.get()).second) {
+                                    pc_dedup_bytes += sz;
+                                    pc_ckpt_count++;
+                                }
+                            }
+                            ram_states_json.push_back(json {
+                                {"tokens",      st.prompt.n_tokens()},
+                                {"checkpoints", st.prompt.checkpoints.size()},
+                                {"data_bytes",  st.data.size()},
+                                {"ckpt_bytes",  st_ckpt_bytes},
+                                {"bytes",       st.size()},
+                            });
+                        }
+                    }
+                    const int32_t n_ctx_total = ctx_tgt ? (int32_t) llama_n_ctx(ctx_tgt) : (int32_t) params_base.n_ctx;
 
                     const double dec_tps = metrics.predict_bucket.time > 0
                         ? metrics.predict_bucket.n_per_second()
@@ -4486,6 +4534,23 @@ private:
                             {"manual_sleep",    false},
                             {"kv_states_saved", pc_states},
                             {"kv_cache_mib",    pc_bytes / (1024.0 * 1024.0)},
+                        }},
+                        {"kv_cache", {
+                            {"unified",            params_base.kv_unified},
+                            {"cache_idle_slots",   params_base.cache_idle_slots},
+                            {"pool_cells_used",    live_kv_cells},
+                            {"pool_cells_total",   n_ctx_total},
+                            {"ram_limit_mib",      params_base.cache_ram_mib},
+                            {"ram_states",         pc_states},
+                            {"ram_tokens",         pc_tokens},
+                            {"ram_bytes",          pc_bytes},
+                            {"live_ckpt_count",    live_ckpt_count},
+                            {"live_ckpt_bytes",    live_ckpt_bytes},
+                            {"ram_ckpt_count",     pc_ckpt_count},
+                            {"total_kv_ram_bytes", pc_dedup_bytes},
+                            {"ckpt_max",           params_base.n_ctx_checkpoints},
+                            {"ckpt_min_step",      params_base.checkpoint_min_step},
+                            {"states",             std::move(ram_states_json)},
                         }},
                         {"vision_cache", {
                             {"embd_entries",   vc.embd_entries},
