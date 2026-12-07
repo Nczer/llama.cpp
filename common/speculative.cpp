@@ -3393,14 +3393,6 @@ common_params common_base_params_to_speculative(const common_params & params) {
     result.n_outputs_max = params.n_parallel;
     result.n_outputs_max_per_seq = 1;
 
-    if (params_spec.n_ubatch > 0) {
-        result.n_ubatch = params_spec.n_ubatch;
-    }
-
-    // the MoE cache is only used by the target context
-    result.moe_cache_size = 0;
-    result.moe_cache_auto = false;
-
     // dflash/dspark decode the whole noise block in a single pass and sample every block position on the backend
     // TODO: refactor such properties to be announced by the speculative types
     //       something like `struct common_speculative_type_props common_speculative_type_get_props(...);`
@@ -3412,6 +3404,24 @@ common_params common_base_params_to_speculative(const common_params & params) {
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
         });
+
+    if (params_spec.n_ubatch > 0) {
+        result.n_ubatch = params_spec.n_ubatch;
+    } else if (params.prefill_borrow && params.speculative.has_dft()) {
+        // Target prefill-borrow auto-expands n_ubatch to 12K-16K; cap external draft models
+        // (especially non-causal block-diffusion drafts like DFlash2 whose attention scales O(n_ubatch^2))
+        // so draft context creation never allocates multi-GiB compute buffers.
+        const int32_t cap = has_block_draft ? 512 : (params.decode_ubatch > 0 ? params.decode_ubatch : 512);
+        result.n_ubatch = std::min<int32_t>(result.n_ubatch, cap);
+    }
+
+    // the MoE cache and prefill-borrow are only used by the target context (except built-in MTP)
+    result.moe_cache_size = 0;
+    result.moe_cache_auto = false;
+    if (params.speculative.has_dft()) {
+        result.prefill_borrow = false;
+    }
+
     if (has_block_draft) {
         // per-seq output positions: DFlash decodes anchor + n_max masks (n_max + 1); DSpark n_max -> +1 covers both
         const int32_t per_seq = std::max(1, params_spec.n_max + 1);

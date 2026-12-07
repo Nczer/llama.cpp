@@ -1373,6 +1373,7 @@ void launch_fattn(
     size_t nb22 = V->nb[2];
     size_t nb23 = V->nb[3];
 
+    const int ntiles_x = ((Q->ne[1] + ncols1 - 1) / ncols1);
     // sparse: a query tile of ncols1 queries shares one index list, the union of the queries' visible columns
     // direct_sparse: mask is already a compacted I32 [n_sel, n_queries, 1, n_stream] list of live KV cell indices (-1 tail)
     const bool direct_sparse = use_sparse && mask != nullptr && mask->type == GGML_TYPE_I32;
@@ -1381,8 +1382,7 @@ void launch_fattn(
     size_t  n_lists  = 0;
     if (use_sparse) {
         GGML_ASSERT(mask != nullptr);
-        const int ntiles_x_sparse = (Q->ne[1] + ncols1 - 1) / ncols1;
-        n_lists = size_t(ntiles_x_sparse) * mask->ne[3];
+        n_lists = size_t(ntiles_x) * mask->ne[3];
         if (direct_sparse) {
             GGML_ASSERT(ncols1 == 1 || ncols1 == 8);
             GGML_ASSERT(mask->ne[1] == Q->ne[1]);
@@ -1412,9 +1412,12 @@ void launch_fattn(
     }
 
     // the kernel reads only the rows listed by kv_rows or by the sparse indices, and row 0 for the padding
-    const bool direct_sparse_1 = direct_sparse && ncols1 == 1;
-    const int32_t * rows   = kv_rows ? (const int32_t *) kv_rows->data : direct_sparse_1 ? (const int32_t *) mask->data : use_sparse ? KV_max.ptr : nullptr;
-    const int64_t   n_rows = kv_rows ? ggml_nelements(kv_rows) : direct_sparse_1 ? ggml_nelements(mask) : use_sparse ? int64_t(n_kv_max)*int64_t(n_lists) : 0;
+    const int32_t * rows   = kv_rows ? (const int32_t *) kv_rows->data
+                           : (direct_sparse && ncols1 == 1) ? (const int32_t *) mask->data
+                           : use_sparse ? KV_max.ptr : nullptr;
+    const int64_t   n_rows = kv_rows ? ggml_nelements(kv_rows)
+                           : (direct_sparse && ncols1 == 1) ? ggml_nelements(mask)
+                           : use_sparse ? int64_t(n_kv_max)*int64_t(n_lists) : 0;
 
     if (need_f16_K && K->type != GGML_TYPE_F16) {
         const size_t bs = ggml_blck_size(K->type);
@@ -1501,7 +1504,6 @@ void launch_fattn(
     GGML_ASSERT(nb22 % sizeof(T_V_stride) == 0);
     GGML_ASSERT(nb23 % sizeof(T_V_stride) == 0);
 
-    const int ntiles_x     = ((Q->ne[1] + ncols1 - 1) / ncols1);
     const int gqa_ratio    = Q->ne[2] / K->ne[2];
     const int ntiles_z_gqa = ((gqa_ratio + ncols2 - 1) / ncols2);
     const int ntiles_dst   = ntiles_x * ntiles_z_gqa * K->ne[2] * Q->ne[3];
