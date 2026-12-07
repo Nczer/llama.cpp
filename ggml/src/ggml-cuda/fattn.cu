@@ -361,6 +361,38 @@ void ggml_cuda_flash_attn_ext_direct_sparse_union(
 #endif // !defined(GGML_USE_MUSA)
 }
 
+static __global__ void flash_attn_mark_sparse_rows_kernel(
+        const int32_t * __restrict__ indices,
+        const int32_t * __restrict__ counts,
+        const int32_t n_kv_max,
+        const int32_t n_kv,
+        uint32_t * __restrict__ bitmap) {
+    const int list_idx = blockIdx.x;
+    const int count = counts[list_idx];
+    const int32_t * list = indices + int64_t(list_idx) * n_kv_max;
+    for (int i = threadIdx.x; i < count; i += blockDim.x) {
+        const int32_t row = list[i];
+        if (row >= 0 && row < n_kv) {
+            atomicOr(&bitmap[row >> 5], 1u << (row & 31));
+        }
+    }
+}
+
+void ggml_cuda_flash_attn_ext_mark_sparse_rows(
+        const int32_t * indices, const int32_t * counts,
+        int32_t n_lists, int32_t n_kv_max, int32_t n_kv,
+        uint32_t * bitmap, cudaStream_t stream) {
+    if (n_lists <= 0 || n_kv <= 0) {
+        return;
+    }
+    const dim3 block_dim(256, 1, 1);
+    const dim3 blocks_num((unsigned int) n_lists, 1, 1);
+    const ggml_cuda_kernel_launch_params launch_params(blocks_num, block_dim, 0, stream);
+    ggml_cuda_kernel_launch(flash_attn_mark_sparse_rows_kernel, launch_params,
+        indices, counts, n_kv_max, n_kv, bitmap);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 #ifdef GGML_USE_HIP
 bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_tensor * dst, const int DKQ, const int DV) {
     const ggml_tensor * Q    = dst->src[0];

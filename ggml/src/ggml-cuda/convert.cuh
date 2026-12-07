@@ -37,6 +37,12 @@ typedef void (*to_fp16_rows_cuda_t)(const void * x, half * y,
 
 to_fp16_rows_cuda_t ggml_get_to_fp16_rows_cuda(ggml_type type);
 
+// for ne01 contiguous rows of ne00 elements, converts row 0 and each row r with bitmap bit r set
+typedef void (*to_fp16_bitmap_cuda_t)(const void * x, half * y,
+    int64_t ne00, int64_t ne01, const uint32_t * bitmap, cudaStream_t stream);
+
+to_fp16_bitmap_cuda_t ggml_get_to_fp16_bitmap_cuda(ggml_type type);
+
 template<typename dst_t, typename src_t>
  __host__ __device__ inline dst_t ggml_cuda_cast(src_t x) {
     if constexpr (std::is_same_v<dst_t, src_t>) {

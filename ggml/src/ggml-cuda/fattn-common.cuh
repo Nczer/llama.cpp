@@ -1061,6 +1061,11 @@ void ggml_cuda_flash_attn_ext_direct_sparse_union(
         const ggml_tensor * mask, int32_t * indices, int32_t * counts, uint8_t * qmask,
         int32_t n_queries, int32_t ncols1, int32_t n_kv, int32_t n_kv_max, cudaStream_t stream);
 
+void ggml_cuda_flash_attn_ext_mark_sparse_rows(
+        const int32_t * indices, const int32_t * counts,
+        int32_t n_lists, int32_t n_kv_max, int32_t n_kv,
+        uint32_t * bitmap, cudaStream_t stream);
+
 template<int D, int ncols1, int ncols2> // D == head size
 __launch_bounds__(D, 1)
 static __global__ void flash_attn_stream_k_fixup_uniform(
@@ -1359,9 +1364,10 @@ void launch_fattn(
     const ggml_cuda_flash_attn_ext_f16_extra_data f16_extra =
         ggml_cuda_flash_attn_ext_get_f16_extra_data(KQV, need_f16_K, need_f16_V);
 
-    ggml_cuda_pool_alloc<int>    KV_max(pool);
-    ggml_cuda_pool_alloc<float>  dst_tmp(pool);
-    ggml_cuda_pool_alloc<float2> dst_tmp_meta(pool);
+    ggml_cuda_pool_alloc<int>      KV_max(pool);
+    ggml_cuda_pool_alloc<uint32_t> sparse_row_bitmap(pool);
+    ggml_cuda_pool_alloc<float>    dst_tmp(pool);
+    ggml_cuda_pool_alloc<float2>   dst_tmp_meta(pool);
 
     const char * K_data = (const char *) K->data;
     size_t nb11 = K->nb[1];
@@ -1419,6 +1425,21 @@ void launch_fattn(
                            : (direct_sparse && ncols1 == 1) ? ggml_nelements(mask)
                            : use_sparse ? int64_t(n_kv_max)*int64_t(n_lists) : 0;
 
+    // For wide sparse prefill (n_rows >= K->ne[1]), deduplicate active KV rows into a tiny GPU bitmap
+    // so q8_0 -> f16 dequantization touches each unique active row once without host synchronization.
+    // Skip when Q->ne[1]*4 >= K->ne[1] (e.g. dense initial 12K-16K chunks where the union covers ~90-100% of rows).
+    const int32_t * sparse_counts = use_sparse && !(direct_sparse && ncols1 == 1)
+        ? KV_max.ptr + size_t(n_kv_max) * n_lists : nullptr;
+    if (sparse_counts && !kv_rows && K->ne[3] == 1 && n_rows >= K->ne[1] && Q->ne[1]*4 < K->ne[1] &&
+            ((need_f16_K && ggml_get_to_fp16_bitmap_cuda(K->type) != nullptr) ||
+             (need_f16_V && !V_is_K_view && ggml_get_to_fp16_bitmap_cuda(V->type) != nullptr))) {
+        const size_t n_words = (size_t(K->ne[1]) + 31) / 32;
+        sparse_row_bitmap.alloc(n_words);
+        CUDA_CHECK(cudaMemsetAsync(sparse_row_bitmap.ptr, 0, n_words * sizeof(uint32_t), main_stream));
+        ggml_cuda_flash_attn_ext_mark_sparse_rows(
+            rows, sparse_counts, int32_t(n_lists), n_kv_max, int32_t(K->ne[1]), sparse_row_bitmap.ptr, main_stream);
+    }
+
     if (need_f16_K && K->type != GGML_TYPE_F16) {
         const size_t bs = ggml_blck_size(K->type);
         const size_t ts = ggml_type_size(K->type);
@@ -1427,9 +1448,14 @@ void launch_fattn(
         half * K_f16 = (half *) f16_extra.K;
         if (ggml_is_contiguously_allocated(K)) {
             // the row lists index one K/V stream: with several streams (separate slots) convert all of it
-            const to_fp16_rows_cuda_t to_fp16_rows = rows && (kv_rows || K->ne[3] == 1) && nb12*bs == K->ne[0]*ts && nb11 == K->ne[2]*nb12 ?
+            const bool k_row_contig = (kv_rows || K->ne[3] == 1) && nb12*bs == K->ne[0]*ts && nb11 == K->ne[2]*nb12;
+            const to_fp16_bitmap_cuda_t to_fp16_bitmap = sparse_row_bitmap.ptr && k_row_contig ?
+                ggml_get_to_fp16_bitmap_cuda(K->type) : nullptr;
+            const to_fp16_rows_cuda_t to_fp16_rows = !to_fp16_bitmap && rows && k_row_contig ?
                 ggml_get_to_fp16_rows_cuda(K->type) : nullptr;
-            if (to_fp16_rows) {
+            if (to_fp16_bitmap) {
+                to_fp16_bitmap(K_data, K_f16, K->ne[0]*K->ne[2], K->ne[1], sparse_row_bitmap.ptr, main_stream);
+            } else if (to_fp16_rows) {
                 to_fp16_rows(K_data, K_f16, K->ne[0]*K->ne[2], K->ne[1], rows, n_rows, main_stream);
             } else {
                 to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(K->type);
@@ -1467,9 +1493,14 @@ void launch_fattn(
             GGML_ASSERT(f16_extra.V != 0);
             half * V_f16 = (half *) f16_extra.V;
             if (ggml_is_contiguously_allocated(V)) {
-                const to_fp16_rows_cuda_t to_fp16_rows = rows && (kv_rows || V->ne[3] == 1) && nb22*bs == V->ne[0]*ts && nb21 == V->ne[2]*nb22 ?
+                const bool v_row_contig = (kv_rows || V->ne[3] == 1) && nb22*bs == V->ne[0]*ts && nb21 == V->ne[2]*nb22;
+                const to_fp16_bitmap_cuda_t to_fp16_bitmap = sparse_row_bitmap.ptr && v_row_contig && V->ne[1] == K->ne[1] ?
+                    ggml_get_to_fp16_bitmap_cuda(V->type) : nullptr;
+                const to_fp16_rows_cuda_t to_fp16_rows = !to_fp16_bitmap && rows && v_row_contig ?
                     ggml_get_to_fp16_rows_cuda(V->type) : nullptr;
-                if (to_fp16_rows) {
+                if (to_fp16_bitmap) {
+                    to_fp16_bitmap(V_data, V_f16, V->ne[0]*V->ne[2], V->ne[1], sparse_row_bitmap.ptr, main_stream);
+                } else if (to_fp16_rows) {
                     to_fp16_rows(V_data, V_f16, V->ne[0]*V->ne[2], V->ne[1], rows, n_rows, main_stream);
                 } else {
                     to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(V->type);

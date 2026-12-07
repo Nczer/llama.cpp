@@ -611,3 +611,368 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             GGML_ABORT("unsupported type: %s", ggml_type_name(dst->type));
     }
 }
+
+template <typename T>
+static __device__ __forceinline__ float dsv4_to_f32(T v);
+template <> __device__ __forceinline__ float dsv4_to_f32<float>(float v) { return v; }
+template <> __device__ __forceinline__ float dsv4_to_f32<half>(half v) { return __half2float(v); }
+template <> __device__ __forceinline__ float dsv4_to_f32<nv_bfloat16>(nv_bfloat16 v) { return __bfloat162float(v); }
+
+static constexpr int DSV4_HC_UP_PRE_MAX_LR = 1024;
+static constexpr int DSV4_HC_UP_PRE_WARPS  = 4;
+
+template <typename W_T>
+static __global__ void dsv4_hc_up_pre_typed(
+        const W_T * __restrict__ w_up,
+        const float * __restrict__ lo,
+        const float * __restrict__ x,
+        float * __restrict__ dst,
+        int64_t n_embd,
+        int64_t hc_lr,
+        int64_t sx1,
+        int64_t sx2,
+        int64_t sd1,
+        float   scale) {
+    ggml_cuda_pdl_lc();
+
+    __shared__ float s_lo[DSV4_HC_UP_PRE_MAX_LR];
+
+    const int tid  = threadIdx.x;
+    const int warp = tid / WARP_SIZE;
+    const int lane = tid % WARP_SIZE;
+    const int64_t it = blockIdx.y;
+    const int64_t i0 = (int64_t) blockIdx.x * DSV4_HC_UP_PRE_WARPS + warp;
+
+    ggml_cuda_pdl_sync();
+
+    const float * lo_tok = lo + it * hc_lr;
+    for (int k = tid; k < hc_lr; k += blockDim.x) {
+        s_lo[k] = lo_tok[k];
+    }
+    __syncthreads();
+
+    if (i0 >= n_embd) {
+        return;
+    }
+
+    float acc[DSV4_HC] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (int k = lane; k < hc_lr; k += WARP_SIZE) {
+        const float lv = s_lo[k];
+#pragma unroll
+        for (int ih = 0; ih < DSV4_HC; ++ih) {
+            const int64_t row = i0 + ih * n_embd;
+            acc[ih] += dsv4_to_f32<W_T>(w_up[row * hc_lr + k]) * lv;
+        }
+    }
+
+#pragma unroll
+    for (int ih = 0; ih < DSV4_HC; ++ih) {
+        acc[ih] = warp_reduce_sum<WARP_SIZE, true>(acc[ih]);
+    }
+
+    if (lane == 0) {
+        const float * x_tok = x + it * sx2 + i0;
+        float sum = 0.0f;
+#pragma unroll
+        for (int ih = 0; ih < DSV4_HC; ++ih) {
+            const float xv  = x_tok[ih * sx1];
+            const float sig = 1.0f / (1.0f + expf(-acc[ih]));
+            sum += xv * sig;
+        }
+        dst[it * sd1 + i0] = scale * sum;
+    }
+}
+
+static __global__ void dsv4_hc_up_pre_q8_0(
+        const block_q8_0 * __restrict__ w_up,
+        const float * __restrict__ lo,
+        const float * __restrict__ x,
+        float * __restrict__ dst,
+        int64_t n_embd,
+        int64_t hc_lr,
+        int64_t sx1,
+        int64_t sx2,
+        int64_t sd1,
+        float   scale) {
+    ggml_cuda_pdl_lc();
+
+    __shared__ float s_lo[DSV4_HC_UP_PRE_MAX_LR];
+
+    const int tid  = threadIdx.x;
+    const int warp = tid / WARP_SIZE;
+    const int lane = tid % WARP_SIZE;
+    const int64_t it = blockIdx.y;
+    const int64_t i0 = (int64_t) blockIdx.x * DSV4_HC_UP_PRE_WARPS + warp;
+
+    ggml_cuda_pdl_sync();
+
+    const float * lo_tok = lo + it * hc_lr;
+    for (int k = tid; k < hc_lr; k += blockDim.x) {
+        s_lo[k] = lo_tok[k];
+    }
+    __syncthreads();
+
+    if (i0 >= n_embd) {
+        return;
+    }
+
+    const int64_t nb_row = hc_lr / QK8_0;
+    float acc[DSV4_HC] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (int k = lane; k < hc_lr; k += WARP_SIZE) {
+        const int ib = k / QK8_0;
+        const int iq = k % QK8_0;
+        const float lv = s_lo[k];
+#pragma unroll
+        for (int ih = 0; ih < DSV4_HC; ++ih) {
+            const int64_t row = i0 + ih * n_embd;
+            const block_q8_0 & blk = w_up[row * nb_row + ib];
+            acc[ih] += (__half2float(blk.d) * float(blk.qs[iq])) * lv;
+        }
+    }
+
+#pragma unroll
+    for (int ih = 0; ih < DSV4_HC; ++ih) {
+        acc[ih] = warp_reduce_sum<WARP_SIZE, true>(acc[ih]);
+    }
+
+    if (lane == 0) {
+        const float * x_tok = x + it * sx2 + i0;
+        float sum = 0.0f;
+#pragma unroll
+        for (int ih = 0; ih < DSV4_HC; ++ih) {
+            const float xv  = x_tok[ih * sx1];
+            const float sig = 1.0f / (1.0f + expf(-acc[ih]));
+            sum += xv * sig;
+        }
+        dst[it * sd1 + i0] = scale * sum;
+    }
+}
+
+void ggml_cuda_op_dsv4_hc_up_pre(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * mm, ggml_tensor * dst) {
+    const ggml_tensor * w_up = mm->src[0];
+    const ggml_tensor * lo   = mm->src[1];
+    const ggml_tensor * x    = dst->src[0];
+
+    const int64_t n_embd   = x->ne[0];
+    const int64_t hc_lr    = lo->ne[0];
+    const int64_t n_tokens = x->ne[2];
+    const float   scale    = ggml_get_op_params_f32(dst, 0);
+
+    const int64_t sx1 = x->nb[1] / sizeof(float);
+    const int64_t sx2 = x->nb[2] / sizeof(float);
+    const int64_t sd1 = dst->nb[1] / sizeof(float);
+
+    const dim3 block_dims(DSV4_HC_UP_PRE_WARPS * WARP_SIZE, 1, 1);
+    const dim3 grid_dims((n_embd + DSV4_HC_UP_PRE_WARPS - 1) / DSV4_HC_UP_PRE_WARPS, (unsigned int) n_tokens, 1);
+    const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, ctx.stream());
+
+    switch (w_up->type) {
+        case GGML_TYPE_F32:
+            ggml_cuda_kernel_launch(dsv4_hc_up_pre_typed<float>, launch_params,
+                    (const float *) w_up->data, (const float *) lo->data, (const float *) x->data, (float *) dst->data,
+                    n_embd, hc_lr, sx1, sx2, sd1, scale);
+            break;
+        case GGML_TYPE_F16:
+            ggml_cuda_kernel_launch(dsv4_hc_up_pre_typed<half>, launch_params,
+                    (const half *) w_up->data, (const float *) lo->data, (const float *) x->data, (float *) dst->data,
+                    n_embd, hc_lr, sx1, sx2, sd1, scale);
+            break;
+        case GGML_TYPE_BF16:
+            ggml_cuda_kernel_launch(dsv4_hc_up_pre_typed<nv_bfloat16>, launch_params,
+                    (const nv_bfloat16 *) w_up->data, (const float *) lo->data, (const float *) x->data, (float *) dst->data,
+                    n_embd, hc_lr, sx1, sx2, sd1, scale);
+            break;
+        case GGML_TYPE_Q8_0:
+            ggml_cuda_kernel_launch(dsv4_hc_up_pre_q8_0, launch_params,
+                    (const block_q8_0 *) w_up->data, (const float *) lo->data, (const float *) x->data, (float *) dst->data,
+                    n_embd, hc_lr, sx1, sx2, sd1, scale);
+            break;
+        default:
+            GGML_ABORT("unsupported w_up type in ggml_cuda_op_dsv4_hc_up_pre");
+    }
+}
+
+static __global__ void scale_silu_f32_2d(
+        const float * __restrict__ src,
+        float * __restrict__ dst,
+        int64_t ne0,
+        int64_t ne1,
+        int64_t s1,
+        float   scale) {
+    ggml_cuda_pdl_lc();
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t total = ne0 * ne1;
+    if (idx >= total) {
+        return;
+    }
+    ggml_cuda_pdl_sync();
+
+    const int64_t i0 = idx % ne0;
+    const int64_t i1 = idx / ne0;
+    const float v = src[i1 * s1 + i0] * scale;
+    dst[idx] = v / (1.0f + expf(-v));
+}
+
+void ggml_cuda_op_scale_silu(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * scale_node, ggml_tensor * dst) {
+    const ggml_tensor * src = scale_node->src[0];
+    const float scale = ggml_get_op_params_f32(scale_node, 0);
+    const int64_t ne0 = src->ne[0];
+    const int64_t ne1 = src->ne[1];
+    const int64_t s1  = src->nb[1] / sizeof(float);
+    const int64_t total = ne0 * ne1;
+
+    const int block_size = 256;
+    const dim3 block_dims(block_size, 1, 1);
+    const dim3 grid_dims((total + block_size - 1) / block_size, 1, 1);
+    const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, ctx.stream());
+    ggml_cuda_kernel_launch(scale_silu_f32_2d, launch_params,
+            (const float *) src->data, (float *) dst->data, ne0, ne1, s1, scale);
+}
+
+template <typename W_T>
+static __global__ void dot_sigmoid_mul_typed(
+        const W_T * __restrict__ w,
+        const float * __restrict__ v,
+        const float * __restrict__ x,
+        float * __restrict__ dst,
+        int64_t n_embd,
+        int64_t n_out,
+        int64_t sx1,
+        int64_t sd1) {
+    ggml_cuda_pdl_lc();
+
+    constexpr int BLOCK_SIZE = 256;
+    constexpr int NWARPS = BLOCK_SIZE / WARP_SIZE;
+    __shared__ float s_reduce[NWARPS];
+    __shared__ float s_gate;
+
+    const int tid  = threadIdx.x;
+    const int warp = tid / WARP_SIZE;
+    const int lane = tid % WARP_SIZE;
+    const int64_t it = blockIdx.x;
+
+    ggml_cuda_pdl_sync();
+
+    const float * v_tok = v + it * n_embd;
+    float sum = 0.0f;
+    for (int64_t i = tid; i < n_embd; i += BLOCK_SIZE) {
+        sum += dsv4_to_f32<W_T>(w[i]) * v_tok[i];
+    }
+    sum = warp_reduce_sum<WARP_SIZE, true>(sum);
+    if (lane == 0) {
+        s_reduce[warp] = sum;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float total = 0.0f;
+#pragma unroll
+        for (int iw = 0; iw < NWARPS; ++iw) {
+            total += s_reduce[iw];
+        }
+        s_gate = 1.0f / (1.0f + expf(-total));
+    }
+    __syncthreads();
+
+    const float g = s_gate;
+    const float * x_tok = x + it * sx1;
+    float * dst_tok = dst + it * sd1;
+    for (int64_t i = tid; i < n_out; i += BLOCK_SIZE) {
+        dst_tok[i] = x_tok[i] * g;
+    }
+}
+
+static __global__ void dot_sigmoid_mul_q8_0(
+        const block_q8_0 * __restrict__ w,
+        const float * __restrict__ v,
+        const float * __restrict__ x,
+        float * __restrict__ dst,
+        int64_t n_embd,
+        int64_t n_out,
+        int64_t sx1,
+        int64_t sd1) {
+    ggml_cuda_pdl_lc();
+
+    constexpr int BLOCK_SIZE = 256;
+    constexpr int NWARPS = BLOCK_SIZE / WARP_SIZE;
+    __shared__ float s_reduce[NWARPS];
+    __shared__ float s_gate;
+
+    const int tid  = threadIdx.x;
+    const int warp = tid / WARP_SIZE;
+    const int lane = tid % WARP_SIZE;
+    const int64_t it = blockIdx.x;
+
+    ggml_cuda_pdl_sync();
+
+    const float * v_tok = v + it * n_embd;
+    float sum = 0.0f;
+    for (int64_t i = tid; i < n_embd; i += BLOCK_SIZE) {
+        const block_q8_0 & blk = w[i / QK8_0];
+        sum += (__half2float(blk.d) * float(blk.qs[i % QK8_0])) * v_tok[i];
+    }
+    sum = warp_reduce_sum<WARP_SIZE, true>(sum);
+    if (lane == 0) {
+        s_reduce[warp] = sum;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float total = 0.0f;
+#pragma unroll
+        for (int iw = 0; iw < NWARPS; ++iw) {
+            total += s_reduce[iw];
+        }
+        s_gate = 1.0f / (1.0f + expf(-total));
+    }
+    __syncthreads();
+
+    const float g = s_gate;
+    const float * x_tok = x + it * sx1;
+    float * dst_tok = dst + it * sd1;
+    for (int64_t i = tid; i < n_out; i += BLOCK_SIZE) {
+        dst_tok[i] = x_tok[i] * g;
+    }
+}
+
+void ggml_cuda_op_dot_sigmoid_mul(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * mm, const ggml_tensor * x, ggml_tensor * dst) {
+    const ggml_tensor * w = mm->src[0];
+    const ggml_tensor * v = mm->src[1];
+    const int64_t n_embd   = w->ne[0];
+    const int64_t n_out    = x->ne[0];
+    const int64_t n_tokens = v->ne[1];
+    const int64_t sx1 = x->nb[1] / sizeof(float);
+    const int64_t sd1 = dst->nb[1] / sizeof(float);
+
+    const dim3 block_dims(256, 1, 1);
+    const dim3 grid_dims((unsigned int) n_tokens, 1, 1);
+    const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, ctx.stream());
+
+    switch (w->type) {
+        case GGML_TYPE_F32:
+            ggml_cuda_kernel_launch(dot_sigmoid_mul_typed<float>, launch_params,
+                    (const float *) w->data, (const float *) v->data, (const float *) x->data, (float *) dst->data,
+                    n_embd, n_out, sx1, sd1);
+            break;
+        case GGML_TYPE_F16:
+            ggml_cuda_kernel_launch(dot_sigmoid_mul_typed<half>, launch_params,
+                    (const half *) w->data, (const float *) v->data, (const float *) x->data, (float *) dst->data,
+                    n_embd, n_out, sx1, sd1);
+            break;
+        case GGML_TYPE_BF16:
+            ggml_cuda_kernel_launch(dot_sigmoid_mul_typed<nv_bfloat16>, launch_params,
+                    (const nv_bfloat16 *) w->data, (const float *) v->data, (const float *) x->data, (float *) dst->data,
+                    n_embd, n_out, sx1, sd1);
+            break;
+        case GGML_TYPE_Q8_0:
+            ggml_cuda_kernel_launch(dot_sigmoid_mul_q8_0, launch_params,
+                    (const block_q8_0 *) w->data, (const float *) v->data, (const float *) x->data, (float *) dst->data,
+                    n_embd, n_out, sx1, sd1);
+            break;
+        default:
+            GGML_ABORT("unsupported weight type in ggml_cuda_op_dot_sigmoid_mul");
+    }
+}
