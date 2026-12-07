@@ -170,6 +170,197 @@ void ggml_cuda_flash_attn_ext_direct_sparse_counts(
 #endif // !defined(GGML_USE_MUSA)
 }
 
+#if !defined(GGML_USE_MUSA)
+// Build a sorted, deduplicated ncols1=8 block-union index list and 8-bit per-entry query visibility
+// mask from per-query compacted I32 direct-sparse lists, using a 32 KiB sliding shared-memory tile
+// (1 byte per KV cell = 8 query bits). Avoids materializing any O(n_kv * n_tokens) dense F16 mask.
+template <int ncols1>
+static __global__ void flash_attn_direct_sparse_union_kernel(
+        const int32_t * __restrict__ src_indices,
+        int32_t       * __restrict__ out_indices,
+        int32_t       * __restrict__ out_counts,
+        uint8_t       * __restrict__ out_qmask,
+        const int n_sel, const int n_queries, const int n_kv, const int n_kv_max,
+        const int64_t s31, const int64_t s33) {
+    static_assert(ncols1 <= 8, "qmask is 1 byte (8 query bits) per union entry");
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int n_warps   = 256 / warp_size;
+    constexpr int TILE_KV   = 32768; // 32 KiB shared memory = 1 byte per KV cell
+
+    const int tid  = threadIdx.x;
+    const int warp = tid / warp_size;
+    const int lane = tid % warp_size;
+
+    const int group    = blockIdx.x;
+    const int sequence = blockIdx.y;
+    const int q0       = group * ncols1;
+    const int q_cnt    = min(ncols1, n_queries - q0);
+
+    const int64_t list_idx = int64_t(sequence) * gridDim.x + group;
+    int32_t * dst_idx   = out_indices + list_idx * n_kv_max;
+    uint8_t * dst_qmask = out_qmask   + list_idx * n_kv_max;
+
+    __shared__ uint32_t s_qmask_u32[TILE_KV / 4];
+    __shared__ int      s_row_len[ncols1];
+    __shared__ int      s_min_kv;
+    __shared__ int      s_max_kv;
+    __shared__ int      warp_offsets[n_warps];
+    __shared__ int      row_count;
+    __shared__ int      chunk_count;
+
+    if (tid == 0) {
+        s_min_kv  = n_kv;
+        s_max_kv  = -1;
+        row_count = 0;
+    }
+    __syncthreads();
+
+    ggml_cuda_pdl_sync();
+
+    // Find per-query live length via binary search (first ncols1 threads)
+    if (tid < ncols1) {
+        if (tid < q_cnt) {
+            const int32_t * row = src_indices + sequence * s33 + (q0 + tid) * s31;
+            int lo = 0, hi = n_sel;
+            while (lo < hi) {
+                const int mid = (lo + hi) >> 1;
+                if (row[mid] >= 0) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            s_row_len[tid] = lo;
+        } else {
+            s_row_len[tid] = 0;
+        }
+    }
+    __syncthreads();
+
+    // Compute [min_kv, max_kv] bounds across the q_cnt live rows so early prompt tokens run 1 tile pass
+    int local_min = n_kv;
+    int local_max = -1;
+    for (int q = 0; q < q_cnt; ++q) {
+        const int len = s_row_len[q];
+        const int32_t * row = src_indices + sequence * s33 + (q0 + q) * s31;
+        for (int i = tid; i < len; i += blockDim.x) {
+            const int32_t c = row[i];
+            if (c >= 0 && c < n_kv) {
+                if (c < local_min) local_min = c;
+                if (c > local_max) local_max = c;
+            }
+        }
+    }
+    if (local_min < n_kv) {
+        atomicMin(&s_min_kv, local_min);
+    }
+    if (local_max >= 0) {
+        atomicMax(&s_max_kv, local_max);
+    }
+    __syncthreads();
+
+    const int kv_beg = s_max_kv >= 0 ? (s_min_kv & ~(TILE_KV - 1)) : 0;
+    const int kv_end = s_max_kv >= 0 ? min(n_kv, s_max_kv + 1) : 0;
+    uint8_t * s_qmask = reinterpret_cast<uint8_t *>(s_qmask_u32);
+    const ggml_cuda_thread_mask_t lane_mask = lane == 0 ? 0 : ((ggml_cuda_thread_mask_t) 1 << lane) - 1;
+
+    for (int base = kv_beg; base < kv_end && row_count < n_kv_max; base += TILE_KV) {
+        const int tile_len = min(TILE_KV, kv_end - base);
+        const int u32_len  = (tile_len + 3) >> 2;
+        for (int i = tid; i < u32_len; i += blockDim.x) {
+            s_qmask_u32[i] = 0;
+        }
+        __syncthreads();
+
+        // Scatter query visibility bits into shared tile bitmap
+        for (int q = 0; q < q_cnt; ++q) {
+            const int len = s_row_len[q];
+            const int32_t * row = src_indices + sequence * s33 + (q0 + q) * s31;
+            const uint32_t qbit = 1u << q;
+            for (int i = tid; i < len; i += blockDim.x) {
+                const int32_t c = row[i];
+                if (c >= base && c < base + tile_len) {
+                    const int loc = c - base;
+                    atomicOr(&s_qmask_u32[loc >> 2], qbit << ((loc & 3) * 8));
+                }
+            }
+        }
+        __syncthreads();
+
+        // Compact non-zero cells in ascending KV order into dst_idx / dst_qmask
+        for (int i0 = 0; i0 < tile_len && row_count < n_kv_max; i0 += blockDim.x) {
+            const int loc = i0 + tid;
+            const uint8_t qm = (loc < tile_len) ? s_qmask[loc] : 0;
+            const bool active = (qm != 0);
+
+            const ggml_cuda_thread_mask_t wmask = ggml_cuda_ballot((int) active);
+            if (lane == 0) {
+                warp_offsets[warp] = ggml_cuda_popc(wmask);
+            }
+            __syncthreads();
+
+            if (tid == 0) {
+                int off = 0;
+#pragma unroll
+                for (int iw = 0; iw < n_warps; ++iw) {
+                    const int cnt = warp_offsets[iw];
+                    warp_offsets[iw] = off;
+                    off += cnt;
+                }
+                chunk_count = off;
+            }
+            __syncthreads();
+
+            if (active) {
+                const int dst = row_count + warp_offsets[warp] + ggml_cuda_popc(wmask & lane_mask);
+                if (dst < n_kv_max) {
+                    dst_idx[dst]   = base + loc;
+                    dst_qmask[dst] = qm;
+                }
+            }
+            __syncthreads();
+
+            if (tid == 0) {
+                row_count += chunk_count;
+            }
+            __syncthreads();
+        }
+    }
+
+    const int count = min(row_count, n_kv_max);
+    for (int i = count + tid; i < n_kv_max; i += blockDim.x) {
+        dst_idx[i]   = -1;
+        dst_qmask[i] = 0;
+    }
+    if (tid == 0) {
+        out_counts[list_idx] = count;
+    }
+    __syncthreads();
+
+    ggml_cuda_pdl_lc();
+}
+#endif // !defined(GGML_USE_MUSA)
+
+void ggml_cuda_flash_attn_ext_direct_sparse_union(
+        const ggml_tensor * mask, int32_t * indices, int32_t * counts, uint8_t * qmask,
+        int32_t n_queries, int32_t ncols1, int32_t n_kv, int32_t n_kv_max, cudaStream_t stream) {
+#ifdef GGML_USE_MUSA
+    GGML_UNUSED_VARS(mask, indices, counts, qmask, n_queries, ncols1, n_kv, n_kv_max, stream);
+    GGML_ABORT("direct sparse union flash attention is not supported on MUSA");
+#else
+    GGML_ASSERT(ncols1 == 8);
+    const int64_t s31 = mask->nb[1] / sizeof(int32_t);
+    const int64_t s33 = mask->nb[3] / sizeof(int32_t);
+    const dim3 block_dim(256, 1, 1);
+    const dim3 blocks_num((n_queries + ncols1 - 1) / ncols1, mask->ne[3], 1);
+    const ggml_cuda_kernel_launch_params launch_params(blocks_num, block_dim, 0, stream);
+    ggml_cuda_kernel_launch(flash_attn_direct_sparse_union_kernel<8>, launch_params,
+        (const int32_t *) mask->data, indices, counts, qmask,
+        int(mask->ne[0]), n_queries, n_kv, n_kv_max, s31, s33);
+    CUDA_CHECK(cudaGetLastError());
+#endif // !defined(GGML_USE_MUSA)
+}
+
 #ifdef GGML_USE_HIP
 bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_tensor * dst, const int DKQ, const int DV) {
     const ggml_tensor * Q    = dst->src[0];
@@ -257,7 +448,7 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
 
     if (mask != nullptr && mask->type == GGML_TYPE_I32) {
         return ((GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) || amd_mfma_available(cc)) &&
-            ncols1 == 1 && dst->src[5] == nullptr && max_bias == 0.0f && logit_softcap == 0.0f &&
+            (ncols1 == 1 || ncols1 == 8) && dst->src[5] == nullptr && max_bias == 0.0f && logit_softcap == 0.0f &&
             mask->ne[0] > 0 && mask->ne[1] == Q->ne[1] && mask->ne[2] == 1;
     }
 
@@ -283,7 +474,10 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
         const bool direct_sparse = dst->src[3] != nullptr && dst->src[3]->type == GGML_TYPE_I32;
         // a sparse variant at the full tile width gathers the union of its queries once, prefer it for large batches
         constexpr bool has_wide_sparse = ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 64/ncols2, ncols2);
-        if ((direct_sparse || !(has_wide_sparse && Q->ne[1] > 32/ncols2)) && ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, ncols2)) {
+        const bool can_wide_direct = has_wide_sparse && (64/ncols2 == 8) &&
+            !(GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_TURING) &&
+            !(GGML_CUDA_CC_IS_AMD(cc) && DKQ > 256);
+        if (((direct_sparse && !can_wide_direct) || !(has_wide_sparse && Q->ne[1] > 32/ncols2)) && ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, ncols2)) {
             ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 1, ncols2, type_K, type_V>(ctx, dst);
             return;
         }

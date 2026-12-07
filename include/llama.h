@@ -1211,6 +1211,9 @@ extern "C" {
     // Set whether the context outputs the input embeddings of a specific layer
     LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid, bool value);
 
+    // Enable the input feature at lid for the given DFlash variant. The regular setter restores the default layer input.
+    LLAMA_API void llama_set_embeddings_layer_inp_for_draft(struct llama_context * ctx, uint32_t lid, enum llama_dflash_variant variant);
+
     // Get the input embeddings of a specific layer, mirroring llama_get_embeddings()
     LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid);
 
@@ -1321,6 +1324,21 @@ extern "C" {
             const struct llama_context * ctx,
             uint32_t max_cells,
             struct llama_moe_cache_expert_map * out_map);
+
+    // Sampled OS page-cache residency of per_layer_token_embd.weight (Engram table) for live honeycomb visualization
+    #define LLAMA_ENGRAM_MAP_MAX_CELLS 128
+    struct llama_engram_residency_map {
+        uint64_t total_bytes;     // total byte size of per_layer_token_embd.weight
+        uint64_t resident_bytes;  // estimated bytes currently resident in RAM page cache (or VRAM if on GPU)
+        uint32_t n_sampled;       // number of sampled cells populated (<= LLAMA_ENGRAM_MAP_MAX_CELLS)
+        bool     on_gpu;          // true if table resides on a non-host backend
+        uint8_t  heat[LLAMA_ENGRAM_MAP_MAX_CELLS]; // 0..15 fraction of probed pages resident (15 = fully resident)
+    };
+
+    LLAMA_API bool llama_model_sample_engram_map(
+            const struct llama_model * model,
+            uint32_t max_cells,
+            struct llama_engram_residency_map * out_map);
 
     // Dynamically shrink/grow pinned Ashlar host blob chunks to keep at least min_free_mib of OS MemAvailable
     // (default 6144 MiB if <= 0) as KV cache / checkpoints / OS usage fluctuates.

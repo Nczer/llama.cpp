@@ -18694,11 +18694,13 @@ static void ggml_backend_vk_ashlar_copy_2d_async(
         regions[i].dstOffset = base_dst + i * dst_pitch;
         regions[i].size      = width;
     }
+    ggml_vk_sync_buffers(ctx, compute_ctx);
     vkCmdCopyBuffer(
         compute_ctx->s->buffer->buf,
         (VkBuffer) src_buf_ctx->dev_buffer->buffer,
         (VkBuffer) dst_buf_ctx->dev_buffer->buffer,
         (uint32_t) count, regions.data());
+    ggml_vk_sync_buffers(ctx, compute_ctx);
 }
 
 static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {

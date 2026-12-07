@@ -3826,6 +3826,14 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
     int ashlar_split_idx = -1;
 #ifdef USE_CUDA_GRAPH
+    if (use_cuda_graph && !cuda_graph_update_required &&
+        cuda_ctx->ashlar_overlap_enabled && graph->ashlar_wait_before_chunk < 0 &&
+        cuda_ctx->stream_context().concurrent_events.empty() &&
+        ggml_cuda_ashlar_find_overlap_split(cgraph) >= 0) {
+        // Graph was captured before the first cache miss enabled Ashlar overlap;
+        // recapture once so shared-expert compute splits cleanly before MUL_MAT_ID.
+        cuda_graph_update_required = true;
+    }
     if (use_cuda_graph && cuda_graph_update_required) {
         graph->ashlar_wait_before_chunk = -1;
         if (cuda_ctx->ashlar_overlap_enabled && cuda_ctx->stream_context().concurrent_events.empty()) {
@@ -5193,6 +5201,85 @@ static void ggml_backend_cuda_ashlar_copy_async(ggml_backend_t backend, ggml_ten
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->ashlar_copy_stream));
 }
 
+static void ggml_backend_cuda_ashlar_stage_copy_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size, bool first_in_batch) {
+    if (size == 0 || tensor == nullptr || tensor->data == nullptr || data == nullptr) {
+        return;
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+    if (cuda_ctx->ashlar_copy_stream == nullptr) {
+        CUDA_CHECK(cudaStreamCreateWithFlags(&cuda_ctx->ashlar_copy_stream, cudaStreamNonBlocking));
+    }
+    if (cuda_ctx->ashlar_compute_ready_event == nullptr) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx->ashlar_compute_ready_event, cudaEventDisableTiming));
+    }
+    if (cuda_ctx->ashlar_copy_done_event == nullptr) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx->ashlar_copy_done_event, cudaEventDisableTiming));
+    }
+    cuda_ctx->ashlar_overlap_enabled = true;
+    if (first_in_batch) {
+        CUDA_CHECK(cudaEventRecord(cuda_ctx->ashlar_compute_ready_event, cuda_ctx->stream()));
+        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->ashlar_copy_stream, cuda_ctx->ashlar_compute_ready_event, 0));
+    }
+
+    auto & ex = ashlar_get_extra(cuda_ctx);
+    const uint8_t * hsrc = (const uint8_t *) data;
+    size_t pos = 0;
+    while (pos < size) {
+        const size_t chunk = std::min(size - pos, ashlar_cuda_extra_state::STAGE_BYTES);
+        int si = -1;
+        int first_unalloc = -1;
+        for (int probe = 0; probe < ashlar_cuda_extra_state::STAGE_SLOTS; ++probe) {
+            const int cand = (ex.stage_cursor + probe) % ashlar_cuda_extra_state::STAGE_SLOTS;
+            if (ex.stage_buf[cand] == nullptr) {
+                if (first_unalloc < 0) first_unalloc = cand;
+                continue;
+            }
+            if (!ex.stage_in_use[cand]) {
+                si = cand;
+                break;
+            }
+            const cudaError_t q = cudaEventQuery(ex.stage_ev[cand]);
+            if (q == cudaSuccess) {
+                ex.stage_in_use[cand] = false;
+                si = cand;
+                break;
+            }
+            if (q != cudaErrorNotReady) {
+                CUDA_CHECK(q);
+            }
+        }
+        if (si < 0) {
+            si = first_unalloc >= 0 ? first_unalloc : (ex.stage_cursor % ashlar_cuda_extra_state::STAGE_SLOTS);
+        }
+        ex.stage_cursor = (si + 1) % ashlar_cuda_extra_state::STAGE_SLOTS;
+
+        if (ex.stage_buf[si] == nullptr) {
+            void * ptr = nullptr;
+            if (cudaHostAlloc(&ptr, ashlar_cuda_extra_state::STAGE_BYTES, cudaHostAllocWriteCombined) != cudaSuccess) {
+                (void) cudaGetLastError();
+                if (cudaHostAlloc(&ptr, ashlar_cuda_extra_state::STAGE_BYTES, cudaHostAllocDefault) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    CUDA_CHECK(cudaMemcpyAsync((uint8_t *) tensor->data + offset + pos, hsrc + pos, size - pos, cudaMemcpyHostToDevice, cuda_ctx->ashlar_copy_stream));
+                    return;
+                }
+            }
+            ex.stage_buf[si] = (uint8_t *) ptr;
+            CUDA_CHECK(cudaEventCreateWithFlags(&ex.stage_ev[si], cudaEventDisableTiming));
+            ex.stage_in_use[si] = false;
+        }
+        if (ex.stage_in_use[si]) {
+            CUDA_CHECK(cudaEventSynchronize(ex.stage_ev[si]));
+            ex.stage_in_use[si] = false;
+        }
+        memcpy(ex.stage_buf[si], hsrc + pos, chunk);
+        CUDA_CHECK(cudaMemcpyAsync((uint8_t *) tensor->data + offset + pos, ex.stage_buf[si], chunk, cudaMemcpyHostToDevice, cuda_ctx->ashlar_copy_stream));
+        CUDA_CHECK(cudaEventRecord(ex.stage_ev[si], cuda_ctx->ashlar_copy_stream));
+        ex.stage_in_use[si] = true;
+        pos += chunk;
+    }
+}
+
 static void ggml_backend_cuda_ashlar_copy_commit(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_cuda_set_device(cuda_ctx->device);
@@ -5290,6 +5377,7 @@ static void ggml_backend_cuda_ashlar_stage_2d_async(
         if (ex.stage_buf[si] == nullptr) {
             void * ptr = nullptr;
             if (cudaHostAlloc(&ptr, ashlar_cuda_extra_state::STAGE_BYTES, cudaHostAllocWriteCombined) != cudaSuccess) {
+                (void) cudaGetLastError();
                 if (cudaHostAlloc(&ptr, ashlar_cuda_extra_state::STAGE_BYTES, cudaHostAllocDefault) != cudaSuccess) {
                     (void) cudaGetLastError();
                     CUDA_CHECK(cudaMemcpy2DAsync(
@@ -5449,6 +5537,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_ashlar_copy_async") == 0) {
         return (void *)ggml_backend_cuda_ashlar_copy_async;
+    }
+    if (strcmp(name, "ggml_backend_ashlar_stage_copy_async") == 0) {
+        return (void *)ggml_backend_cuda_ashlar_stage_copy_async;
     }
     if (strcmp(name, "ggml_backend_ashlar_copy_commit") == 0) {
         return (void *)ggml_backend_cuda_ashlar_copy_commit;

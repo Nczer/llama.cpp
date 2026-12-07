@@ -23,6 +23,10 @@
 #include "models/models.h"
 
 #include "ggml.h"
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 #include "ggml-cpp.h"
 
 #include <algorithm>
@@ -4417,4 +4421,99 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
     }
 
     return n_tokens * (uint32_t) tensor->ne[0];
+}
+
+bool llama_model_sample_engram_map(
+        const struct llama_model * model,
+        uint32_t max_cells,
+        struct llama_engram_residency_map * out_map) {
+    if (model == nullptr || out_map == nullptr ||
+        model->per_layer_tok_embd == nullptr || model->per_layer_tok_embd->data == nullptr) {
+        return false;
+    }
+    *out_map = {};
+    const ggml_tensor * t = model->per_layer_tok_embd;
+    const size_t nbytes = ggml_nbytes(t);
+    if (nbytes == 0) {
+        return false;
+    }
+
+    const uint32_t n_cells = std::clamp<uint32_t>(max_cells == 0 ? 64 : max_cells, 1, LLAMA_ENGRAM_MAP_MAX_CELLS);
+    out_map->total_bytes = (uint64_t) nbytes;
+    out_map->n_sampled   = n_cells;
+
+    const bool is_host = (t->buffer == nullptr) || ggml_backend_buffer_is_host(t->buffer);
+    if (!is_host) {
+        out_map->on_gpu         = true;
+        out_map->resident_bytes = (uint64_t) nbytes;
+        for (uint32_t i = 0; i < n_cells; ++i) {
+            out_map->heat[i] = 15;
+        }
+        return true;
+    }
+
+    out_map->on_gpu = false;
+#if defined(__linux__)
+    const long ps_raw = sysconf(_SC_PAGESIZE);
+    const size_t page_sz = (ps_raw > 0) ? (size_t) ps_raw : 4096;
+    const uintptr_t raw_beg = (uintptr_t) t->data;
+    const uintptr_t raw_end = raw_beg + nbytes;
+    const uintptr_t aln_beg = raw_beg & ~(page_sz - 1);
+    const uintptr_t aln_end = (raw_end + page_sz - 1) & ~(page_sz - 1);
+    const size_t total_pages = (aln_end > aln_beg) ? (aln_end - aln_beg) / page_sz : 0;
+    if (total_pages == 0) {
+        return true;
+    }
+
+    // Probe up to 4 windows of 16 contiguous pages (64 pages = 256 KiB) per bucket via mincore(2)
+    // without faulting any cold pages from NVMe.
+    constexpr size_t PROBE_PAGES   = 16;
+    constexpr size_t PROBE_WINDOWS = 4;
+    unsigned char vec[PROBE_PAGES];
+
+    uint64_t grand_res   = 0;
+    uint64_t grand_total = 0;
+
+    for (uint32_t i = 0; i < n_cells; ++i) {
+        const size_t p0 = (size_t) (((uint64_t) i * total_pages) / n_cells);
+        const size_t p1 = std::max<size_t>(p0 + 1, (size_t) (((uint64_t) (i + 1) * total_pages) / n_cells));
+        const size_t span = p1 - p0;
+
+        uint32_t b_res   = 0;
+        uint32_t b_total = 0;
+
+        if (span <= PROBE_PAGES * PROBE_WINDOWS) {
+            for (size_t off = 0; off < span; off += PROBE_PAGES) {
+                const size_t cnt = std::min<size_t>(PROBE_PAGES, span - off);
+                if (mincore((void *) (aln_beg + (p0 + off) * page_sz), cnt * page_sz, vec) == 0) {
+                    for (size_t k = 0; k < cnt; ++k) {
+                        b_res += (vec[k] & 1u);
+                    }
+                    b_total += (uint32_t) cnt;
+                }
+            }
+        } else {
+            for (size_t w = 0; w < PROBE_WINDOWS; ++w) {
+                const size_t off = (w * (span - PROBE_PAGES)) / (PROBE_WINDOWS - 1);
+                if (mincore((void *) (aln_beg + (p0 + off) * page_sz), PROBE_PAGES * page_sz, vec) == 0) {
+                    for (size_t k = 0; k < PROBE_PAGES; ++k) {
+                        b_res += (vec[k] & 1u);
+                    }
+                    b_total += (uint32_t) PROBE_PAGES;
+                }
+            }
+        }
+
+        if (b_total > 0) {
+            out_map->heat[i] = (uint8_t) std::min<uint32_t>(15, (b_res * 15u + b_total / 2u) / b_total);
+            grand_res   += b_res;
+            grand_total += b_total;
+        }
+    }
+
+    if (grand_total > 0) {
+        out_map->resident_bytes = (uint64_t) ((double) nbytes * (double) grand_res / (double) grand_total);
+    }
+#endif
+    return true;
 }

@@ -586,6 +586,8 @@ static constexpr const char * SERVER_MONITOR_HTML = R"HTML(<!doctype html>
   --t-ram: #9a9a9a;
   --t-disk: #e2e2e2;
   --t-disk-stroke: #c8c8c8;
+  --t-engram: #7c5cdb;
+  --t-engram-stroke: #6244b8;
   --t-miss: #b8733e;
   --gut: 32px;
   --head: 54px;
@@ -620,6 +622,8 @@ static constexpr const char * SERVER_MONITOR_HTML = R"HTML(<!doctype html>
   --t-ram: #666666;
   --t-disk: #1f1f1f;
   --t-disk-stroke: #343434;
+  --t-engram: #8b6ce8;
+  --t-engram-stroke: #4a3b7a;
   --t-miss: #c6a679;
   color-scheme: dark;
 }
@@ -664,7 +668,6 @@ td, th, .num, .mono { font-family: var(--lm-mono); font-variant-numeric: tabular
 .brand:hover { opacity: .78; }
 .brand svg { width: 20px; height: 20px; display: block; flex: none; }
 .crumb { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 0 1 auto; }
-.crumb-sep { color: var(--raised); font: 300 20px/1 var(--lm-font); flex: none; }
 .model-name {
   font: 500 13.5px/1.1 var(--lm-mono); color: var(--fg);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 34vw;
@@ -790,6 +793,7 @@ main {
 .exp-map polygon.t1 { fill: var(--t-ram); }
 .exp-map polygon.t2 { fill: var(--warn); }
 .exp-map polygon.t3 { fill: var(--t-disk); stroke: var(--t-disk-stroke); stroke-width: .75; }
+.exp-map polygon.t4 { fill: var(--t-engram); stroke: var(--t-engram-stroke); stroke-width: .75; }
 .exp-map polygon.miss { stroke: var(--t-miss); stroke-width: 1.3; }
 .exp-map polygon.off { fill: none; stroke: var(--raised); stroke-width: .85; fill-opacity: 1; }
 .exp-foot {
@@ -906,11 +910,11 @@ main {
 /* ---------- Clean Borderless Table (Basalt style) ---------- */
 .sec-hd {
   display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
-  margin-bottom: 8px;
+  margin-bottom: 8px; flex-wrap: wrap;
 }
 .sec-hd h3 {
   font: 500 11.5px/1 var(--lm-mono); color: var(--fg-2);
-  text-transform: uppercase; letter-spacing: .1em;
+  text-transform: uppercase; letter-spacing: .1em; white-space: nowrap;
 }
 .sec-hd span { font: 400 12px/1 var(--lm-mono); color: var(--fg-3); }
 .table-wrap { overflow-x: auto; }
@@ -1132,9 +1136,18 @@ main {
 }
 @media (max-width: 680px) {
   :root { --gut: 16px; }
+  .top { gap: 10px; }
   .hero { grid-template-columns: minmax(0, 1fr); }
   .scard-secs { grid-template-columns: minmax(0, 1fr); gap: 14px; }
   .model-spec { display: none; }
+  .model-name { max-width: 44vw; }
+  .exp-foot { flex-wrap: wrap; white-space: normal; }
+  .kv-blk .sec-hd > span { white-space: nowrap; }
+  /* Tabs: let the list scroll instead of pushing the mmproj chip off-screen */
+  .tabs-list { overflow-x: auto; min-width: 0; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
+  .tabs-list::-webkit-scrollbar { display: none; }
+  .tab-btn { padding: 13px 10px 12px; }
+  #mm-chip { white-space: nowrap; flex: none; font-size: 11px; }
 }
 </style>
 <script>
@@ -1170,15 +1183,12 @@ main {
       <path d="M600 392L504.249 558L504.137 557.929C487.252 584.069 458.193 600 426.864 600H120L240 392H600Z" fill="currentColor"/>
       <path d="M240 392H0L199.602 46.0254C216.032 17.5463 246.411 3.25756e-05 279.29 0H466.154L240 392Z" fill="currentColor"/>
     </svg>
-    <span>llama.cpp</span>
   </a>
   <div class="crumb">
-    <span class="crumb-sep" aria-hidden="true">/</span>
     <span class="model-name" id="hdr-model">Connecting&hellip;</span>
     <span class="model-spec" id="hdr-spec"></span>
   </div>
   <span class="grow"></span>
-  <span class="hdr-chip" id="hdr-vision" hidden title="KV-pruned vision embedding cache"></span>
   <button type="button" class="hdr-btn accent" id="btn-sleep" hidden title="Discard model from VRAM while keeping KV in RAM">Sleep</button>
   <button type="button" class="hdr-btn" id="btn-theme" title="Toggle light/dark theme">&#x25D0;</button>
   <span class="hdr-state" id="hdr-state" data-s="idle">
@@ -1245,7 +1255,7 @@ main {
       <button type="button" class="tab-btn" data-tab="logs">Logs <span class="tab-cnt" id="tab-log-cnt">0</span></button>
     </div>
     <span class="grow"></span>
-    <span class="small mono muted" id="mm-chip"></span>
+    <span class="small mono muted" id="mm-chip" title="KV-pruned vision embedding cache"></span>
   </nav>
 
   <!-- Tab 1: Per-Slot Cards + KV & Prompt Cache + Recent Requests -->
@@ -1507,12 +1517,20 @@ function renderExperts(d) {
     return;
   }
 
+  const eng = d && d.engram_map && Array.isArray(d.engram_map.heat) && d.engram_map.heat.length > 0 ? d.engram_map : null;
+  const engLegHtml = eng
+    ? `<div><span><i style="--c:var(--t-engram);opacity:.78;box-shadow:inset 0 0 0 1px var(--t-engram-stroke)"></i>Engram</span><b>${(eng.resident_pct || 0).toFixed(0)}% ${eng.on_gpu ? 'VRAM' : 'RAM'}</b></div>`
+    : '';
+  const engSub = eng
+    ? ` · Engram ${(eng.resident_mib / 1024).toFixed(1)}/${(eng.total_mib / 1024).toFixed(1)} GiB`
+    : '';
+
   if (em && Array.isArray(em.tier) && em.tier.length > 0) {
     $('exp-title').textContent = 'Experts';
     const pinSub = (em.total_blob_mib > 0 && em.disk > 0)
       ? ` · pinned ${(em.pinned_mib / 1024).toFixed(1)} / ${(em.total_blob_mib / 1024).toFixed(1)} GiB`
       : '';
-    $('exp-sub').textContent = `${fmt(em.vram)} / ${fmt(em.total)} in VRAM${pinSub}`;
+    $('exp-sub').textContent = `${fmt(em.vram)} / ${fmt(em.total)} in VRAM${pinSub}${engSub}`;
     const tot = em.total || em.tier.length;
     const vramPct = tot > 0 ? (100 * (em.vram || 0)) / tot : 0;
     const ramPct  = tot > 0 ? (100 * (em.ram  || 0)) / tot : 0;
@@ -1522,6 +1540,7 @@ function renderExperts(d) {
       `<div><span><i style="--c:var(--t-vram);opacity:.78"></i>VRAM</span><b>${vramPct.toFixed(1)}%</b></div>` +
       `<div><span><i style="--c:var(--t-ram);opacity:.58"></i>RAM</span><b>${ramPct.toFixed(1)}%</b></div>` +
       (em.disk > 0 ? `<div><span><i style="--c:var(--t-disk);opacity:.72;box-shadow:inset 0 0 0 1px var(--t-disk-stroke)"></i>mmap</span><b>${diskPct.toFixed(1)}%</b></div>` : '') +
+      engLegHtml +
       (hitPct != null ? `<div><span>Decode hit</span><b>${hitPct.toFixed(1)}%</b></div>` : '');
     const cls = em.tier.map((t, i) => `t${t <= 3 ? t : 1}${em.miss && em.miss[i] ? ' miss' : ''}`);
     const op  = em.tier.map((t, i) => {
@@ -1530,25 +1549,50 @@ function renderExperts(d) {
       if (t === 3) return (0.45 + 0.35 * (h / 15)).toFixed(2);
       return (0.38 + 0.48 * (h / 15)).toFixed(2);
     });
+    if (eng) {
+      for (let i = 0; i < eng.heat.length; i++) {
+        cls.push('t4');
+        op.push((0.18 + 0.76 * ((eng.heat[i] || 0) / 15)).toFixed(2));
+      }
+    }
     paintHexMap(cls, op);
     const missCount = em.miss ? em.miss.reduce((a, b) => a + (b ? 1 : 0), 0) : 0;
     foot.innerHTML =
-      `<span>${fmt(em.sampled)} sampled</span>` +
-      `<span>Brighter = hotter &middot; <i>outline</i> = recent miss${missCount ? ` (${missCount})` : ''}</span>`;
-    mapEl.title = `${fmt(em.sampled)} of ${fmt(tot)} experts sampled. Teal: VRAM. Gray: pinned RAM. Recessed dark: unpinned mmap (SSD/page cache). Ochre outline: recently fetched.`;
+      `<span>${fmt(em.sampled)} experts${eng ? ` + ${fmt(eng.sampled)} engram` : ''}</span>` +
+      `<span>Brighter = hotter/warmer &middot; <i>outline</i> = recent miss${missCount ? ` (${missCount})` : ''}</span>`;
+    mapEl.title = `${fmt(em.sampled)} of ${fmt(tot)} experts sampled. Teal: VRAM. Gray: pinned RAM. Recessed dark: unpinned MoE mmap.${eng ? ' Violet: Engram table (brighter = warm in RAM page cache, dim = cold on NVMe).' : ''} Ochre outline: recently fetched.`;
     return;
   }
 
   $('exp-title').textContent = vram.active ? 'Experts' : 'Residency';
-  $('exp-sub').textContent = '';
+  $('exp-sub').textContent = eng ? `Engram ${(eng.resident_mib / 1024).toFixed(1)} / ${(eng.total_mib / 1024).toFixed(1)} GiB in ${eng.on_gpu ? 'VRAM' : 'RAM'}` : '';
   const N = 240;
   const gpus = (d && d.gpus) || [];
   const gpuUsed = gpus.reduce((a, g) => a + (g.vram_used_bytes || 0), 0);
   if (gpuUsed > 0) {
-    leg.innerHTML = `<div><span><i style="--c:var(--t-vram)"></i>GPU VRAM</span><b>100%</b></div>`;
-    const cls = Array(N).fill('t0 flat');
-    paintHexMap(cls, cls.map(() => ''));
-    foot.innerHTML = `<span>All weights in VRAM (${gb(gpuUsed)} GB)</span><span>No host spill</span>`;
+    if (eng) {
+      const gpuMib = gpuUsed / (1024 * 1024);
+      const totMib = gpuMib + (eng.total_mib || 0);
+      const vramPct = totMib > 0 ? (100 * gpuMib) / totMib : 100;
+      leg.innerHTML =
+        `<div><span><i style="--c:var(--t-vram)"></i>GPU VRAM</span><b>${vramPct.toFixed(1)}%</b></div>` +
+        engLegHtml;
+      const nGpu = Math.max(48, N - eng.heat.length);
+      const cls = Array(nGpu).fill('t0 flat');
+      const op  = Array(nGpu).fill('');
+      for (let i = 0; i < eng.heat.length; i++) {
+        cls.push('t4');
+        op.push((0.18 + 0.76 * ((eng.heat[i] || 0) / 15)).toFixed(2));
+      }
+      paintHexMap(cls, op);
+      foot.innerHTML = `<span>All MoE in VRAM (${gb(gpuUsed)} GB)</span><span>Violet: Engram (brighter = RAM page cache, dim = NVMe)</span>`;
+      mapEl.title = `Teal: GPU VRAM (${gb(gpuUsed)} GB). Violet: Engram table (${(eng.resident_mib / 1024).toFixed(1)} / ${(eng.total_mib / 1024).toFixed(1)} GiB warm in ${eng.on_gpu ? 'VRAM' : 'RAM page cache'}).`;
+    } else {
+      leg.innerHTML = `<div><span><i style="--c:var(--t-vram)"></i>GPU VRAM</span><b>100%</b></div>`;
+      const cls = Array(N).fill('t0 flat');
+      paintHexMap(cls, cls.map(() => ''));
+      foot.innerHTML = `<span>All weights in VRAM (${gb(gpuUsed)} GB)</span><span>No host spill</span>`;
+    }
   } else {
     leg.innerHTML = '';
     const cls = Array(N).fill('off');
@@ -1647,6 +1691,8 @@ function renderSlots(d) {
         <b>Slot ${s.id}</b>
         <span class="phase-pill ${pCls}">${esc(pLabel)}</span>
         ${s.session_id ? `<span class="sess-pill" title="Session affinity: ${esc(s.session_id)}">session: ${esc(s.session_id)}</span>` : ''}
+        ${!isBusy && (s.kv_tokens || 0) > 0 ? '<span class="phase-pill answering" title="Idle slot keeps its KV in the pool — not evicted; next request for this session resumes instantly">kv held</span>' : ''}
+        ${!isBusy && (s.kv_tokens || 0) === 0 && (s.checkpoints_count || 0) === 0 && (s.prompt_total || 0) > 0 ? '<span class="phase-pill idle" title="KV evicted to the RAM prompt cache; restored on the next request">kv → ram</span>' : ''}
         <span class="grow"></span>
         <span>KV ${fmt(s.kv_tokens || 0)} tok</span>
       </div>
@@ -1929,22 +1975,13 @@ function applyStatus(d) {
   hdrSt.dataset.s = state;
   const [, phTxt] = phaseInfo(live.phase || state);
   const stText = state === 'generating'
-    ? `${phTxt} · ${fmt(live.decode_tps, 1)} t/s`
+    ? phTxt
     : state === 'reading' ? 'Reading prompt'
     : state === 'queued' ? `Queued (${live.queued})`
     : state === 'sleeping' ? 'Sleeping (KV in RAM)'
     : state === 'unloaded' ? 'Unloaded'
     : 'Idle';
   $('hdr-state-txt').textContent = stText;
-
-  // Vision cache pill
-  const vChip = $('hdr-vision');
-  if (vc.embd_entries > 0 || vc.hits_layout > 0 || vc.hits_embd > 0) {
-    vChip.hidden = false;
-    vChip.textContent = `Vision ${vc.embd_entries || 0} (${mb(vc.bytes || 0)} MiB · ${fmt((vc.hits_layout || 0) + (vc.hits_embd || 0))} hits)`;
-  } else {
-    vChip.hidden = true;
-  }
 
   // Sleep / Wake button
   const sBtn = $('btn-sleep');
@@ -2041,10 +2078,15 @@ function applyStatus(d) {
     }
   }
 
-  // mmproj chip on tab bar
-  $('mm-chip').textContent = mm.configured
+  // mmproj chip on tab bar; vision cache stats fold into its parens
+  let mmTxt = mm.configured
     ? 'mmproj: ' + (mm.loaded ? (mm.on_gpu ? 'GPU' : 'CPU') : 'unloaded (on-demand)')
     : '';
+  const vHits = (vc.hits_layout || 0) + (vc.hits_embd || 0);
+  if (mmTxt && (vc.embd_entries > 0 || vHits > 0)) {
+    mmTxt += ` (${vc.embd_entries || 0} embd · ${mb(vc.bytes || 0)} MiB · ${fmt(vHits)} hits)`;
+  }
+  $('mm-chip').textContent = mmTxt;
 
   // Hero Col 3: Experts Honeycomb
   renderExperts(d);

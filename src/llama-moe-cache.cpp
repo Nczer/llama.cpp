@@ -1052,13 +1052,16 @@ struct llama_moe_cache::impl {
     host_unreg_fn ashlar_unreg_fn     = nullptr;
     bool          ashlar_pin_disabled = false;
     size_t        ashlar_pin_hard_cap = 0; // non-zero when LLAMA_ASHLAR_PIN_MIB explicitly caps total pinned bytes
+    const llama_model * model_ref     = nullptr;
+    bool          direct_io_disabled  = false;
 
     int32_t *             ids_pinned              = nullptr;
     size_t                ids_pinned_cap          = 0;
     host_unreg_fn         ids_pinned_unreg        = nullptr;
     spin_sync_fn          cuda_spin_sync          = nullptr;
-    ashlar_copy_async_fn     cuda_ashlar_copy_async     = nullptr;
-    ashlar_copy_commit_fn    cuda_ashlar_copy_commit    = nullptr;
+    ashlar_copy_async_fn     cuda_ashlar_copy_async       = nullptr;
+    ashlar_copy_async_fn     cuda_ashlar_stage_copy_async = nullptr;
+    ashlar_copy_commit_fn    cuda_ashlar_copy_commit      = nullptr;
     ashlar_copy_2d_fn        cuda_ashlar_copy_2d        = nullptr;
     ashlar_stream_handoff_fn cuda_ashlar_stream_handoff = nullptr;
     bool                     slot_maps_pinned           = false;
@@ -1547,6 +1550,7 @@ struct llama_moe_cache::impl {
                     }
                 }
             }
+            model_ref = &model;
             if (mapped > 0) {
                 const char * env_direct_io = getenv("LLAMA_MOE_CACHE_DIRECT_IO");
                 const size_t mem_after     = llama_moe_cache_mem_available();
@@ -1560,6 +1564,7 @@ struct llama_moe_cache::impl {
                 bool direct_io = mem_after > 0 && unpinned_mapped > 0 && (double) unpinned_mapped > 1.2*(double) mem_avail;
                 if (env_direct_io != nullptr && *env_direct_io != '\0') {
                     direct_io = atoi(env_direct_io) != 0;
+                    direct_io_disabled = !direct_io;
                 }
                 LLAMA_LOG_INFO("%s: %.2f GiB of mmap'd host experts (%.2f GiB unpinned), %.2f GiB of memory available, direct I/O %s%s\n", __func__,
                     mapped/1024.0/1024.0/1024.0, unpinned_mapped/1024.0/1024.0/1024.0, mem_avail/1024.0/1024.0/1024.0, direct_io ? "on" : "off",
@@ -1886,6 +1891,25 @@ struct llama_moe_cache::impl {
                 LLAMA_LOG_INFO("llama_moe_cache: dynamically unpinned %.1f MiB (%zu chunks) for KV/OS RAM headroom (MemAvailable=%.1f MiB -> pinned %.2f/%.2f GiB)\n",
                     released / (1024.0 * 1024.0), n_unpinned, avail / (1024.0 * 1024.0),
                     cur_pinned / 1073741824.0, tot_blobs / 1073741824.0);
+                // Lazily enable pipelined O_DIRECT if unpinned overflow now exceeds available page-cache RAM
+                const size_t unpinned_now = tot_blobs > cur_pinned ? (tot_blobs - cur_pinned) : 0;
+                const size_t avail_now    = query_mem_available_bytes();
+                if (!reader && !direct_io_disabled && model_ref != nullptr && !no_alloc_flag &&
+                    avail_now > 0 && (double) unpinned_now > 1.2 * (double) avail_now) {
+                    std::vector<ggml_backend_t> cache_backends;
+                    for (const device & d : devices) {
+                        if (d.host_bytes > 0) {
+                            cache_backends.push_back(d.backend);
+                        }
+                    }
+                    reader = std::make_unique<moe_cache_reader>(*model_ref, cache_backends);
+                    if (reader->stages.empty()) {
+                        reader.reset();
+                    } else {
+                        LLAMA_LOG_INFO("llama_moe_cache: enabled pipelined direct I/O after dynamic host-pin shrink (%.2f GiB unpinned vs %.2f GiB available)\n",
+                            unpinned_now / 1073741824.0, avail_now / 1073741824.0);
+                    }
+                }
             }
             return -(int64_t) released;
         }
@@ -1956,6 +1980,9 @@ struct llama_moe_cache::impl {
             }
             if (!cuda_ashlar_copy_async) {
                 cuda_ashlar_copy_async = (ashlar_copy_async_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_ashlar_copy_async");
+            }
+            if (!cuda_ashlar_stage_copy_async) {
+                cuda_ashlar_stage_copy_async = (ashlar_copy_async_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_ashlar_stage_copy_async");
             }
             if (!cuda_ashlar_copy_commit) {
                 cuda_ashlar_copy_commit = (ashlar_copy_commit_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_ashlar_copy_commit");
@@ -2179,7 +2206,11 @@ struct llama_moe_cache::impl {
                 return;
             }
             if (use_copy_stream) {
-                cuda_ashlar_copy_async(backend, bank, host_base + s_off, d_off, sz, !did_copy_stream);
+                if (!is_pinned && cuda_ashlar_stage_copy_async != nullptr) {
+                    cuda_ashlar_stage_copy_async(backend, bank, host_base + s_off, d_off, sz, !did_copy_stream);
+                } else {
+                    cuda_ashlar_copy_async(backend, bank, host_base + s_off, d_off, sz, !did_copy_stream);
+                }
                 did_copy_stream = true;
             } else {
                 ggml_backend_tensor_set_async(backend, bank, host_base + s_off, d_off, sz);
@@ -2520,7 +2551,7 @@ struct llama_moe_cache::impl {
             sm[e.expert]       = slot;
             g.lru.key_of[slot] = key;
             g.lru.crf[key]     = std::max(e.crf, 1.0f);
-            g.lru.last_use[key] = 0;
+            g.lru.last_use[key] = g.lru.clock[e.il];
             g.lru.n_filled++;
             g.lru.move(slot, g.lru.class_of(key));
             loaded++;
@@ -3457,8 +3488,8 @@ bool llama_moe_cache::upload_experts_strided(const ggml_tensor * w, ggml_tensor 
             const uint8_t * cur  = (const uint8_t *) w->data;
             if (cur >= base) {
                 const size_t blob_off = (size_t) (cur - base) + src_offset;
-                if (blob_off < l.pinned_bytes) {
-                    return false; // pinned in host RAM: keep zero-copy pinned DMA
+                if (blob_off + size <= l.pinned_bytes) {
+                    return false; // fully pinned in host RAM: keep zero-copy pinned DMA
                 }
             }
         }

@@ -458,9 +458,16 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
 
                 if constexpr (use_sparse) {
                     const int32_t index = i < i_sup ? indices[k_VKQ_0 + i] : -1;
-                    tile_mask[j_sram*(nbatch_fa + 8) + i] = index >= 0
-                        ? (mask_h ? mask_h[int64_t(j_vram)*stride_mask + index] : half(0.0f))
-                        : half(-INFINITY);
+                    if (index < 0) {
+                        tile_mask[j_sram*(nbatch_fa + 8) + i] = half(-INFINITY);
+                    } else if (!mask_h) {
+                        tile_mask[j_sram*(nbatch_fa + 8) + i] = half(0.0f);
+                    } else if (stride_mask == 0) {
+                        const uint8_t qbits = ((const uint8_t *) mask_h)[k_VKQ_0 + i];
+                        tile_mask[j_sram*(nbatch_fa + 8) + i] = (qbits & (1u << j_sram)) ? half(0.0f) : half(-INFINITY);
+                    } else {
+                        tile_mask[j_sram*(nbatch_fa + 8) + i] = mask_h[int64_t(j_vram)*stride_mask + index];
+                    }
                 } else {
                     tile_mask[j_sram*(nbatch_fa + 8) + i] = i < i_sup ? mask_h[int64_t(j_vram)*stride_mask + k_VKQ_0 + i] : half(0.0f);
                 }
@@ -1983,7 +1990,9 @@ static __global__ void flash_attn_ext_f16(
         const float2 * Q_f2   = Q + s03*sequence + s02*zt_Q;
         const T_K    * K_h2   = K + s13*sequence + s12*z_KV;
         const half   * mask_h = !mask ? nullptr :
-            mask + s33*(sequence % ne33) + s32*(zt_Q % ne32);
+            (use_sparse && s31 == 0
+                ? (const half *) (((const uint8_t *) mask) + (int64_t(sequence % ne33)*iter_j + jt)*ne11)
+                : mask + s33*(sequence % ne33) + s32*(zt_Q % ne32));
         float2       * dstk   = ((float2 *) dst) + (sequence*ne01.z*ne02 + zt_Q) * (DV/2);
 
         const T_V   * V_h2 = V_is_K_view ? (const T_V *) K_h2 : V + s23*sequence + s22*z_KV;
@@ -2037,7 +2046,9 @@ static __global__ void flash_attn_ext_f16(
     const float2 * Q_f2   = Q + s03*sequence + s02*zt_Q;
     const T_K    * K_h2   = K + s13*sequence + s12*z_KV;
     const half   * mask_h = !mask ? nullptr :
-        mask + s33*(sequence % ne33) + s32*(zt_Q % ne32);
+        (use_sparse && s31 == 0
+            ? (const half *) (((const uint8_t *) mask) + (int64_t(sequence % ne33)*iter_j + jt)*ne11)
+            : mask + s33*(sequence % ne33) + s32*(zt_Q % ne32));
     float2       * dstk   = ((float2 *) dst) + (sequence*ne01.z*ne02 + zt_Q) * (DV/2);
 
     const T_V   * V_h2 = V_is_K_view ? (const T_V *) K_h2 : V + s23*sequence + s22*z_KV;

@@ -5,22 +5,22 @@ benchmark harness for llama-server (MoE cache, Ashlar, MTP, n-gram, CUDA/Vulkan)
 
 Examples:
   # Benchmark a preset directly from config.ini (inherits [*] + [Preset])
-  ./scripts/ashlar_bench.py --config /mnt/Fast/llama.cpp/config.ini --preset Qwen4-35B-A3B-Q4_K_XL
+  ./scripts/ashlar_bench.py --config /path/to/config.ini --preset Qwen4-35B-A3B-Q4_K_XL
 
   # Quick 3-case smoke test (~25s) and save baseline JSON
-  ./scripts/ashlar_bench.py --config /mnt/Fast/llama.cpp/config.ini --preset Qwen4-35B-A3B-Q4_K_XL --quick --save baseline.json
+  ./scripts/ashlar_bench.py --config /path/to/config.ini --preset Qwen4-35B-A3B-Q4_K_XL --quick --save baseline.json
 
   # Compare a new build or flag tweak against a saved baseline (checks speed + greedy hash parity)
-  ./scripts/ashlar_bench.py --config /mnt/Fast/llama.cpp/config.ini --preset Qwen4-35B-A3B-Q4_K_XL --quick --compare baseline.json
+  ./scripts/ashlar_bench.py --config /path/to/config.ini --preset Qwen4-35B-A3B-Q4_K_XL --quick --compare baseline.json
 
   # Benchmark an already-running llama-server (no new process spawned)
   ./scripts/ashlar_bench.py --url http://127.0.0.1:8080 --model Qwen4-35B-A3B --quick
 
   # Compare custom flags on top of a preset (use -- before raw llama-server flags)
-  ./scripts/ashlar_bench.py --config /mnt/Fast/llama.cpp/config.ini --preset Qwen4-35B-A3B-Q4_K_XL --quick -- --spec-type draft-mtp --spec-draft-n-max 3
+  ./scripts/ashlar_bench.py --config /path/to/config.ini --preset Qwen4-35B-A3B-Q4_K_XL --quick -- --spec-type draft-mtp --spec-draft-n-max 3
 
   # Calibrate optimal speculative / borrow knobs for a new model or hardware and print config.ini snippet
-  ./scripts/ashlar_bench.py --config /mnt/Fast/llama.cpp/config.ini --preset Qwen4-35B-A3B-Q4_K_XL --calibrate
+  ./scripts/ashlar_bench.py --config /path/to/config.ini --preset Qwen4-35B-A3B-Q4_K_XL --calibrate
 """
 
 import argparse

@@ -179,8 +179,17 @@ static __global__ void top_k_mask_indices_kernel(
                 if (!blocks) {
                     live = (p < n_kv);
                 } else {
-                    const int32_t c0 = blocks[p*sb1];
-                    live = (c0 >= 0 && c0 < n_kv);
+                    // Require every cell in the block to be in [0, n_kv) so compacted output
+                    // never contains interior -1 sentinels before subsequent blocks or extra cells.
+                    bool all_valid = true;
+                    for (int64_t k = 0; k < n_blk; ++k) {
+                        const int32_t ck = blocks[k*sb0 + p*sb1];
+                        if (ck < 0 || ck >= n_kv) {
+                            all_valid = false;
+                            break;
+                        }
+                    }
+                    live = all_valid;
                 }
             }
         }
@@ -228,11 +237,22 @@ static __global__ void top_k_mask_indices_kernel(
     }
 
     if (tid == 0) {
-        int cur = row_count * (blocks ? (int) n_blk : 1);
+        const int extra_beg = row_count * (blocks ? (int) n_blk : 1);
+        int cur = extra_beg;
         for (int64_t j = 0; j < n_extra; ++j) {
             const int32_t c = extra[j*se0 + i1*se1 + i2*se2 + i3*se3];
             if (c >= 0 && c < n_kv && cur < n_sel) {
-                dst_row[cur++] = c;
+                // Deduplicate repeated tail_idxs entries (set_input_kpool pads partial pools by repeating the token's own cell).
+                bool dup = false;
+                for (int p = extra_beg; p < cur; ++p) {
+                    if (dst_row[p] == c) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    dst_row[cur++] = c;
+                }
             }
         }
         row_count = cur;

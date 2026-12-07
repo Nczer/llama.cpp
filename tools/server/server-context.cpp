@@ -4310,6 +4310,8 @@ private:
                     const bool vram_ok = llama_moe_cache_vram_get_status(ctx_tgt, &vram_st);
                     llama_moe_cache_expert_map exp_map = {};
                     const bool exp_map_ok = llama_moe_cache_sample_map(ctx_tgt, 480, &exp_map);
+                    llama_engram_residency_map eng_map = {};
+                    const bool eng_map_ok = llama_model_sample_engram_map(model_tgt, 96, &eng_map);
 
                     int32_t slots_processing = 0;
                     const server_slot * active_slot = nullptr;
@@ -4660,6 +4662,14 @@ private:
                         {"slot_details", std::move(slot_details_json)},
                         {"requests", reqs_json},
                         {"experts_map", exp_map_json},
+                        {"engram_map", eng_map_ok ? json{
+                            {"total_mib",    eng_map.total_bytes    / (1024.0 * 1024.0)},
+                            {"resident_mib", eng_map.resident_bytes / (1024.0 * 1024.0)},
+                            {"resident_pct", eng_map.total_bytes > 0 ? (100.0 * (double) eng_map.resident_bytes / (double) eng_map.total_bytes) : 0.0},
+                            {"on_gpu",       eng_map.on_gpu},
+                            {"sampled",      eng_map.n_sampled},
+                            {"heat",         std::vector<uint8_t>(eng_map.heat, eng_map.heat + eng_map.n_sampled)},
+                        } : json(nullptr)},
                     };
                     queue_results.send(std::move(res));
                 } break;
@@ -5385,11 +5395,17 @@ private:
                             const char * env = std::getenv("LLAMA_QSA_DIRECT_IDX");
                             return env == nullptr || std::atoi(env) != 0;
                         }();
-                        auto calc_qsa_bytes = [eff_n_kv, direct_qsa_idx](uint32_t ub) -> size_t {
-                            if (direct_qsa_idx && eff_n_kv >= 32768) {
+                        const size_t direct_qsa_min_kv = []() -> size_t {
+                            if (const char * env = std::getenv("LLAMA_QSA_DIRECT_IDX_MIN_KV"); env != nullptr && *env != '\0') {
+                                return (size_t) std::max(0, std::atoi(env));
+                            }
+                            return 8192ULL;
+                        }();
+                        auto calc_qsa_bytes = [eff_n_kv, direct_qsa_idx, direct_qsa_min_kv](uint32_t ub) -> size_t {
+                            if (direct_qsa_idx && eff_n_kv >= direct_qsa_min_kv) {
                                 // Direct I32 sparse index list eliminates the dense F16 [n_kv, ub] mask;
-                                // remaining O(n_kv * ub) scratch is pool_mask (0.5 B) + score (1.0 B) + margin + ~96 MiB indices.
-                                return (size_t) ub * eff_n_kv * 18ULL / 10ULL + 128ULL * 1024ULL * 1024ULL;
+                                // remaining O(n_kv * ub) scratch is pool_mask (0.5 B) + score (1.0 B) + margin + ~160 MiB union indices/qmask.
+                                return (size_t) ub * eff_n_kv * 18ULL / 10ULL + 160ULL * 1024ULL * 1024ULL;
                             }
                             return (size_t) ub * eff_n_kv * 42ULL / 10ULL;
                         };

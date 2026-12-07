@@ -505,7 +505,8 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     ggml_build_forward_expand(gf, res_hc);
 
     for (int il = 0; il < n_layer; ++il) {
-        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+        const auto capture = cparams.embeddings_layer_inp[il];
+        if (capture == LLAMA_LAYER_INPUT_DEFAULT) {
             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
             cb(res->t_layer_inp[il], "layer_inp", il);
             ggml_build_forward_expand(gf, res->t_layer_inp[il]);
@@ -523,6 +524,10 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 model.layers[il].hc_attn_down_inject,
                 il);
         ggml_tensor * cur = attn_mix.cur;
+        if (capture == LLAMA_LAYER_INPUT_ATTN_MIX) {
+            res->t_layer_inp[il] = cur;
+            cb(cur, "layer_inp", il);
+        }
 
         ggml_build_forward_expand(gf, cur);
 
@@ -904,7 +909,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
             if (const char * env = std::getenv("LLAMA_QSA_DIRECT_IDX_MIN_KV"); env != nullptr && *env != '\0') {
                 return (uint32_t) std::max(0, std::atoi(env));
             }
-            return 32768u;
+            return 8192u;
         }();
         if (inp_kpool->n_kv >= min_kv_direct_idx && (uint64_t) kpool * (uint64_t) n_pool >= inp_kpool->n_sel) {
             GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
