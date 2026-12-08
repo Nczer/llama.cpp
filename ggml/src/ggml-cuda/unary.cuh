@@ -93,6 +93,12 @@ void ggml_cuda_op_xielu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node);
 
+// fused ADD(a, b) -> SOFTPLUS -> MUL(c) on F32 tensors with 1D or full broadcast (GDN alpha gate)
+void ggml_cuda_op_add_softplus_mul(ggml_backend_cuda_context & ctx,
+                                   ggml_tensor *               add_node,
+                                   ggml_tensor *               sp_node,
+                                   ggml_tensor *               mul_node);
+
 void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_node, ggml_tensor * sqr_node);
 
 __device__ __forceinline__ float ggml_cuda_op_silu_single(float x) {

@@ -779,6 +779,65 @@ void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary
 
 /* fused relu + sqr */
 
+static __global__ void add_softplus_mul_f32(
+        const float * GGML_CUDA_RESTRICT a,
+        const float * GGML_CUDA_RESTRICT b,
+        const float * GGML_CUDA_RESTRICT c,
+        float * GGML_CUDA_RESTRICT dst,
+        int64_t ne0, int64_t ne1, int64_t ne2, int64_t total,
+        int64_t sa1, int64_t sa2, int64_t sa3,
+        bool    b_is_1d,
+        bool    c_is_1d) {
+    ggml_cuda_pdl_lc();
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) {
+        return;
+    }
+    ggml_cuda_pdl_sync();
+
+    const int64_t i0 = idx % ne0;
+    const int64_t r  = idx / ne0;
+    const int64_t i1 = r % ne1;
+    const int64_t t  = r / ne1;
+    const int64_t i2 = t % ne2;
+    const int64_t i3 = t / ne2;
+
+    const float av = a[i0 + i1 * sa1 + i2 * sa2 + i3 * sa3];
+    const float bv = b_is_1d ? b[i0] : b[idx];
+    const float cv = c_is_1d ? c[i0] : c[idx];
+    const float sp = op_softplus(av + bv);
+    dst[idx] = sp * cv;
+}
+
+void ggml_cuda_op_add_softplus_mul(ggml_backend_cuda_context & ctx,
+                                   ggml_tensor *               add_node,
+                                   ggml_tensor *               sp_node,
+                                   ggml_tensor *               mul_node) {
+    const ggml_tensor * a = ggml_are_same_shape(add_node->src[0], mul_node) ? add_node->src[0] : add_node->src[1];
+    const ggml_tensor * b = (a == add_node->src[0]) ? add_node->src[1] : add_node->src[0];
+    const ggml_tensor * c = (mul_node->src[0] == sp_node) ? mul_node->src[1] : mul_node->src[0];
+
+    const int64_t ne0   = a->ne[0];
+    const int64_t ne1   = a->ne[1];
+    const int64_t ne2   = a->ne[2];
+    const int64_t total = ggml_nelements(mul_node);
+
+    const int64_t sa1 = a->nb[1] / sizeof(float);
+    const int64_t sa2 = a->nb[2] / sizeof(float);
+    const int64_t sa3 = a->nb[3] / sizeof(float);
+
+    const bool b_is_1d = ggml_is_vector(b);
+    const bool c_is_1d = ggml_is_vector(c);
+
+    const int block_size = 256;
+    const dim3 block_dims(block_size, 1, 1);
+    const dim3 grid_dims((total + block_size - 1) / block_size, 1, 1);
+    const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, ctx.stream());
+    ggml_cuda_kernel_launch(add_softplus_mul_f32, launch_params,
+            (const float *) a->data, (const float *) b->data, (const float *) c->data, (float *) mul_node->data,
+            ne0, ne1, ne2, total, sa1, sa2, sa3, b_is_1d, c_is_1d);
+}
+
 void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_node, ggml_tensor * sqr_node) {
     const ggml_tensor * src = relu_node->src[0];
     cudaStream_t stream = ctx.stream();

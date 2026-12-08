@@ -1249,6 +1249,39 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         return false;
     }
 
+    // fused ADD(a, b) -> UNARY(SOFTPLUS) -> MUL(c) on F32 tensors (GDN alpha gate)
+    std::initializer_list<enum ggml_op> add_sp_mul_ops = { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL };
+
+    if (is_equal(add_sp_mul_ops, ops) && ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 2 })) {
+        const ggml_tensor * add_n = cgraph->nodes[node_idx];
+        const ggml_tensor * sp_n  = cgraph->nodes[node_idx + 1];
+        const ggml_tensor * mul_n = cgraph->nodes[node_idx + 2];
+
+        const bool sp_on_0 = mul_n->src[0] == sp_n;
+        const bool sp_on_1 = mul_n->src[1] == sp_n;
+        const ggml_tensor * a = ggml_are_same_shape(add_n->src[0], mul_n) ? add_n->src[0] : add_n->src[1];
+        const ggml_tensor * b = (a == add_n->src[0]) ? add_n->src[1] : add_n->src[0];
+        const ggml_tensor * c = sp_on_0 ? mul_n->src[1] : mul_n->src[0];
+
+        const bool b_ok = (ggml_is_vector(b) && b->ne[0] == a->ne[0] && ggml_is_contiguous(b)) ||
+                          (ggml_are_same_shape(b, a) && ggml_is_contiguous(b));
+        const bool c_ok = (ggml_is_vector(c) && c->ne[0] == a->ne[0] && ggml_is_contiguous(c)) ||
+                          (ggml_are_same_shape(c, a) && ggml_is_contiguous(c));
+
+        if (sp_n->src[0] == add_n &&
+            ggml_get_unary_op(sp_n) == GGML_UNARY_OP_SOFTPLUS &&
+            (sp_on_0 != sp_on_1) &&
+            ggml_are_same_shape(a, mul_n) &&
+            a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 &&
+            c->type == GGML_TYPE_F32 && mul_n->type == GGML_TYPE_F32 &&
+            a->nb[0] == sizeof(float) && ggml_is_contiguous(mul_n) &&
+            b_ok && c_ok) {
+            int out_nodes[] = { node_idx + 2 };
+            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
+        }
+        return false;
+    }
+
     if (!ggml_can_fuse(cgraph, node_idx, ops)) {
         return false;
     }
@@ -3306,6 +3339,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 2;
     }
 
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SOFTPLUS })) {
+        ggml_cuda_op_add_softplus_mul(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
+        return 2;
+    }
+
     return 0;
 }
 
@@ -3394,6 +3432,18 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             cgraph->nodes[i + 3]->src[2] == cgraph->nodes[i + 2]) {
             add_alloc_deps(i, i + 3);
             i += 3;
+            continue;
+        }
+        if (i + 2 < cgraph->n_nodes &&
+            cgraph->nodes[i]->op == GGML_OP_ADD &&
+            cgraph->nodes[i + 1]->op == GGML_OP_UNARY &&
+            ggml_get_unary_op(cgraph->nodes[i + 1]) == GGML_UNARY_OP_SOFTPLUS &&
+            cgraph->nodes[i + 1]->src[0] == cgraph->nodes[i] &&
+            cgraph->nodes[i + 2]->op == GGML_OP_MUL &&
+            (cgraph->nodes[i + 2]->src[0] == cgraph->nodes[i + 1] ||
+             cgraph->nodes[i + 2]->src[1] == cgraph->nodes[i + 1])) {
+            add_alloc_deps(i, i + 2);
+            i += 2;
             continue;
         }
 
