@@ -1588,6 +1588,16 @@ private:
     std::atomic<size_t> sleep_kv_states {0};
     std::atomic<size_t> sleep_kv_bytes  {0};
 
+    // Load progress snapshot: written by load_progress_callback during load_model (worker
+    // thread) and read by get_status without touching the task queue, so /monitor can keep
+    // reporting state while the worker is busy loading the model.
+    std::mutex               load_mtx;
+    bool                     load_active     = false;
+    float                    load_progress   = 0.0f;
+    std::string              load_stage;
+    std::vector<std::string> load_stages;
+    int64_t                  load_started_ms = 0;
+
     int64_t t_last_load_progress_ms = 0;
     int64_t t_last_pin_rebalance_ms = 0;
 
@@ -1677,6 +1687,13 @@ private:
     static bool load_progress_callback(float progress, void * user_data) {
         auto * d = static_cast<load_progress_data *>(user_data);
         GGML_ASSERT(d);
+        {
+            std::lock_guard<std::mutex> lock(d->ctx->load_mtx);
+            d->ctx->load_active   = true;
+            d->ctx->load_progress = progress;
+            d->ctx->load_stage    = d->stage;
+            d->ctx->load_stages   = d->stages;
+        }
         // always emit the first and final sample; throttle the rest to one per 200ms
         {
             auto & t_last = d->t_last_load_progress_ms;
@@ -1702,6 +1719,22 @@ private:
     // load the model and initialize llama_context
     // this may also be called to resume from sleeping state
     bool load_model(common_params & params) {
+        // mark loading for get_status readers until load_model returns (success or failure)
+        struct load_state_guard {
+            server_context_impl * self;
+            ~load_state_guard() {
+                std::lock_guard<std::mutex> lock(self->load_mtx);
+                self->load_active = false;
+            }
+        } load_guard { this };
+        {
+            std::lock_guard<std::mutex> lock(load_mtx);
+            load_active     = true;
+            load_progress   = 0.0f;
+            load_stage.clear();
+            load_stages.clear();
+            load_started_ms = ggml_time_ms();
+        }
         load_progress_data load_progress_text  (this, "text_model");
         load_progress_data load_progress_mmproj(this, "mmproj_model");
         load_progress_data load_progress_spec  (this, "spec_model");
@@ -8605,6 +8638,42 @@ void server_routes::init_routes() {
     };
 
     this->get_status = [this](const server_http_req & req) -> server_http_res_ptr {
+        {
+            // serve load progress without posting a task: the worker thread is busy inside
+            // load_model and would not service the status task until loading completes
+            bool                     loading;
+            float                    progress;
+            std::string              stage;
+            std::vector<std::string> stages;
+            int64_t                  started_ms;
+            {
+                std::lock_guard<std::mutex> lock(ctx_server.load_mtx);
+                loading    = ctx_server.load_active;
+                progress   = ctx_server.load_progress;
+                stage      = ctx_server.load_stage;
+                stages     = ctx_server.load_stages;
+                started_ms = ctx_server.load_started_ms;
+            }
+            if (loading) {
+                auto res = std::make_unique<server_http_res>();
+                json st = server_context::monitor_unloaded_status_json({});
+                const std::string model_label = !params.model_alias.empty()
+                    ? *params.model_alias.begin()
+                    : params.model.get_name();
+                st["status"] = "loading";
+                st["model"] = json { {"name", model_label} };
+                st["loading"] = json {
+                    {"progress",  progress},
+                    {"stage",     stage},
+                    {"stages",    stages},
+                    {"elapsed_s", (ggml_time_ms() - started_ms) / 1000.0},
+                };
+                st["live"]["state"] = "loading";
+                res->status = 200;
+                res->data = safe_json_to_str(st);
+                return res;
+            }
+        }
         if (queue_tasks.is_sleeping()) {
             auto res = std::make_unique<server_http_res>();
             json st = server_context::monitor_unloaded_status_json({});

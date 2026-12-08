@@ -704,6 +704,12 @@ td, th, .num, .mono { font-family: var(--lm-mono); font-variant-numeric: tabular
 .hdr-state[data-s="queued"] .hdr-dot { background: var(--warn); box-shadow: 0 0 0 3px var(--warn-tint); }
 .hdr-state[data-s="sleeping"] { color: var(--warn); }
 .hdr-state[data-s="sleeping"] .hdr-dot { background: var(--warn); }
+.hdr-state[data-s="loading"] { color: var(--info); }
+.hdr-state[data-s="loading"] .hdr-dot { background: var(--info); animation: hdr-pulse 1s ease-in-out infinite; }
+@keyframes hdr-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 var(--info-tint); }
+  50%      { box-shadow: 0 0 0 4px var(--info-tint); }
+}
 .hdr-state[data-s="error"], .hdr-state[data-s="offline"] { color: var(--err); }
 .hdr-state[data-s="error"] .hdr-dot, .hdr-state[data-s="offline"] .hdr-dot { background: var(--err); }
 .hdr-state[data-s="idle"] .hdr-dot { background: var(--ok); }
@@ -1960,7 +1966,9 @@ function applyStatus(d) {
   const last   = reqs.length ? reqs[0] : null;
 
   const isSleeping = d.status === 'sleeping' || !!sleep.sleeping;
-  const rawState = isSleeping ? 'sleeping' : (d.status === 'unloaded' ? 'unloaded' : (live.state || 'idle'));
+  const isLoading  = d.status === 'loading' || live.state === 'loading';
+  const ld         = d.loading || {};
+  const rawState = isLoading ? 'loading' : (isSleeping ? 'sleeping' : (d.status === 'unloaded' ? 'unloaded' : (live.state || 'idle')));
   const state = live.queued > 0 && rawState === 'idle' ? 'queued' : rawState;
 
   // Header
@@ -1974,10 +1982,17 @@ function applyStatus(d) {
   const hdrSt = $('hdr-state');
   hdrSt.dataset.s = state;
   const [, phTxt] = phaseInfo(live.phase || state);
+  const loadStageLabel = (s) => s === 'text_model' ? 'weights' : s === 'spec_model' ? 'draft model' : s === 'mmproj_model' ? 'vision proj' : (s || 'model');
+  const loadFmt = (sec) => sec < 60 ? `${Math.round(sec)}s` : `${Math.floor(sec / 60)}m${Math.round(sec % 60)}s`;
   const stText = state === 'generating'
     ? phTxt
     : state === 'reading' ? 'Reading prompt'
     : state === 'queued' ? `Queued (${live.queued})`
+    : state === 'loading' ? (ld.progress != null && ld.progress >= 1
+        ? `Preparing context${ld.elapsed_s != null ? ` \u00b7 ${loadFmt(ld.elapsed_s)}` : ''}`
+        : `Loading ${loadStageLabel(ld.stage)}`
+          + (ld.progress != null ? ` \u00b7 ${Math.round(ld.progress * 100)}%` : '')
+          + (ld.elapsed_s != null ? ` \u00b7 ${loadFmt(ld.elapsed_s)}` : ''))
     : state === 'sleeping' ? 'Sleeping (KV in RAM)'
     : state === 'unloaded' ? 'Unloaded'
     : 'Idle';
@@ -1990,7 +2005,7 @@ function applyStatus(d) {
   } else {
     sBtn.hidden = false;
     if (!sleepBusy) {
-      sBtn.disabled = state === 'generating' || state === 'reading';
+      sBtn.disabled = isLoading || state === 'generating' || state === 'reading';
       sBtn.textContent = isSleeping ? 'Wake' : 'Sleep';
       sBtn.className = 'hdr-btn' + (isSleeping ? ' accent' : '');
       sBtn.title = isSleeping
@@ -2150,6 +2165,11 @@ let pollTimer = null;
 async function pollOnce() {
   try {
     const r = await fetch('/v1/status', { cache: 'no-store' });
+    if (r.status === 503) { // server still loading the model (e.g. via router proxy)
+      $('hdr-state').dataset.s = 'loading';
+      $('hdr-state-txt').textContent = 'Loading model\u2026';
+      return;
+    }
     if (!r.ok) throw new Error('HTTP ' + r.status);
     applyStatus(await r.json());
   } catch (e) {
