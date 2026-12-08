@@ -4732,7 +4732,11 @@ private:
                         }
                     }
                     if (any_busy) {
-                        send_error(task, "model_busy: cannot resize VRAM while slots are decoding", ERROR_TYPE_UNAVAILABLE);
+                        // queue the resize instead of failing: it is popped from the deferred
+                        // queue when a slot is released and re-processed while idle. The HTTP
+                        // handler stays blocked on the result until it actually runs.
+                        SRV_INF("%s", "VRAM resize queued: slots are busy, will apply when idle\n");
+                        queue_tasks.defer(std::move(task));
                         break;
                     }
                     auto res = std::make_unique<server_task_result_vram>();
