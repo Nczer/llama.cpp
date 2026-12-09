@@ -1838,11 +1838,11 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                     sched->ashlar_prefill_overlap && sched->n_copies == 1 && sched->callback_copy != NULL &&
                     node->op == GGML_OP_MUL_MAT_ID && node->src[0] != NULL && node->src[1] != NULL && node->src[2] != NULL &&
                     node->src[2]->ne[1] > 1024 &&
-                    split->n_inputs == 1 && ggml_backend_sched_is_host_weight(split->inputs[0]) &&
+                    split->n_inputs == 1 && ggml_backend_sched_is_host_weight(split->inputs[0].tensor) &&
                     i > split->i_start && i + 1 < graph->n_nodes && graph->nodes[i + 1]->op == GGML_OP_GLU) {
                     struct ggml_tensor * prev = graph->nodes[i - 1];
                     struct ggml_tensor * glu  = graph->nodes[i + 1];
-                    struct ggml_tensor * prev_w = split->inputs[0];
+                    struct ggml_tensor * prev_w = split->inputs[0].tensor;
                     struct ggml_tensor * cur_w  = node->src[0];
                     bool only_src0_host_w = true;
                     for (int j = 1; j < GGML_MAX_SRC; j++) {
@@ -2080,7 +2080,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
             bool has_large_host_w = false;
             bool has_non_weight_copy = false;
             for (int j = 0; j < split->n_inputs; j++) {
-                struct ggml_tensor * inp = split->inputs[j];
+                struct ggml_tensor * inp = split->inputs[j].tensor;
                 if (ggml_backend_sched_is_host_weight(inp)) {
                     if (inp->ne[2] > 1 && ggml_nbytes(inp) >= 16ULL * 1024 * 1024 &&
                         ggml_nelements(node0->src[2]) >= 8 * inp->ne[2]) {
@@ -2101,7 +2101,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                        sched->splits[lead].graph.n_nodes <= 6) {
                     bool lead_has_non_w = false;
                     for (int j = 0; j < sched->splits[lead].n_inputs; j++) {
-                        struct ggml_tensor * inp = sched->splits[lead].inputs[j];
+                        struct ggml_tensor * inp = sched->splits[lead].inputs[j].tensor;
                         if (!ggml_backend_sched_is_host_weight(inp) && sched->hv_tensor_requires_copy[hash_id(inp)]) {
                             lead_has_non_w = true;
                             break;
@@ -2190,7 +2190,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
             }
             struct ggml_backend_sched_split * next = &sched->splits[k];
             for (int j = 0; j < next->n_inputs; j++) {
-                struct ggml_tensor * input = next->inputs[j];
+                struct ggml_tensor * input = next->inputs[j].tensor;
                 if (!ggml_backend_sched_is_host_weight(input)) {
                     continue;
                 }
