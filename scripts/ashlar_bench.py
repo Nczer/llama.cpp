@@ -450,7 +450,17 @@ def run_single_benchmark(
     try:
         for name, prompt, ntok, desc in selected_cases:
             print(f"  -> {name:<8} ({desc}) ...", end="", flush=True)
-            res = run_chat_case(base_url, model_alias, prompt, ntok, args.thinking, args.timeout)
+            # /v1/status can answer 200 while the model is still loading; tolerate 503s here
+            deadline = time.monotonic() + 300
+            while True:
+                try:
+                    res = run_chat_case(base_url, model_alias, prompt, ntok, args.thinking, args.timeout)
+                    break
+                except urllib.error.HTTPError as e:
+                    if e.code == 503 and time.monotonic() < deadline:
+                        time.sleep(2.0)
+                        continue
+                    raise
             cases_out[name] = res
             print(f" pp={res['pp_tps']:6.1f} t/s | tg={res['tg_tps']:5.1f} t/s | {res['sha256']}", flush=True)
     finally:
