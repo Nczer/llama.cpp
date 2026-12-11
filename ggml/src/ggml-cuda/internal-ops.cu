@@ -538,8 +538,9 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
     cache_stream_wait(as, side, ctx.stream());
     as.fills.push_back(dst);
 
-    // the result is the list, in place
-    const ggml_cuda_kernel_launch_params launch_params(dim3(CUDA_CACHE_FILL_BLOCKS), dim3(CUDA_CACHE_BLOCK_SIZE), 0, side);
+    // the result is the list, in place; scale blocks for >= 1 MiB combined blob rows (1-DMA Ashlar layout)
+    const int n_fill_blocks = rows->nb[dim] >= 1024 * 1024 ? 2 * CUDA_CACHE_FILL_BLOCKS : CUDA_CACHE_FILL_BLOCKS;
+    const ggml_cuda_kernel_launch_params launch_params(dim3(n_fill_blocks), dim3(CUDA_CACHE_BLOCK_SIZE), 0, side);
     ggml_cuda_kernel_launch(cache_fill, launch_params,
         (const int32_t *) dst->data, host, (char *) rows->data, (int) dst->ne[0], (int64_t) rows->nb[dim]);
 }
