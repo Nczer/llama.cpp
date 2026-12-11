@@ -127,6 +127,40 @@ void ggml_cuda_flash_attn_ext_compact_mask(
 #endif // !defined(GGML_USE_MUSA)
 }
 
+#if !defined(GGML_USE_MUSA)
+static __global__ void flash_attn_mark_rows_flat_kernel(
+        const int32_t * __restrict__ rows, const int64_t n_rows, const int64_t ne01, uint32_t * __restrict__ bitmap) {
+    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n_rows) {
+        return;
+    }
+    const int32_t r = rows[i];
+    if (r > 0 && r < ne01) {
+        atomicOr(bitmap + (r >> 5), 1u << (r & 31));
+    }
+}
+#endif // !defined(GGML_USE_MUSA)
+
+void ggml_cuda_flash_attn_ext_mark_rows_flat(
+        const int32_t * rows, const int64_t n_rows, const int64_t ne01, uint32_t * bitmap, cudaStream_t stream) {
+#ifdef GGML_USE_MUSA
+    GGML_UNUSED_VARS(rows, n_rows, ne01, bitmap, stream);
+    GGML_ABORT("sparse flash attention is not supported on MUSA");
+#else
+    const size_t n_words = size_t((ne01 + 31) / 32);
+    CUDA_CHECK(cudaMemsetAsync(bitmap, 0, n_words * sizeof(uint32_t), stream));
+    if (n_rows <= 0) {
+        return;
+    }
+    constexpr int block_size = 256;
+    const dim3 block_dim(block_size, 1, 1);
+    const dim3 blocks_num(uint32_t((n_rows + block_size - 1) / block_size), 1, 1);
+    const ggml_cuda_kernel_launch_params launch_params(blocks_num, block_dim, 0, stream);
+    ggml_cuda_kernel_launch(flash_attn_mark_rows_flat_kernel, launch_params, rows, n_rows, ne01, bitmap);
+    CUDA_CHECK(cudaGetLastError());
+#endif // !defined(GGML_USE_MUSA)
+}
+
 #ifdef GGML_USE_HIP
 bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_tensor * dst, const int DKQ, const int DV) {
     const ggml_tensor * Q    = dst->src[0];

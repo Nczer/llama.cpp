@@ -1054,6 +1054,9 @@ static __global__ void flash_attn_mask_to_KV_max(
 void ggml_cuda_flash_attn_ext_compact_mask(
         const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream);
 
+void ggml_cuda_flash_attn_ext_mark_rows_flat(
+        const int32_t * rows, int64_t n_rows, int64_t ne01, uint32_t * bitmap, cudaStream_t stream);
+
 template<int D, int ncols1, int ncols2> // D == head size
 __launch_bounds__(D, 1)
 static __global__ void flash_attn_stream_k_fixup_uniform(
@@ -1352,7 +1355,8 @@ void launch_fattn(
     const ggml_cuda_flash_attn_ext_f16_extra_data f16_extra =
         ggml_cuda_flash_attn_ext_get_f16_extra_data(KQV, need_f16_K, need_f16_V);
 
-    ggml_cuda_pool_alloc<int>    KV_max(pool);
+    ggml_cuda_pool_alloc<int>      KV_max(pool);
+    ggml_cuda_pool_alloc<uint32_t> row_bitmap(pool);
     ggml_cuda_pool_alloc<float>  dst_tmp(pool);
     ggml_cuda_pool_alloc<float2> dst_tmp_meta(pool);
 
@@ -1385,6 +1389,21 @@ void launch_fattn(
     const int32_t * rows   = kv_rows ? (const int32_t *) kv_rows->data : use_sparse ? KV_max.ptr : nullptr;
     const int64_t   n_rows = kv_rows ? ggml_nelements(kv_rows) : use_sparse ? int64_t(n_kv_max)*int64_t(n_lists) : 0;
 
+    // When the flat index list exceeds the total KV row count (multi-query prefill/verify),
+    // deduplicate into a per-row bitmap once so each selected K/V row is dequantized at most once.
+    const bool K_can_sparse = rows && (kv_rows || K->ne[3] == 1) && ggml_is_contiguously_allocated(K) &&
+        nb12*ggml_blck_size(K->type) == K->ne[0]*ggml_type_size(K->type) && nb11 == K->ne[2]*nb12;
+    const bool V_can_sparse = rows && (kv_rows || V->ne[3] == 1) && ggml_is_contiguously_allocated(V) &&
+        nb22*ggml_blck_size(V->type) == V->ne[0]*ggml_type_size(V->type) && nb21 == V->ne[2]*nb22;
+    const bool use_row_bitmap = rows && n_rows > K->ne[1] &&
+        ((need_f16_K && K->type != GGML_TYPE_F16 && K_can_sparse && ggml_get_to_fp16_bitmap_cuda(K->type) != nullptr) ||
+         (need_f16_V && !V_is_K_view && V->type != GGML_TYPE_F16 && V_can_sparse && ggml_get_to_fp16_bitmap_cuda(V->type) != nullptr));
+    if (use_row_bitmap) {
+        const int64_t ne_rows = std::max(K->ne[1], V->ne[1]);
+        row_bitmap.alloc(size_t((ne_rows + 31) / 32));
+        ggml_cuda_flash_attn_ext_mark_rows_flat(rows, n_rows, ne_rows, row_bitmap.ptr, main_stream);
+    }
+
     if (need_f16_K && K->type != GGML_TYPE_F16) {
         const size_t bs = ggml_blck_size(K->type);
         const size_t ts = ggml_type_size(K->type);
@@ -1393,9 +1412,13 @@ void launch_fattn(
         half * K_f16 = (half *) f16_extra.K;
         if (ggml_is_contiguously_allocated(K)) {
             // the row lists index one K/V stream: with several streams (separate slots) convert all of it
-            const to_fp16_rows_cuda_t to_fp16_rows = rows && (kv_rows || K->ne[3] == 1) && nb12*bs == K->ne[0]*ts && nb11 == K->ne[2]*nb12 ?
+            const to_fp16_bitmap_cuda_t to_fp16_bitmap = K_can_sparse && use_row_bitmap ?
+                ggml_get_to_fp16_bitmap_cuda(K->type) : nullptr;
+            const to_fp16_rows_cuda_t to_fp16_rows = K_can_sparse && !to_fp16_bitmap ?
                 ggml_get_to_fp16_rows_cuda(K->type) : nullptr;
-            if (to_fp16_rows) {
+            if (to_fp16_bitmap) {
+                to_fp16_bitmap(K_data, K_f16, K->ne[0]*K->ne[2], K->ne[1], row_bitmap.ptr, main_stream);
+            } else if (to_fp16_rows) {
                 to_fp16_rows(K_data, K_f16, K->ne[0]*K->ne[2], K->ne[1], rows, n_rows, main_stream);
             } else {
                 to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(K->type);
@@ -1433,9 +1456,13 @@ void launch_fattn(
             GGML_ASSERT(f16_extra.V != 0);
             half * V_f16 = (half *) f16_extra.V;
             if (ggml_is_contiguously_allocated(V)) {
-                const to_fp16_rows_cuda_t to_fp16_rows = rows && (kv_rows || V->ne[3] == 1) && nb22*bs == V->ne[0]*ts && nb21 == V->ne[2]*nb22 ?
+                const to_fp16_bitmap_cuda_t to_fp16_bitmap = V_can_sparse && use_row_bitmap ?
+                    ggml_get_to_fp16_bitmap_cuda(V->type) : nullptr;
+                const to_fp16_rows_cuda_t to_fp16_rows = V_can_sparse && !to_fp16_bitmap ?
                     ggml_get_to_fp16_rows_cuda(V->type) : nullptr;
-                if (to_fp16_rows) {
+                if (to_fp16_bitmap) {
+                    to_fp16_bitmap(V_data, V_f16, V->ne[0]*V->ne[2], V->ne[1], row_bitmap.ptr, main_stream);
+                } else if (to_fp16_rows) {
                     to_fp16_rows(V_data, V_f16, V->ne[0]*V->ne[2], V->ne[1], rows, n_rows, main_stream);
                 } else {
                     to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(V->type);
