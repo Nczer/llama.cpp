@@ -458,16 +458,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
 
                 if constexpr (use_sparse) {
                     const int32_t index = i < i_sup ? indices[k_VKQ_0 + i] : -1;
-                    if (index < 0) {
-                        tile_mask[j_sram*(nbatch_fa + 8) + i] = half(-INFINITY);
-                    } else if (!mask_h) {
-                        tile_mask[j_sram*(nbatch_fa + 8) + i] = half(0.0f);
-                    } else if (stride_mask == 0) {
-                        const uint8_t qbits = ((const uint8_t *) mask_h)[k_VKQ_0 + i];
-                        tile_mask[j_sram*(nbatch_fa + 8) + i] = (qbits & (1u << j_sram)) ? half(0.0f) : half(-INFINITY);
-                    } else {
-                        tile_mask[j_sram*(nbatch_fa + 8) + i] = mask_h[int64_t(j_vram)*stride_mask + index];
-                    }
+                    tile_mask[j_sram*(nbatch_fa + 8) + i] = index >= 0 ? mask_h[int64_t(j_vram)*stride_mask + index] : half(-INFINITY);
                 } else {
                     tile_mask[j_sram*(nbatch_fa + 8) + i] = i < i_sup ? mask_h[int64_t(j_vram)*stride_mask + k_VKQ_0 + i] : half(0.0f);
                 }
@@ -588,7 +579,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     } else {
         // the sparse mask values are gathered per element, always load them synchronously
         constexpr bool use_cp_async = nstages == 1 && !use_sparse;
-        if (ncols2 > 1 || mask_h || use_sparse) {
+        if (ncols2 > 1 || mask_h) {
             flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
                 (mask_h, tile_mask, stride_mask, k_VKQ_0, k_VKQ_sup, jt*ncols1, ne01, indices);
         }
@@ -688,7 +679,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     float KQ_rowsum_add[cols_per_thread] = {0.0f};
 
     if constexpr (cols_per_warp == 8) {
-        if (ncols2 > 1 || mask_h || use_sparse) {
+        if (ncols2 > 1 || mask_h) {
 #pragma unroll
             for (int i00 = 0; i00 < nbatch_fa; i00 += np*T_C_KQ::I) {
                 const int i0 = i00 + (threadIdx.y % np)*T_C_KQ::I;
@@ -750,7 +741,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
             }
         }
     } else { // not Turing mma or T_B_KQ::I > 8
-        if (ncols2 > 1 || mask_h || use_sparse) {
+        if (ncols2 > 1 || mask_h) {
 #pragma unroll
             for (int i00 = 0; i00 < nbatch_fa; i00 += np*T_C_KQ::J) {
                 const int i0 = i00 + (threadIdx.y % np)*T_C_KQ::J;
@@ -1887,9 +1878,8 @@ static __global__ void flash_attn_ext_f16(
     const T_V    * GGML_CUDA_RESTRICT V              = (const T_V *) V_ptr;
     const half   * GGML_CUDA_RESTRICT mask           = mask_ptr;
     const float  * GGML_CUDA_RESTRICT sinks          = sinks_ptr;
-    // sparse: one index list per (sequence, query tile); either packed before counts in KV_max_ptr,
-    // or passed directly in KV_rows_ptr (with counts in KV_max_ptr and mask_ptr == nullptr).
-    const int  * GGML_CUDA_RESTRICT sparse_indices = use_sparse ? (KV_rows_ptr ? KV_rows_ptr : KV_max_ptr) : nullptr;
+    // sparse: one index list per (sequence, query tile), the live count of each list follows the lists
+    const int  * GGML_CUDA_RESTRICT sparse_indices = use_sparse ? KV_max_ptr : nullptr;
     const int  * GGML_CUDA_RESTRICT KV_max         = KV_max_ptr;
     float      * GGML_CUDA_RESTRICT dst            = dst_ptr;
     float2     * GGML_CUDA_RESTRICT dst_meta       = dst_meta_ptr;
@@ -1950,7 +1940,7 @@ static __global__ void flash_attn_ext_f16(
     const int iter_j     = (ne01.z    + (ncols1    - 1)) / ncols1;
     const int iter_z_gqa = (gqa_ratio + (ncols2    - 1)) / ncols2;
 
-    if (use_sparse && !KV_rows_ptr) {
+    if (use_sparse) {
         KV_max = KV_max_ptr + int64_t(iter_j)*ne33*ne11;
     }
 
@@ -1989,10 +1979,8 @@ static __global__ void flash_attn_ext_f16(
 
         const float2 * Q_f2   = Q + s03*sequence + s02*zt_Q;
         const T_K    * K_h2   = K + s13*sequence + s12*z_KV;
-        const half   * mask_h = !mask ? nullptr :
-            (use_sparse && s31 == 0
-                ? (const half *) (((const uint8_t *) mask) + (int64_t(sequence % ne33)*iter_j + jt)*ne11)
-                : mask + s33*(sequence % ne33) + s32*(zt_Q % ne32));
+        const half   * mask_h = ncols2 == 1 && !mask ? nullptr :
+            mask + s33*(sequence % ne33) + s32*(zt_Q % ne32);
         float2       * dstk   = ((float2 *) dst) + (sequence*ne01.z*ne02 + zt_Q) * (DV/2);
 
         const T_V   * V_h2 = V_is_K_view ? (const T_V *) K_h2 : V + s23*sequence + s22*z_KV;
@@ -2045,10 +2033,8 @@ static __global__ void flash_attn_ext_f16(
 
     const float2 * Q_f2   = Q + s03*sequence + s02*zt_Q;
     const T_K    * K_h2   = K + s13*sequence + s12*z_KV;
-    const half   * mask_h = !mask ? nullptr :
-        (use_sparse && s31 == 0
-            ? (const half *) (((const uint8_t *) mask) + (int64_t(sequence % ne33)*iter_j + jt)*ne11)
-            : mask + s33*(sequence % ne33) + s32*(zt_Q % ne32));
+    const half   * mask_h = ncols2 == 1 && !mask ? nullptr :
+        mask + s33*(sequence % ne33) + s32*(zt_Q % ne32);
     float2       * dstk   = ((float2 *) dst) + (sequence*ne01.z*ne02 + zt_Q) * (DV/2);
 
     const T_V   * V_h2 = V_is_K_view ? (const T_V *) K_h2 : V + s23*sequence + s22*z_KV;

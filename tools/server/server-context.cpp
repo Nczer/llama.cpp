@@ -1441,6 +1441,9 @@ public:
     // prompt of the "asr" chat template, for live ASR
     llama_tokens asr_prompt;
 
+    // its cross attention state is not part of the cached prompt, and it is shared by the slots
+    bool is_enc_dec = false;
+
     bool has_cap_tts() const {
         return mtmd_cap.audio_gen;
     }
@@ -1498,6 +1501,7 @@ private:
     common_speculative_init_result_ptr spec_init;
 
     common_context_seq_rm_type ctx_tgt_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
+
     common_context_seq_rm_type ctx_dft_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
 
     common_speculative_ptr spec;
@@ -1963,6 +1967,12 @@ private:
         }
 
         vocab = llama_model_get_vocab(model_tgt);
+
+        is_enc_dec = llama_model_has_encoder(model_tgt) && llama_model_has_decoder(model_tgt);
+        if (is_enc_dec && params_base.n_parallel != 1) {
+            SRV_ERR("%s", "encoder-decoder models only support one slot (-np 1)\n");
+            return false;
+        }
 
         try {
             decision.init(model_tgt);
@@ -5428,23 +5438,10 @@ private:
                             && std::strcmp(arch_buf, "qwen4exp") == 0;
                         const size_t eff_n_kv = (size_t) std::clamp<int32_t>(max_prompt_n_kv, 1024, std::max<int32_t>(n_ctx, 1024));
                         const int64_t mmproj_pad_mib = mmproj_loaded_on_gpu ? 256 : 0;
-                        const bool direct_qsa_idx = []() {
-                            const char * env = std::getenv("LLAMA_QSA_DIRECT_IDX");
-                            return env == nullptr || std::atoi(env) != 0;
-                        }();
-                        const size_t direct_qsa_min_kv = []() -> size_t {
-                            if (const char * env = std::getenv("LLAMA_QSA_DIRECT_IDX_MIN_KV"); env != nullptr && *env != '\0') {
-                                return (size_t) std::max(0, std::atoi(env));
-                            }
-                            return 8192ULL;
-                        }();
-                        auto calc_qsa_bytes = [eff_n_kv, direct_qsa_idx, direct_qsa_min_kv](uint32_t ub) -> size_t {
-                            if (direct_qsa_idx && eff_n_kv >= direct_qsa_min_kv) {
-                                // Direct I32 sparse index list eliminates the dense F16 [n_kv, ub] mask;
-                                // remaining O(n_kv * ub) scratch is pool_mask (0.5 B) + score (1.0 B) + margin + ~160 MiB union indices/qmask.
-                                return (size_t) ub * eff_n_kv * 18ULL / 10ULL + 160ULL * 1024ULL * 1024ULL;
-                            }
-                            return (size_t) ub * eff_n_kv * 42ULL / 10ULL;
+                        auto calc_qsa_bytes = [eff_n_kv](uint32_t ub) -> size_t {
+                            // Upstream #33007 (ggml_internal_top_k_rows + ggml_flash_attn_ext_rows) eliminates the dense F16 [n_kv, ub] mask;
+                            // remaining scratch is pool_mask + score + grouped row lists (~1.8 B/cell + 160 MiB).
+                            return (size_t) ub * eff_n_kv * 18ULL / 10ULL + 160ULL * 1024ULL * 1024ULL;
                         };
                         auto calc_pp_mib = [is_qwen4exp, mmproj_pad_mib, calc_qsa_bytes](uint32_t ub) -> int64_t {
                             if (is_qwen4exp) {
@@ -5684,10 +5681,10 @@ private:
                                 return;
                             }
 
-                            if (slot.task->params.cache_prompt && !slot.task->is_stateless()) {
+                            // an encoder-decoder model processes the prompt again, so its media chunks go to the encoder again
+                            if (slot.task->params.cache_prompt && !slot.task->is_stateless() && !is_enc_dec) {
                                 // in unified KV mode, check if another live slot already holds a longer reusable prefix
                                 try_share_prefix_from_other_slot(slot, input_tokens);
-
                                 // reuse any previously computed tokens that are common with the new prompt
                                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
 
@@ -7132,6 +7129,12 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         // tasks.reserve(inputs.size()); // TODO: this is inaccurate due to child tasks
 
         for (size_t i = 0; i < inputs.size(); i++) {
+            // the cross attention reads the output of one encode, a long audio gives one media chunk per segment
+            // TODO: one task per media chunk, then join the transcripts
+            if (ctx_server.is_enc_dec && inputs[i].n_media() > 1) {
+                throw std::invalid_argument("this encoder-decoder model takes a single media chunk, the audio may be too long");
+            }
+
             server_task task = server_task(type);
 
             task.id = rd.get_new_id();

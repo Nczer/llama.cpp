@@ -1054,18 +1054,6 @@ static __global__ void flash_attn_mask_to_KV_max(
 void ggml_cuda_flash_attn_ext_compact_mask(
         const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream);
 
-void ggml_cuda_flash_attn_ext_direct_sparse_counts(
-        const ggml_tensor * mask, int32_t * counts, int32_t n_queries, cudaStream_t stream);
-
-void ggml_cuda_flash_attn_ext_direct_sparse_union(
-        const ggml_tensor * mask, int32_t * indices, int32_t * counts, uint8_t * qmask,
-        int32_t n_queries, int32_t ncols1, int32_t n_kv, int32_t n_kv_max, cudaStream_t stream);
-
-void ggml_cuda_flash_attn_ext_mark_sparse_rows(
-        const int32_t * indices, const int32_t * counts,
-        int32_t n_lists, int32_t n_kv_max, int32_t n_kv,
-        uint32_t * bitmap, cudaStream_t stream);
-
 template<int D, int ncols1, int ncols2> // D == head size
 __launch_bounds__(D, 1)
 static __global__ void flash_attn_stream_k_fixup_uniform(
@@ -1353,7 +1341,7 @@ void launch_fattn(
     GGML_ASSERT(K->nb[0] == ggml_element_size(K));
     GGML_ASSERT(V->nb[0] == ggml_element_size(V));
 
-    GGML_ASSERT(!mask || mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_I32);
+    GGML_ASSERT(!mask || mask->type == GGML_TYPE_F16);
 
     ggml_cuda_pool & pool = ctx.pool();
     cudaStream_t main_stream = ctx.stream();
@@ -1364,10 +1352,9 @@ void launch_fattn(
     const ggml_cuda_flash_attn_ext_f16_extra_data f16_extra =
         ggml_cuda_flash_attn_ext_get_f16_extra_data(KQV, need_f16_K, need_f16_V);
 
-    ggml_cuda_pool_alloc<int>      KV_max(pool);
-    ggml_cuda_pool_alloc<uint32_t> sparse_row_bitmap(pool);
-    ggml_cuda_pool_alloc<float>    dst_tmp(pool);
-    ggml_cuda_pool_alloc<float2>   dst_tmp_meta(pool);
+    ggml_cuda_pool_alloc<int>    KV_max(pool);
+    ggml_cuda_pool_alloc<float>  dst_tmp(pool);
+    ggml_cuda_pool_alloc<float2> dst_tmp_meta(pool);
 
     const char * K_data = (const char *) K->data;
     size_t nb11 = K->nb[1];
@@ -1379,66 +1366,24 @@ void launch_fattn(
     size_t nb22 = V->nb[2];
     size_t nb23 = V->nb[3];
 
-    const int ntiles_x = ((Q->ne[1] + ncols1 - 1) / ncols1);
     // sparse: a query tile of ncols1 queries shares one index list, the union of the queries' visible columns
-    // direct_sparse: mask is already a compacted I32 [n_sel, n_queries, 1, n_stream] list of live KV cell indices (-1 tail)
-    const bool direct_sparse = use_sparse && mask != nullptr && mask->type == GGML_TYPE_I32;
-    const half * direct_sparse_qmask = nullptr;
     int32_t n_kv_max = 0;
     size_t  n_lists  = 0;
     if (use_sparse) {
         GGML_ASSERT(mask != nullptr);
-        n_lists = size_t(ntiles_x) * mask->ne[3];
-        if (direct_sparse) {
-            GGML_ASSERT(ncols1 == 1 || ncols1 == 8);
-            GGML_ASSERT(mask->ne[1] == Q->ne[1]);
-            if (ncols1 == 1) {
-                n_kv_max = (int32_t) mask->ne[0];
-                KV_max.alloc(n_lists);
-                ggml_cuda_flash_attn_ext_direct_sparse_counts(mask, KV_max.ptr, Q->ne[1], main_stream);
-            } else {
-                n_kv_max = (int32_t) std::min<int64_t>(K->ne[1], int64_t(ncols1) * mask->ne[0]);
-                const size_t idx_elems  = size_t(n_kv_max) * n_lists;
-                const size_t qmask_i32s = (idx_elems + 3) / 4;
-                KV_max.alloc(idx_elems + n_lists + qmask_i32s);
-                uint8_t * qmask_ptr = (uint8_t *) (KV_max.ptr + idx_elems + n_lists);
-                direct_sparse_qmask = (const half *) qmask_ptr;
-                ggml_cuda_flash_attn_ext_direct_sparse_union(
-                    mask, KV_max.ptr, KV_max.ptr + idx_elems, qmask_ptr,
-                    Q->ne[1], ncols1, int32_t(K->ne[1]), n_kv_max, main_stream);
-            }
-        } else {
-            const int32_t n_kv_max_query = ggml_get_op_params_i32(KQV, 4);
-            GGML_ASSERT(n_kv_max_query > 0);
-            n_kv_max = std::min<int64_t>(K->ne[1], int64_t(ncols1)*n_kv_max_query);
+        const int32_t n_kv_max_query = ggml_get_op_params_i32(KQV, 4);
+        GGML_ASSERT(n_kv_max_query > 0);
+        n_kv_max = std::min<int64_t>(K->ne[1], int64_t(ncols1)*n_kv_max_query);
 
-            KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists);
-            ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream);
-        }
+        n_lists = size_t((Q->ne[1] + ncols1 - 1) / ncols1) * mask->ne[3];
+
+        KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists);
+        ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream);
     }
 
     // the kernel reads only the rows listed by kv_rows or by the sparse indices, and row 0 for the padding
-    const int32_t * rows   = kv_rows ? (const int32_t *) kv_rows->data
-                           : (direct_sparse && ncols1 == 1) ? (const int32_t *) mask->data
-                           : use_sparse ? KV_max.ptr : nullptr;
-    const int64_t   n_rows = kv_rows ? ggml_nelements(kv_rows)
-                           : (direct_sparse && ncols1 == 1) ? ggml_nelements(mask)
-                           : use_sparse ? int64_t(n_kv_max)*int64_t(n_lists) : 0;
-
-    // For wide sparse prefill (n_rows >= K->ne[1]), deduplicate active KV rows into a tiny GPU bitmap
-    // so q8_0 -> f16 dequantization touches each unique active row once without host synchronization.
-    // Skip when Q->ne[1]*4 >= K->ne[1] (e.g. dense initial 12K-16K chunks where the union covers ~90-100% of rows).
-    const int32_t * sparse_counts = use_sparse && !(direct_sparse && ncols1 == 1)
-        ? KV_max.ptr + size_t(n_kv_max) * n_lists : nullptr;
-    if (sparse_counts && !kv_rows && K->ne[3] == 1 && n_rows >= K->ne[1] && Q->ne[1]*4 < K->ne[1] &&
-            ((need_f16_K && ggml_get_to_fp16_bitmap_cuda(K->type) != nullptr) ||
-             (need_f16_V && !V_is_K_view && ggml_get_to_fp16_bitmap_cuda(V->type) != nullptr))) {
-        const size_t n_words = (size_t(K->ne[1]) + 31) / 32;
-        sparse_row_bitmap.alloc(n_words);
-        CUDA_CHECK(cudaMemsetAsync(sparse_row_bitmap.ptr, 0, n_words * sizeof(uint32_t), main_stream));
-        ggml_cuda_flash_attn_ext_mark_sparse_rows(
-            rows, sparse_counts, int32_t(n_lists), n_kv_max, int32_t(K->ne[1]), sparse_row_bitmap.ptr, main_stream);
-    }
+    const int32_t * rows   = kv_rows ? (const int32_t *) kv_rows->data : use_sparse ? KV_max.ptr : nullptr;
+    const int64_t   n_rows = kv_rows ? ggml_nelements(kv_rows) : use_sparse ? int64_t(n_kv_max)*int64_t(n_lists) : 0;
 
     if (need_f16_K && K->type != GGML_TYPE_F16) {
         const size_t bs = ggml_blck_size(K->type);
@@ -1448,14 +1393,9 @@ void launch_fattn(
         half * K_f16 = (half *) f16_extra.K;
         if (ggml_is_contiguously_allocated(K)) {
             // the row lists index one K/V stream: with several streams (separate slots) convert all of it
-            const bool k_row_contig = (kv_rows || K->ne[3] == 1) && nb12*bs == K->ne[0]*ts && nb11 == K->ne[2]*nb12;
-            const to_fp16_bitmap_cuda_t to_fp16_bitmap = sparse_row_bitmap.ptr && k_row_contig ?
-                ggml_get_to_fp16_bitmap_cuda(K->type) : nullptr;
-            const to_fp16_rows_cuda_t to_fp16_rows = !to_fp16_bitmap && rows && k_row_contig ?
+            const to_fp16_rows_cuda_t to_fp16_rows = rows && (kv_rows || K->ne[3] == 1) && nb12*bs == K->ne[0]*ts && nb11 == K->ne[2]*nb12 ?
                 ggml_get_to_fp16_rows_cuda(K->type) : nullptr;
-            if (to_fp16_bitmap) {
-                to_fp16_bitmap(K_data, K_f16, K->ne[0]*K->ne[2], K->ne[1], sparse_row_bitmap.ptr, main_stream);
-            } else if (to_fp16_rows) {
+            if (to_fp16_rows) {
                 to_fp16_rows(K_data, K_f16, K->ne[0]*K->ne[2], K->ne[1], rows, n_rows, main_stream);
             } else {
                 to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(K->type);
@@ -1493,14 +1433,9 @@ void launch_fattn(
             GGML_ASSERT(f16_extra.V != 0);
             half * V_f16 = (half *) f16_extra.V;
             if (ggml_is_contiguously_allocated(V)) {
-                const bool v_row_contig = (kv_rows || V->ne[3] == 1) && nb22*bs == V->ne[0]*ts && nb21 == V->ne[2]*nb22;
-                const to_fp16_bitmap_cuda_t to_fp16_bitmap = sparse_row_bitmap.ptr && v_row_contig && V->ne[1] == K->ne[1] ?
-                    ggml_get_to_fp16_bitmap_cuda(V->type) : nullptr;
-                const to_fp16_rows_cuda_t to_fp16_rows = !to_fp16_bitmap && rows && v_row_contig ?
+                const to_fp16_rows_cuda_t to_fp16_rows = rows && (kv_rows || V->ne[3] == 1) && nb22*bs == V->ne[0]*ts && nb21 == V->ne[2]*nb22 ?
                     ggml_get_to_fp16_rows_cuda(V->type) : nullptr;
-                if (to_fp16_bitmap) {
-                    to_fp16_bitmap(V_data, V_f16, V->ne[0]*V->ne[2], V->ne[1], sparse_row_bitmap.ptr, main_stream);
-                } else if (to_fp16_rows) {
+                if (to_fp16_rows) {
                     to_fp16_rows(V_data, V_f16, V->ne[0]*V->ne[2], V->ne[1], rows, n_rows, main_stream);
                 } else {
                     to_fp16_cuda_t to_fp16 = ggml_get_to_fp16_cuda(V->type);
@@ -1535,6 +1470,7 @@ void launch_fattn(
     GGML_ASSERT(nb22 % sizeof(T_V_stride) == 0);
     GGML_ASSERT(nb23 % sizeof(T_V_stride) == 0);
 
+    const int ntiles_x     = ((Q->ne[1] + ncols1 - 1) / ncols1);
     const int gqa_ratio    = Q->ne[2] / K->ne[2];
     const int ntiles_z_gqa = ((gqa_ratio + ncols2 - 1) / ncols2);
     const int ntiles_dst   = ntiles_x * ntiles_z_gqa * K->ne[2] * Q->ne[3];
@@ -1688,10 +1624,10 @@ void launch_fattn(
         (const float2 *) Q->data,
         (const char *) K_data,
         (const char *) V_data,
-        direct_sparse ? direct_sparse_qmask : (mask ? ((const half *) mask->data) : nullptr),
+        mask ? ((const half *) mask->data) : nullptr,
         sinks ? ((const float *) sinks->data) : nullptr,
         KV_max.ptr,
-        (direct_sparse && ncols1 == 1) ? ((const int *) mask->data) : (kv_rows ? (const int *) kv_rows->data : nullptr),
+        kv_rows ? (const int *) kv_rows->data : nullptr,
         !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
         scale, max_bias, m0, m1, n_head_log2, logit_softcap,
         Q->ne[0], ne01, Q->ne[2], Q->ne[3],
@@ -1700,9 +1636,9 @@ void launch_fattn(
         int32_t(nb11 / sizeof(T_K_stride)), int32_t(nb12 / sizeof(T_K_stride)), int64_t(nb13 / sizeof(T_K_stride)),
         int32_t(nb21 / sizeof(T_V_stride)), int32_t(nb22 / sizeof(T_V_stride)), int64_t(nb23 / sizeof(T_V_stride)),
         mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
-        (!direct_sparse && mask) ? int32_t(mask->nb[1] / sizeof(half)) : 0,
-        (!direct_sparse && mask) ? int64_t(mask->nb[2] / sizeof(half)) : 0,
-        (!direct_sparse && mask) ? int64_t(mask->nb[3] / sizeof(half)) : 0,
+        mask ? int32_t(mask->nb[1] / sizeof(half)) : 0,
+        mask ? int64_t(mask->nb[2] / sizeof(half)) : 0,
+        mask ? int64_t(mask->nb[3] / sizeof(half)) : 0,
         fattn_bias_indexed{bias_indexed ? (const float   *) bias->data : nullptr,
                            bias_indexed ? (const int32_t *) bias_idxs->data : nullptr,
                            bias_indexed ? bias->ne[0] : 0,
