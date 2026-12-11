@@ -2205,11 +2205,23 @@ struct llama_moe_cache::impl {
         return res;
     }
 
+    // Ashlar 1-DMA variant: copies one contiguous [gate|up|down] expert blob per miss from pinned mmap host memory
+    // into a 2D [blob_bytes, n_slots_total] view of g.blob_bank (dim = 1 -> row_size = blob_bytes).
+    ggml_tensor * build_fill_blob(ggml_context * ctx, const group & g, const ggml_tensor * w0, ggml_tensor * assign) const {
+        const int64_t n_total = g.blob_bank->ne[0] / (int64_t) g.blob_bytes;
+        ggml_tensor * bank_2d = ggml_view_2d(ctx, g.blob_bank, (int64_t) g.blob_bytes, n_total, g.blob_bytes, 0);
+        ggml_tensor * res = ggml_custom_inplace(ctx, assign, &bank_2d, 1, nullptr, 1, const_cast<char *>("ggml_internal_cache_fill"));
+        const int64_t addr = (intptr_t) w0->data;
+        memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS], &addr, sizeof(addr));
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 1; // dim 1 = expert slot index, nb[1] = blob_bytes
+        return res;
+    }
+
     // true if the device of group g computes the lookup and reads the host experts of all its layers
     bool supports_in_graph(const group & g) const {
         size_t n_tensors = 4;
         for (int32_t il : g.layers) {
-            n_tensors += layers[il].experts.size();
+            n_tensors += g.is_blob ? 2 : layers[il].experts.size();
         }
         ggml_init_params params = {
             /*.mem_size   =*/ n_tensors*ggml_tensor_overhead(),
@@ -2234,10 +2246,20 @@ struct llama_moe_cache::impl {
             return false;
         }
         for (int32_t il : g.layers) {
-            for (ggml_tensor * w : layers[il].experts) {
-                if (ggml_backend_buffer_get_type(w->buffer) != buft_host ||
-                        !ggml_backend_supports_op(backend, build_fill(ctx.get(), w, bindings.at(w).cached, assign))) {
+            if (g.is_blob) {
+                // Ashlar mmap blob files are registered in-place via cudaHostRegisterPortable;
+                // require full pinning so every expert index is device-accessible without page faults.
+                if (!layers[il].fully_pinned || layers[il].experts.empty() || layers[il].experts[0] == nullptr ||
+                        g.blob_bank == nullptr || (g.blob_bytes % 16) != 0 ||
+                        !ggml_backend_supports_op(backend, build_fill_blob(ctx.get(), g, layers[il].experts[0], assign))) {
                     return false;
+                }
+            } else {
+                for (ggml_tensor * w : layers[il].experts) {
+                    if (ggml_backend_buffer_get_type(w->buffer) != buft_host ||
+                            !ggml_backend_supports_op(backend, build_fill(ctx.get(), w, bindings.at(w).cached, assign))) {
+                        return false;
+                    }
                 }
             }
         }
@@ -2322,8 +2344,12 @@ struct llama_moe_cache::impl {
 
         // the lookups within the graph are of small ubatches
         size_t expert_bytes = 0;
-        for (const ggml_tensor * t : g.ref) {
-            expert_bytes += t->nb[2];
+        if (g.is_blob) {
+            expert_bytes = g.blob_bytes;
+        } else {
+            for (const ggml_tensor * t : g.ref) {
+                expert_bytes += t->nb[2];
+            }
         }
         stats_small.hits   += counts[0] - g.dev.counts[0];
         stats_small.misses += counts[1] - g.dev.counts[1];
@@ -2362,6 +2388,13 @@ struct llama_moe_cache::impl {
     bool lookup_in_graph(const llm_graph_context & g, int32_t ig) const {
         const group & grp = groups[ig];
         const int64_t n_tokens = g.ubatch.n_tokens;
+        if (grp.is_blob) {
+            for (int32_t il : grp.layers) {
+                if (!layers[il].fully_pinned) {
+                    return false;
+                }
+            }
+        }
         return grp.dev.ok && g.cparams.cb_eval == nullptr && n_tokens >= 1 && n_tokens <= max_in_graph &&
             std::min<int64_t>(n_tokens*n_expert_used, grp.lru.n_expert) <= grp.n_slots;
     }
@@ -2981,9 +3014,12 @@ struct llama_moe_cache::impl {
         std::vector<std::vector<hot_entry>> prev_hot(groups.size());
         if (!no_alloc_flag) {
             for (size_t ig = 0; ig < groups.size(); ++ig) {
-                const group & g = groups[ig];
+                group & g = groups[ig];
                 if (g.id != (int32_t) dev_id || g.n_slots <= 0) {
                     continue;
+                }
+                if (g.dev.ok) {
+                    download(g);
                 }
                 prev_hot[ig].reserve(g.lru.n_filled);
                 for (int32_t s = 0; s < g.n_slots; ++s) {
@@ -3154,6 +3190,57 @@ struct llama_moe_cache::impl {
             size_t total_rewarmed = 0;
             size_t total_trickle  = 0;
             bool used_borrow_snapshot = false;
+            // Re-allocate in-graph device state tensors whenever elastic resize changes g.n_slots
+            for (size_t ig = 0; ig < groups.size(); ++ig) {
+                group & g = groups[ig];
+                if (g.id != (int32_t) dev_id || !g.dev.ok) {
+                    continue;
+                }
+                g.dev.buf.reset();
+                g.dev.ctx.reset();
+                g.dev.map = g.dev.lru = g.dev.crf = g.dev.last_use = g.dev.clock = g.dev.decay = nullptr;
+                g.dev.ok = false;
+                g.dev.host_newer = true;
+                g.dev.dev_newer  = false;
+                g.dev.counts[0]  = 0;
+                g.dev.counts[1]  = 0;
+                if (g.n_slots <= 0) {
+                    continue;
+                }
+                const int64_t n_expert = g.ref[0]->ne[2];
+                const int64_t n_layer  = layers.size();
+                const int64_t n_log    = max_in_graph * n_expert_used;
+                g.dev.ctx.reset(ggml_init({ 6 * ggml_tensor_overhead(), nullptr, true }));
+                ggml_context * dctx = g.dev.ctx.get();
+                if (!dctx) { continue; }
+                g.dev.map      = ggml_new_tensor_2d(dctx, GGML_TYPE_I32, n_expert, n_layer);
+                g.dev.lru      = ggml_new_tensor_1d(dctx, GGML_TYPE_I32, 4*g.n_slots + 2*moe_cache_lru::n_class + 4 + 2*n_log);
+                g.dev.crf      = ggml_new_tensor_2d(dctx, GGML_TYPE_F32, n_expert, n_layer);
+                g.dev.last_use = ggml_new_tensor_2d(dctx, GGML_TYPE_I64, n_expert, n_layer);
+                g.dev.clock    = ggml_new_tensor_1d(dctx, GGML_TYPE_I64, n_layer + 2);
+                g.dev.decay    = ggml_new_tensor_1d(dctx, GGML_TYPE_F32, moe_cache_lru::n_decay + moe_cache_lru::n_class);
+                for (const auto & [t, name] : { std::pair { g.dev.map, "map" }, { g.dev.lru, "lru" }, { g.dev.crf, "crf" },
+                        { g.dev.last_use, "last_use" }, { g.dev.clock, "clock" }, { g.dev.decay, "decay" } }) {
+                    ggml_format_name(t, "moe_cache.%zu.%s", ig, name);
+                }
+                if (supports_in_graph(g)) {
+                    g.dev.buf = llama_memory_bufs::alloc_buf(g.dev.ctx.get(), d.buft, false, "MoE cache state");
+                    if (g.dev.buf) {
+                        ggml_backend_buffer_clear(g.dev.buf.get(), 0);
+                        d.buf_size += ggml_backend_buffer_get_size(g.dev.buf.get());
+                        const std::vector<float> tables = moe_cache_lru::device_tables();
+                        ggml_backend_tensor_set(g.dev.decay, tables.data(), 0, ggml_nbytes(g.dev.decay));
+                        ggml_backend_buffer_set_usage(g.dev.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                        g.dev.ok = true;
+                    }
+                }
+                if (!g.dev.ok) {
+                    g.dev.buf.reset();
+                    g.dev.ctx.reset();
+                    g.dev.map = g.dev.lru = g.dev.crf = g.dev.last_use = g.dev.clock = g.dev.decay = nullptr;
+                }
+            }
+
             for (size_t ig = 0; ig < groups.size(); ++ig) {
                 if (groups[ig].id != (int32_t) dev_id) {
                     continue;
@@ -3723,28 +3810,35 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
 
     if (in_graph) {
         // the device looks up the slots and copies the missing experts from host memory: no split, the host does not read the selected experts
-        ggml_tensor * assign = pimpl->build_assign(ctx0, pimpl->groups[ig], il, ids);
-        if (!ggml_backend_supports_op(pimpl->backend(il), assign)) {
+        const auto & grp = pimpl->groups[ig];
+        ggml_tensor * assign = pimpl->build_assign(ctx0, grp, il, ids);
+        if (!ggml_backend_supports_op(sched_backend, assign)) {
             return {};
         }
-        ggml_backend_sched_set_tensor_backend(g.sched, assign, pimpl->backend(il));
+        ggml_backend_sched_set_tensor_backend(g.sched, assign, sched_backend);
         g.cb(assign, "ffn_moe_slots", il);
 
         // the copies, each passes the lookup on: a matmul that takes its slots from the last one follows them all
         ggml_tensor * filled = assign;
-        for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
-            if (w == nullptr) {
-                continue;
+        if (grp.is_blob && grp.blob_bank != nullptr && !pimpl->layers[il].experts.empty() && pimpl->layers[il].experts[0] != nullptr) {
+            // Ashlar 1-DMA in-graph fill: one contiguous [gate|up|down] fill into blob_bank instead of 3 projection fills
+            filled = pimpl->build_fill_blob(ctx0, grp, pimpl->layers[il].experts[0], filled);
+            ggml_backend_sched_set_tensor_backend(g.sched, filled, sched_backend);
+        } else {
+            for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
+                if (w == nullptr) {
+                    continue;
+                }
+                filled = pimpl->build_fill(ctx0, w, pimpl->get_experts(w), filled);
+                ggml_backend_sched_set_tensor_backend(g.sched, filled, sched_backend);
             }
-            filled = pimpl->build_fill(ctx0, w, pimpl->get_experts(w), filled);
-            ggml_backend_sched_set_tensor_backend(g.sched, filled, pimpl->backend(il));
         }
 
         // add the copies now, so that the matmuls of the experts follow each other in the graph as they do with a slot map
         ggml_build_forward_expand(g.gf, filled);
 
-        ggml_tensor * book = pimpl->build_book(ctx0, pimpl->groups[ig], il, assign);
-        ggml_backend_sched_set_tensor_backend(g.sched, book, pimpl->backend(il));
+        ggml_tensor * book = pimpl->build_book(ctx0, grp, il, assign);
+        ggml_backend_sched_set_tensor_backend(g.sched, book, sched_backend);
         ggml_build_forward_expand(g.gf, book);
 
         auto plane = [&](ggml_tensor * lookup, int k) {
