@@ -1356,7 +1356,6 @@ void launch_fattn(
         ggml_cuda_flash_attn_ext_get_f16_extra_data(KQV, need_f16_K, need_f16_V);
 
     ggml_cuda_pool_alloc<int>      KV_max(pool);
-    ggml_cuda_pool_alloc<uint32_t> row_bitmap(pool);
     ggml_cuda_pool_alloc<float>  dst_tmp(pool);
     ggml_cuda_pool_alloc<float2> dst_tmp_meta(pool);
 
@@ -1388,6 +1387,11 @@ void launch_fattn(
     // the kernel reads only the rows listed by kv_rows or by the sparse indices, and row 0 for the padding
     const int32_t * rows   = kv_rows ? (const int32_t *) kv_rows->data : use_sparse ? KV_max.ptr : nullptr;
     const int64_t   n_rows = kv_rows ? ggml_nelements(kv_rows) : use_sparse ? int64_t(n_kv_max)*int64_t(n_lists) : 0;
+
+    // Scope the row bitmap to the dedup + K/V f16 conversion block so it is returned to the
+    // LIFO cuda pool before the scan_mask branch allocates KV_max (freeing out of order aborts).
+    {
+    ggml_cuda_pool_alloc<uint32_t> row_bitmap(pool);
 
     // When the flat index list exceeds the total KV row count (multi-query prefill/verify),
     // deduplicate into a per-row bitmap once so each selected K/V row is dequantized at most once.
@@ -1488,6 +1492,7 @@ void launch_fattn(
             V_data = (char *) V_f16;
         }
     }
+    } // row_bitmap scope ends: freed before any later pool allocation
 
     GGML_ASSERT(nb11 % sizeof(T_K_stride) == 0);
     GGML_ASSERT(nb12 % sizeof(T_K_stride) == 0);
