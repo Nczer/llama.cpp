@@ -7,6 +7,7 @@
 #include "mtmd-helper.h"
 #include "chat.h"
 #include "base64.hpp"
+#include "hash/hash.h" // fork: vision cache keys media files by hash
 
 #include "server-common.h"
 
