@@ -1,6 +1,6 @@
 # Custom Patches on Top of Upstream `llama.cpp`
 
-- **Upstream sync base:** `origin/master` @ `e43fe3ba` (incorporating upstream `#33007` QSA `top_k_rows`/`flash_attn_ext_rows`, `#33963` in-graph GPU MoE cache, `#34164` `ggml_conv_2d_dw_direct` PLE conv, `#34212`, `#34254`, and `mmq-few.cu`)
+- **Upstream sync base:** `origin/master` @ `0528f5a21` (incorporating upstream `#33007` QSA `top_k_rows`/`flash_attn_ext_rows`, `#33963` in-graph GPU MoE cache, `#34164` `ggml_conv_2d_dw_direct` PLE conv, `#34212`, `#34254`, `mmq-few.cu`, `#34348` MMVF few-row F32, `#34398` in-place scheduler growth, `#34449` prompt-running-hash removal, `#34268` stb→Wuffs image decoding)
 - **Scope:** Elastic VRAM & auto-sized MoE expert cache, prefill arena borrowing, Ashlar exclusive 1-DMA expert blobs & host auto-pinning, built-in MTP VRAM budgeting & windowing, on-demand `mmproj`, live `/monitor` dashboard, and dense/expert GGUF splitting.
 
 ---
