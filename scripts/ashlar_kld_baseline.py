@@ -195,7 +195,7 @@ def kl_topk(old_list: list[dict], new_list: list[dict]) -> dict:
     def norm_probs(m: dict[str, float], floor: float) -> dict[str, float]:
         lps = {k: m.get(k, floor) for k in keys}
         mx = max(lps.values())
-        exps = {k: math.exp(v - mx) for k, v in exps.items()}
+        exps = {k: math.exp(v - mx) for k, v in lps.items()}
         z = sum(exps.values())
         return {k: v / z for k, v in exps.items()}
 
