@@ -2417,6 +2417,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_OFFLOAD"));
     add_opt(common_arg(
+        {"--kv-host-qsa"}, "N",
+        string_format("pinned UVA host KV cache streaming mode for CUDA (0 = off / GPU VRAM, 1 = QSA layers only, 2 = all non-indexer KV caches; default: %d)", params.kv_host_qsa),
+        [](common_params & params, int value) {
+            if (value < 0 || value > 2) {
+                throw std::invalid_argument("kv-host-qsa must be 0, 1, or 2");
+            }
+            params.kv_host_qsa = value;
+        }
+    ).set_env("LLAMA_KV_HOST_QSA"));
+    add_opt(common_arg(
         {"--repack"},
         {"-nr", "--no-repack"},
         string_format("whether to enable weight repacking (default: %s)", params.no_extra_bufts ? "disabled" : "enabled"),

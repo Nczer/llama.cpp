@@ -12,6 +12,16 @@
 #include <limits>
 #include <map>
 #include <stdexcept>
+
+static thread_local int32_t g_kv_host_qsa_mode = 0;
+
+llama_kv_host_qsa_scope::llama_kv_host_qsa_scope(int32_t mode) : prev(g_kv_host_qsa_mode) {
+    g_kv_host_qsa_mode = mode;
+}
+
+llama_kv_host_qsa_scope::~llama_kv_host_qsa_scope() {
+    g_kv_host_qsa_mode = prev;
+}
 #include <unordered_map>
 
 static bool ggml_is_power_of_2(int n) {
@@ -218,6 +228,27 @@ llama_kv_cache::llama_kv_cache(
             buft = ggml_backend_dev_buffer_type(dev);
 
             dev_name = ggml_backend_dev_name(dev);
+
+            // Opt-in pinned UVA host KV cache for QSA layers (keeps indexer kpool cache on GPU).
+            // --kv-host-qsa / LLAMA_KV_HOST_QSA: 1 = QSA models only; 2 = any non-indexer KV cache.
+            int kv_host_mode = g_kv_host_qsa_mode;
+            if (kv_host_mode <= 0) {
+                const char * env_kv_host_qsa = getenv("LLAMA_KV_HOST_QSA");
+                kv_host_mode = env_kv_host_qsa ? atoi(env_kv_host_qsa) : 0;
+            }
+            const bool want_uva_host = !is_indexer && strcmp(name_tag, "idx_") != 0 &&
+                (kv_host_mode >= 2 || (kv_host_mode == 1 && hparams.indexer_kpool > 0));
+            if (want_uva_host) {
+                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+                using uva_buft_fn = ggml_backend_buffer_type_t (*)(void);
+                auto * get_uva_buft = reg
+                    ? (uva_buft_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_uva_host_buffer_type")
+                    : nullptr;
+                if (get_uva_buft != nullptr) {
+                    buft = get_uva_buft();
+                    dev_name = ggml_backend_buft_name(buft);
+                }
+            }
         }
 
         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
@@ -387,7 +418,13 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
                 continue;
             }
 
-            const auto buft = ggml_backend_buffer_get_type(cache->buffer);
+            auto buft = ggml_backend_buffer_get_type(cache->buffer);
+            if (ggml_backend_buft_is_host(buft)) {
+                ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+                if (dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    buft = ggml_backend_dev_buffer_type(dev);
+                }
+            }
             auto & ctx = ctx_map[buft];
             if (!ctx) {
                 ggml_init_params params = { 2*layers.size()*ggml_tensor_overhead(), nullptr, true };

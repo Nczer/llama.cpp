@@ -77,6 +77,7 @@ struct llama_cparams {
     bool     prefill_borrow;
     uint32_t prefill_borrow_decode_ubatch;
     uint32_t mtp_n_swa;
+    int32_t  kv_host_qsa;
 
     std::vector<llama_layer_input> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
     bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host

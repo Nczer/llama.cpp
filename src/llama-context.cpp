@@ -6,6 +6,7 @@
 #include "llama-impl.h"
 #include "llama-batch.h"
 #include "llama-io.h"
+#include "llama-kv-cache.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
@@ -373,6 +374,7 @@ llama_context::llama_context(
     cparams.moe_cache_profile_save = params.moe_cache_profile_save ? params.moe_cache_profile_save : "";
     cparams.prefill_borrow         = params.prefill_borrow;
     cparams.mtp_n_swa              = params.mtp_n_swa;
+    cparams.kv_host_qsa            = params.kv_host_qsa;
     if (params.prefill_borrow_decode_ubatch > 0) {
         cparams.prefill_borrow_decode_ubatch = std::min<uint32_t>(cparams.n_ubatch, params.prefill_borrow_decode_ubatch);
     } else if (cparams.prefill_borrow) {
@@ -554,6 +556,7 @@ llama_context::llama_context(
             /*.no_alloc  =*/ model.no_alloc(),
         };
 
+        const llama_kv_host_qsa_scope kv_host_guard(cparams.kv_host_qsa);
         memory.reset(model.create_memory(params_mem, cparams));
     }
 
@@ -4807,6 +4810,7 @@ llama_context_params llama_context_default_params() {
         /*.prefill_borrow              =*/ false,
         /*.prefill_borrow_decode_ubatch=*/ 0,
         /*.mtp_n_swa                   =*/ 0,
+        /*.kv_host_qsa                 =*/ 0,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,

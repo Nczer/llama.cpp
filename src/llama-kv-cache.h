@@ -13,6 +13,14 @@ struct llama_hparams;
 struct llama_model;
 struct llama_context;
 
+// Thread-local scope to propagate cparams.kv_host_qsa into llama_kv_cache allocations
+// created inside model.create_memory().
+struct llama_kv_host_qsa_scope {
+    int32_t prev;
+    explicit llama_kv_host_qsa_scope(int32_t mode);
+    ~llama_kv_host_qsa_scope();
+};
+
 //
 // llama_kv_cache
 //

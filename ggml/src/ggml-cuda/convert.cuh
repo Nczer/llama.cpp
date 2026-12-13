@@ -43,6 +43,12 @@ typedef void (*to_fp16_bitmap_cuda_t)(const void * x, half * y,
 
 to_fp16_bitmap_cuda_t ggml_get_to_fp16_bitmap_cuda(ggml_type type);
 
+void ggml_cuda_copy_f16_rows(const void * x, half * y,
+    int64_t ne00, int64_t ne01, const int32_t * rows, int64_t n_rows, cudaStream_t stream);
+
+void ggml_cuda_copy_f16_bitmap(const void * x, half * y,
+    int64_t ne00, int64_t ne01, const uint32_t * bitmap, cudaStream_t stream);
+
 template<typename dst_t, typename src_t>
  __host__ __device__ inline dst_t ggml_cuda_cast(src_t x) {
     if constexpr (std::is_same_v<dst_t, src_t>) {

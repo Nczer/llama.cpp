@@ -1308,6 +1308,115 @@ static __global__ void flash_attn_combine_results(
     dst[tid] = fattn_normalize(VKQ_numerator, VKQ_denominator);
 }
 
+// Compacts sparse UVA-hosted K/V rows into [n_slots + 1] contiguous GPU rows.
+// Slot 0 unconditionally copies src_row = 0 so padded (-1) slots clamped to row 0 never read pool garbage.
+static __global__ void fattn_uva_gather_kv_kernel(
+        const char * GGML_CUDA_RESTRICT    k_src,
+        const char * GGML_CUDA_RESTRICT    v_src,
+        char * GGML_CUDA_RESTRICT          k_dst,
+        char * GGML_CUDA_RESTRICT          v_dst,
+        const int32_t * GGML_CUDA_RESTRICT mask_in,
+        int32_t * GGML_CUDA_RESTRICT       mask_out,
+        const size_t                       k_row_bytes,
+        const size_t                       v_row_bytes,
+        const int64_t                      n_kv_total,
+        const int64_t                      n_slots) {
+    const int64_t dst_slot = (int64_t) blockIdx.x;
+    if (dst_slot > n_slots) {
+        return;
+    }
+    int32_t src_row = 0;
+    if (dst_slot > 0) {
+        const int64_t slot = dst_slot - 1;
+        src_row = mask_in[slot];
+        const bool valid = src_row >= 0 && src_row < n_kv_total;
+        if (threadIdx.x == 0) {
+            mask_out[slot] = valid ? (int32_t) dst_slot : -1;
+        }
+        if (!valid) {
+            return;
+        }
+    } else if (n_kv_total <= 0) {
+        return;
+    }
+    if (k_dst != nullptr) {
+        const char * ks = k_src + (size_t) src_row  * k_row_bytes;
+        char *       kd = k_dst + (size_t) dst_slot * k_row_bytes;
+        if ((((uintptr_t) ks | (uintptr_t) kd | k_row_bytes) & 15) == 0) {
+            const size_t n16 = k_row_bytes / sizeof(uint4);
+            for (size_t i = threadIdx.x; i < n16; i += blockDim.x) {
+                ((uint4 *) kd)[i] = ((const uint4 *) ks)[i];
+            }
+        } else {
+            for (size_t i = threadIdx.x; i < k_row_bytes; i += blockDim.x) {
+                kd[i] = ks[i];
+            }
+        }
+    }
+    if (v_dst != nullptr) {
+        const char * vs = v_src + (size_t) src_row  * v_row_bytes;
+        char *       vd = v_dst + (size_t) dst_slot * v_row_bytes;
+        if ((((uintptr_t) vs | (uintptr_t) vd | v_row_bytes) & 15) == 0) {
+            const size_t n16 = v_row_bytes / sizeof(uint4);
+            for (size_t i = threadIdx.x; i < n16; i += blockDim.x) {
+                ((uint4 *) vd)[i] = ((const uint4 *) vs)[i];
+            }
+        } else {
+            for (size_t i = threadIdx.x; i < v_row_bytes; i += blockDim.x) {
+                vd[i] = vs[i];
+            }
+        }
+    }
+}
+
+// Copies only active rows marked in bitmap (plus row 0 for padding) from UVA-hosted K/V into GPU scratch at their original offsets.
+// Works for any contiguous row-byte format (Q8_0, Q4_0, F16, BF16) so multi-query/draft steps read each unique host row at most once.
+static __global__ void fattn_uva_copy_rows_bitmap_kernel(
+        const char * GGML_CUDA_RESTRICT     k_src,
+        const char * GGML_CUDA_RESTRICT     v_src,
+        char * GGML_CUDA_RESTRICT           k_dst,
+        char * GGML_CUDA_RESTRICT           v_dst,
+        const uint32_t * GGML_CUDA_RESTRICT bitmap,
+        const size_t                        k_row_bytes,
+        const size_t                        v_row_bytes,
+        const int64_t                       n_kv_total) {
+    const int64_t row = (int64_t) blockIdx.x;
+    if (row >= n_kv_total) {
+        return;
+    }
+    if (row > 0 && ((bitmap[row >> 5] >> (row & 31)) & 1u) == 0) {
+        return;
+    }
+    if (k_dst != nullptr) {
+        const char * ks = k_src + (size_t) row * k_row_bytes;
+        char *       kd = k_dst + (size_t) row * k_row_bytes;
+        if ((((uintptr_t) ks | (uintptr_t) kd | k_row_bytes) & 15) == 0) {
+            const size_t n16 = k_row_bytes / sizeof(uint4);
+            for (size_t i = threadIdx.x; i < n16; i += blockDim.x) {
+                ((uint4 *) kd)[i] = ((const uint4 *) ks)[i];
+            }
+        } else {
+            for (size_t i = threadIdx.x; i < k_row_bytes; i += blockDim.x) {
+                kd[i] = ks[i];
+            }
+        }
+    }
+    if (v_dst != nullptr) {
+        const char * vs = v_src + (size_t) row * v_row_bytes;
+        char *       vd = v_dst + (size_t) row * v_row_bytes;
+        if ((((uintptr_t) vs | (uintptr_t) vd | v_row_bytes) & 15) == 0) {
+            const size_t n16 = v_row_bytes / sizeof(uint4);
+            for (size_t i = threadIdx.x; i < n16; i += blockDim.x) {
+                ((uint4 *) vd)[i] = ((const uint4 *) vs)[i];
+            }
+        } else {
+            for (size_t i = threadIdx.x; i < v_row_bytes; i += blockDim.x) {
+                vd[i] = vs[i];
+            }
+        }
+    }
+}
+
 template <int DV, int ncols1, int ncols2, typename T_K_stride, typename T_V_stride>
 void launch_fattn(
     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel,
@@ -1356,8 +1465,10 @@ void launch_fattn(
         ggml_cuda_flash_attn_ext_get_f16_extra_data(KQV, need_f16_K, need_f16_V);
 
     ggml_cuda_pool_alloc<int>      KV_max(pool);
-    ggml_cuda_pool_alloc<float>  dst_tmp(pool);
-    ggml_cuda_pool_alloc<float2> dst_tmp_meta(pool);
+    ggml_cuda_pool_alloc<char>     uva_kv_stage(pool);
+    ggml_cuda_pool_alloc<int32_t>  uva_mask_remap(pool);
+    ggml_cuda_pool_alloc<float>    dst_tmp(pool);
+    ggml_cuda_pool_alloc<float2>   dst_tmp_meta(pool);
 
     const char * K_data = (const char *) K->data;
     size_t nb11 = K->nb[1];
@@ -1388,18 +1499,26 @@ void launch_fattn(
     const int32_t * rows   = kv_rows ? (const int32_t *) kv_rows->data : use_sparse ? KV_max.ptr : nullptr;
     const int64_t   n_rows = kv_rows ? ggml_nelements(kv_rows) : use_sparse ? int64_t(n_kv_max)*int64_t(n_lists) : 0;
 
+    const bool k_is_uva_host = ggml_cuda_tensor_is_uva_host(K);
+    const bool v_is_uva_host = ggml_cuda_tensor_is_uva_host(V);
+    const bool k_still_uva   = k_is_uva_host && !(need_f16_K && K->type != GGML_TYPE_F16);
+    const bool v_still_uva   = v_is_uva_host && !(need_f16_V && V->type != GGML_TYPE_F16);
+
     // Scope the row bitmap to the dedup + K/V f16 conversion block so it is returned to the
-    // LIFO cuda pool before the scan_mask branch allocates KV_max (freeing out of order aborts).
+    // LIFO cuda pool before the scan_mask / uva_kv_stage branches allocate (freeing out of order aborts).
     {
     ggml_cuda_pool_alloc<uint32_t> row_bitmap(pool);
 
-    // When the flat index list exceeds the total KV row count (multi-query prefill/verify),
-    // deduplicate into a per-row bitmap once so each selected K/V row is dequantized at most once.
+    // When the flat index list exceeds the total KV row count (multi-query prefill/verify), or when
+    // UVA-hosted KV has multiple query lists that share overlapping rows, deduplicate into a per-row
+    // bitmap once so each selected K/V row is fetched/dequantized at most once.
     const bool K_can_sparse = rows && (kv_rows || K->ne[3] == 1) && ggml_is_contiguously_allocated(K) &&
         nb12*ggml_blck_size(K->type) == K->ne[0]*ggml_type_size(K->type) && nb11 == K->ne[2]*nb12;
     const bool V_can_sparse = rows && (kv_rows || V->ne[3] == 1) && ggml_is_contiguously_allocated(V) &&
         nb22*ggml_blck_size(V->type) == V->ne[0]*ggml_type_size(V->type) && nb21 == V->ne[2]*nb22;
-    const bool use_row_bitmap = rows && n_rows > K->ne[1] &&
+    const bool uva_multi_list = (k_is_uva_host || v_is_uva_host) &&
+        ((kv_rows && n_rows > kv_rows->ne[0]) || (use_sparse && n_lists > 1));
+    const bool use_row_bitmap = rows && (n_rows > K->ne[1] || uva_multi_list) &&
         ((need_f16_K && K->type != GGML_TYPE_F16 && K_can_sparse && ggml_get_to_fp16_bitmap_cuda(K->type) != nullptr) ||
          (need_f16_V && !V_is_K_view && V->type != GGML_TYPE_F16 && V_can_sparse && ggml_get_to_fp16_bitmap_cuda(V->type) != nullptr));
     if (use_row_bitmap) {
@@ -1528,6 +1647,113 @@ void launch_fattn(
         ggml_cuda_kernel_launch(flash_attn_mask_to_KV_max<ncols1>, launch_params,
             (const half2 *) mask->data, KV_max.ptr, iter_k, s31, s33);
         CUDA_CHECK(cudaGetLastError());
+    }
+
+    const int32_t * kv_rows_ptr = kv_rows ? (const int32_t *) kv_rows->data : nullptr;
+
+    // Stage any remaining UVA pinned-host K/V tensors into GPU pool memory before fattn_kernel runs.
+    // Allocated strictly after KV_max and before dst_tmp/dst_tmp_meta to preserve CUDA pool LIFO ordering.
+    // This guarantees fattn_vec / cp.async / MMA kernels never read PCIe zero-copy pointers directly and keeps CUDA graphs intact.
+    if (k_still_uva || v_still_uva) {
+        const bool k_row_contig = ggml_is_contiguously_allocated(K) && K->ne[3] == 1 && nb11 == (size_t) K->ne[2] * nb12;
+        const bool v_row_contig = ggml_is_contiguously_allocated(V) && V->ne[3] == 1 && nb21 == (size_t) V->ne[2] * nb22;
+        const bool can_compact_gather =
+            kv_rows && kv_rows->ne[1] == 1 && kv_rows->ne[2] == 1 && kv_rows->ne[3] == 1 &&
+            Q->ne[3] == 1 && ggml_is_contiguous(kv_rows) &&
+            k_still_uva && (v_still_uva || V_is_K_view) &&
+            k_row_contig && (v_row_contig || V_is_K_view) &&
+            kv_rows->ne[0] > 0 && kv_rows->ne[0] + 1 < K->ne[1];
+        if (can_compact_gather) {
+            const int64_t n_slots = kv_rows->ne[0];
+            const size_t k_stage_bytes = GGML_PAD((size_t) (n_slots + 1) * nb11, 128);
+            const size_t v_stage_bytes = !V_is_K_view ? GGML_PAD((size_t) (n_slots + 1) * nb21, 128) : 0;
+            if (k_stage_bytes + v_stage_bytes > 0) {
+                uva_kv_stage.alloc(k_stage_bytes + v_stage_bytes);
+                uva_mask_remap.alloc((size_t) n_slots);
+                char * k_stage_ptr = uva_kv_stage.ptr;
+                char * v_stage_ptr = !V_is_K_view ? (uva_kv_stage.ptr + k_stage_bytes) : nullptr;
+                const dim3 grid((unsigned int) (n_slots + 1), 1, 1);
+                fattn_uva_gather_kv_kernel<<<grid, 128, 0, main_stream>>>(
+                    K_data, V_data, k_stage_ptr, v_stage_ptr,
+                    (const int32_t *) kv_rows->data, uva_mask_remap.ptr,
+                    nb11, nb21, K->ne[1], n_slots);
+                CUDA_CHECK(cudaGetLastError());
+                K_data = k_stage_ptr;
+                V_data = V_is_K_view ? K_data : v_stage_ptr;
+                kv_rows_ptr = uva_mask_remap.ptr;
+            }
+        } else {
+            auto tensor_span_bytes = [](const ggml_tensor * t) -> size_t {
+                if (ggml_is_contiguously_allocated(t)) {
+                    return ggml_nbytes(t);
+                }
+                const size_t bs = ggml_blck_size(t->type);
+                const size_t ts = ggml_type_size(t->type);
+                return (size_t) (t->ne[3] - 1) * t->nb[3]
+                     + (size_t) (t->ne[2] - 1) * t->nb[2]
+                     + (size_t) (t->ne[1] - 1) * t->nb[1]
+                     + (size_t) (t->ne[0] / bs) * ts;
+            };
+            const bool v_reuse_k_stage = V_is_K_view && k_still_uva;
+            const size_t k_copy_bytes  = k_still_uva ? tensor_span_bytes(K) : 0;
+            const size_t v_copy_bytes  = (v_still_uva && !v_reuse_k_stage) ? tensor_span_bytes(V) : 0;
+            const size_t k_stage_bytes = k_copy_bytes > 0 ? GGML_PAD(k_copy_bytes, 128) : 0;
+            const size_t v_stage_bytes = v_copy_bytes > 0 ? GGML_PAD(v_copy_bytes, 128) : 0;
+            if (k_stage_bytes + v_stage_bytes > 0) {
+                uva_kv_stage.alloc(k_stage_bytes + v_stage_bytes);
+                char * k_stage_ptr = k_still_uva ? uva_kv_stage.ptr : nullptr;
+                char * v_stage_ptr = (v_still_uva && !v_reuse_k_stage) ? (uva_kv_stage.ptr + k_stage_bytes) : nullptr;
+                const bool k_can_bmap = k_still_uva && rows && n_rows > 0 && k_row_contig && K->ne[1] > 0;
+                const bool v_can_bmap = v_still_uva && !v_reuse_k_stage && rows && n_rows > 0 && v_row_contig && V->ne[1] > 0;
+                if (k_can_bmap || v_can_bmap) {
+                    // Nested scope ensures uva_bitmap is freed before dst_tmp / dst_tmp_meta (LIFO).
+                    ggml_cuda_pool_alloc<uint32_t> uva_bitmap(pool);
+                    const int64_t ne_rows = std::max(k_can_bmap ? K->ne[1] : int64_t(0),
+                                                     v_can_bmap ? V->ne[1] : int64_t(0));
+                    uva_bitmap.alloc(size_t((ne_rows + 31) / 32));
+                    ggml_cuda_flash_attn_ext_mark_rows_flat(rows, n_rows, ne_rows, uva_bitmap.ptr, main_stream);
+                    if (k_can_bmap && v_can_bmap && K->ne[1] == V->ne[1]) {
+                        const dim3 grid((unsigned int) K->ne[1], 1, 1);
+                        fattn_uva_copy_rows_bitmap_kernel<<<grid, 128, 0, main_stream>>>(
+                            K_data, V_data, k_stage_ptr, v_stage_ptr,
+                            uva_bitmap.ptr, nb11, nb21, K->ne[1]);
+                        CUDA_CHECK(cudaGetLastError());
+                    } else {
+                        if (k_can_bmap) {
+                            const dim3 grid((unsigned int) K->ne[1], 1, 1);
+                            fattn_uva_copy_rows_bitmap_kernel<<<grid, 128, 0, main_stream>>>(
+                                K_data, nullptr, k_stage_ptr, nullptr,
+                                uva_bitmap.ptr, nb11, 0, K->ne[1]);
+                            CUDA_CHECK(cudaGetLastError());
+                        } else if (k_still_uva) {
+                            CUDA_CHECK(cudaMemcpyAsync(k_stage_ptr, K_data, k_copy_bytes, cudaMemcpyHostToDevice, main_stream));
+                        }
+                        if (v_can_bmap) {
+                            const dim3 grid((unsigned int) V->ne[1], 1, 1);
+                            fattn_uva_copy_rows_bitmap_kernel<<<grid, 128, 0, main_stream>>>(
+                                nullptr, V_data, nullptr, v_stage_ptr,
+                                uva_bitmap.ptr, 0, nb21, V->ne[1]);
+                            CUDA_CHECK(cudaGetLastError());
+                        } else if (v_still_uva && !v_reuse_k_stage) {
+                            CUDA_CHECK(cudaMemcpyAsync(v_stage_ptr, V_data, v_copy_bytes, cudaMemcpyHostToDevice, main_stream));
+                        }
+                    }
+                } else {
+                    if (k_still_uva) {
+                        CUDA_CHECK(cudaMemcpyAsync(k_stage_ptr, K_data, k_copy_bytes, cudaMemcpyHostToDevice, main_stream));
+                    }
+                    if (v_still_uva && !v_reuse_k_stage) {
+                        CUDA_CHECK(cudaMemcpyAsync(v_stage_ptr, V_data, v_copy_bytes, cudaMemcpyHostToDevice, main_stream));
+                    }
+                }
+                if (k_still_uva) {
+                    K_data = k_stage_ptr;
+                }
+                if (v_still_uva) {
+                    V_data = v_reuse_k_stage ? K_data : v_stage_ptr;
+                }
+            }
+        }
     }
 
     // K/V are shared by all slices when read through kv_rows
@@ -1659,7 +1885,7 @@ void launch_fattn(
         mask ? ((const half *) mask->data) : nullptr,
         sinks ? ((const float *) sinks->data) : nullptr,
         KV_max.ptr,
-        kv_rows ? (const int *) kv_rows->data : nullptr,
+        kv_rows_ptr,
         !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
         scale, max_bias, m0, m1, n_head_log2, logit_softcap,
         Q->ne[0], ne01, Q->ne[2], Q->ne[3],

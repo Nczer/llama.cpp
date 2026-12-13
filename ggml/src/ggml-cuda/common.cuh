@@ -1657,6 +1657,11 @@ struct ggml_cuda_pdl_config {
 
 // whether kernel can be launched with PDL on the current device (also honors GGML_CUDA_PDL=0), defined in ggml-cuda.cu
 bool ggml_cuda_kernel_can_use_pdl(const void * kernel);
+#endif //defined(GGML_CUDA_USE_PDL)
+
+bool ggml_cuda_tensor_is_uva_host(const ggml_tensor * t);
+
+#if defined(GGML_CUDA_USE_PDL)
 
 #endif //defined(GGML_CUDA_USE_PDL)
 

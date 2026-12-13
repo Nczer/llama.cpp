@@ -1,6 +1,63 @@
 #include "set-rows.cuh"
 #include "cpy-utils.cuh"
 
+static __global__ void k_set_rows_iota_i64(int64_t * GGML_CUDA_RESTRICT dst, const int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        dst[i] = i;
+    }
+}
+
+template <typename idx_t>
+static __global__ void k_scatter_rows_uva(
+        const char * GGML_CUDA_RESTRICT  stage,
+        const idx_t * GGML_CUDA_RESTRICT src1,
+        char * GGML_CUDA_RESTRICT        dst,
+        const int64_t                    ne01,
+        const int64_t                    ne02,
+        const int64_t                    ne03,
+        const int64_t                    ne11,
+        const int64_t                    ne12,
+        const int64_t                    s10,
+        const int64_t                    s11,
+        const int64_t                    s12,
+        const size_t                     row_bytes,
+        const size_t                     nb1,
+        const size_t                     nb2,
+        const size_t                     nb3) {
+    const int64_t row_id = (int64_t) blockIdx.x;
+    const int64_t total  = ne01 * ne02 * ne03;
+    if (row_id >= total) {
+        return;
+    }
+    const int64_t i01 = row_id % ne01;
+    const int64_t tmp = row_id / ne01;
+    const int64_t i02 = tmp % ne02;
+    const int64_t i03 = tmp / ne02;
+
+    const int64_t i11 = i02 % ne11;
+    const int64_t i12 = i03 % ne12;
+    const int64_t dst_row = (int64_t) src1[i01 * s10 + i11 * s11 + i12 * s12];
+
+    const char * sr = stage + (size_t) row_id * row_bytes;
+    char *       dr = dst + (size_t) dst_row * nb1 + (size_t) i02 * nb2 + (size_t) i03 * nb3;
+    if ((((uintptr_t) sr | (uintptr_t) dr | row_bytes) & 15) == 0) {
+        const size_t n16 = row_bytes / sizeof(uint4);
+        for (size_t i = threadIdx.x; i < n16; i += blockDim.x) {
+            ((uint4 *) dr)[i] = ((const uint4 *) sr)[i];
+        }
+    } else if ((((uintptr_t) sr | (uintptr_t) dr | row_bytes) & 3) == 0) {
+        const size_t n4 = row_bytes / sizeof(uint32_t);
+        for (size_t i = threadIdx.x; i < n4; i += blockDim.x) {
+            ((uint32_t *) dr)[i] = ((const uint32_t *) sr)[i];
+        }
+    } else {
+        for (size_t i = threadIdx.x; i < row_bytes; i += blockDim.x) {
+            dr[i] = sr[i];
+        }
+    }
+}
+
 typedef void (*set_rows_kernel_t)(const char * src, char * dst);
 
 // Generic quantized set_rows kernel template
@@ -399,25 +456,90 @@ void ggml_cuda_op_set_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_BF16 || (src0->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F16));
     GGML_ASSERT(src1->type == GGML_TYPE_I64 || src1->type == GGML_TYPE_I32);
 
-    if (src0->type == GGML_TYPE_F32) {
-        if (src1->type == GGML_TYPE_I64) {
-            set_rows_cuda<float, int64_t>(ctx, src0, src1, dst);
+    auto dispatch = [&](const ggml_tensor * s0, const ggml_tensor * s1, ggml_tensor * d) {
+        if (s0->type == GGML_TYPE_F32) {
+            if (s1->type == GGML_TYPE_I64) {
+                set_rows_cuda<float, int64_t>(ctx, s0, s1, d);
+            } else {
+                set_rows_cuda<float, int32_t>(ctx, s0, s1, d);
+            }
+        } else if (s0->type == GGML_TYPE_F16) {
+            if (s1->type == GGML_TYPE_I64) {
+                set_rows_cuda<half, int64_t>(ctx, s0, s1, d);
+            } else {
+                set_rows_cuda<half, int32_t>(ctx, s0, s1, d);
+            }
+        } else if (s0->type == GGML_TYPE_BF16) {
+            if (s1->type == GGML_TYPE_I64) {
+                set_rows_cuda<nv_bfloat16, int64_t>(ctx, s0, s1, d);
+            } else {
+                set_rows_cuda<nv_bfloat16, int32_t>(ctx, s0, s1, d);
+            }
         } else {
-            set_rows_cuda<float, int32_t>(ctx, src0, src1, dst);
+            GGML_ABORT("unsupported type %s", ggml_type_name(s0->type));
         }
-    } else if (src0->type == GGML_TYPE_F16) {
-        if (src1->type == GGML_TYPE_I64) {
-            set_rows_cuda<half, int64_t>(ctx, src0, src1, dst);
-        } else {
-            set_rows_cuda<half, int32_t>(ctx, src0, src1, dst);
+    };
+
+    // For UVA pinned-host destinations (e.g. host-resident QSA KV cache), quantizing/writing
+    // element-by-element directly over PCIe explodes into tiny uncoalesced PCIe TLPs.
+    // Stage the converted/quantized rows into a tiny GPU pool buffer first, then scatter
+    // each row with coalesced 16-byte uint4 stores.
+    const int64_t n_rows_total = src0->ne[1] * src0->ne[2] * src0->ne[3];
+    if (ggml_cuda_tensor_is_uva_host(dst) && n_rows_total > 0 && src0->ne[0] > 0 &&
+            src1->ne[1] > 0 && src1->ne[2] > 0) {
+        const size_t row_bytes   = (size_t) (src0->ne[0] / ggml_blck_size(dst->type)) * ggml_type_size(dst->type);
+        const size_t stage_bytes = (size_t) n_rows_total * row_bytes;
+        if (stage_bytes > 0) {
+            cudaStream_t stream = ctx.stream();
+            ggml_cuda_pool_alloc<char>    stage_buf(ctx.pool(), stage_bytes);
+            ggml_cuda_pool_alloc<int64_t> iota_idx(ctx.pool(), (size_t) src0->ne[1]);
+
+            const int iota_blocks = (int) ((src0->ne[1] + 255) / 256);
+            k_set_rows_iota_i64<<<iota_blocks, 256, 0, stream>>>(iota_idx.ptr, src0->ne[1]);
+            CUDA_CHECK(cudaGetLastError());
+
+            ggml_tensor stage_dst = *dst;
+            stage_dst.data  = stage_buf.ptr;
+            stage_dst.ne[1] = src0->ne[1];
+            stage_dst.nb[1] = row_bytes;
+            stage_dst.nb[2] = row_bytes * (size_t) src0->ne[1];
+            stage_dst.nb[3] = row_bytes * (size_t) src0->ne[1] * (size_t) src0->ne[2];
+
+            ggml_tensor stage_src1 = *src1;
+            stage_src1.type  = GGML_TYPE_I64;
+            stage_src1.data  = iota_idx.ptr;
+            stage_src1.ne[0] = src0->ne[1];
+            stage_src1.ne[1] = 1;
+            stage_src1.ne[2] = 1;
+            stage_src1.ne[3] = 1;
+            stage_src1.nb[0] = sizeof(int64_t);
+            stage_src1.nb[1] = sizeof(int64_t) * (size_t) src0->ne[1];
+            stage_src1.nb[2] = stage_src1.nb[1];
+            stage_src1.nb[3] = stage_src1.nb[1];
+
+            dispatch(src0, &stage_src1, &stage_dst);
+
+            const int scatter_threads = (int) std::min<size_t>(128, std::max<size_t>(32, (row_bytes + 15) / 16));
+            const dim3 scatter_grid((unsigned int) n_rows_total, 1, 1);
+            if (src1->type == GGML_TYPE_I64) {
+                k_scatter_rows_uva<int64_t><<<scatter_grid, scatter_threads, 0, stream>>>(
+                    stage_buf.ptr, (const int64_t *) src1->data, (char *) dst->data,
+                    src0->ne[1], src0->ne[2], src0->ne[3],
+                    src1->ne[1], src1->ne[2],
+                    src1->nb[0] / sizeof(int64_t), src1->nb[1] / sizeof(int64_t), src1->nb[2] / sizeof(int64_t),
+                    row_bytes, dst->nb[1], dst->nb[2], dst->nb[3]);
+            } else {
+                k_scatter_rows_uva<int32_t><<<scatter_grid, scatter_threads, 0, stream>>>(
+                    stage_buf.ptr, (const int32_t *) src1->data, (char *) dst->data,
+                    src0->ne[1], src0->ne[2], src0->ne[3],
+                    src1->ne[1], src1->ne[2],
+                    src1->nb[0] / sizeof(int32_t), src1->nb[1] / sizeof(int32_t), src1->nb[2] / sizeof(int32_t),
+                    row_bytes, dst->nb[1], dst->nb[2], dst->nb[3]);
+            }
+            CUDA_CHECK(cudaGetLastError());
+            return;
         }
-    } else if (src0->type == GGML_TYPE_BF16) {
-        if (src1->type == GGML_TYPE_I64) {
-            set_rows_cuda<nv_bfloat16, int64_t>(ctx, src0, src1, dst);
-        } else {
-            set_rows_cuda<nv_bfloat16, int32_t>(ctx, src0, src1, dst);
-        }
-    } else {
-        GGML_ABORT("unsupported type %s", ggml_type_name(src0->type));
     }
+
+    dispatch(src0, src1, dst);
 }

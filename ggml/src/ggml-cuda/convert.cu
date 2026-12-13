@@ -774,11 +774,160 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
     }
 }
 
+template <typename src_t, bool vec8>
+static __global__ void convert_16b_f16_rows_kernel(
+        const src_t * GGML_CUDA_RESTRICT   x,
+        half * GGML_CUDA_RESTRICT          y,
+        const int64_t                      ne00,
+        const int64_t                      ne01,
+        const int32_t * GGML_CUDA_RESTRICT rows,
+        const int64_t                      n_rows) {
+    const int64_t idx = (int64_t) blockIdx.x;
+    if (idx > n_rows) {
+        return;
+    }
+    const int64_t row = (idx == 0) ? 0 : (int64_t) rows[idx - 1];
+    if (row < 0 || row >= ne01) {
+        return;
+    }
+    const src_t * xr = x + row * ne00;
+    half * yr = y + row * ne00;
+    if constexpr (vec8) {
+        const int64_t n8 = ne00 / 8;
+        for (int64_t i = threadIdx.x; i < n8; i += blockDim.x) {
+            if constexpr (std::is_same_v<src_t, half>) {
+                ((uint4 *) yr)[i] = ((const uint4 *) xr)[i];
+            } else {
+                const uint4 v = ((const uint4 *) xr)[i];
+                const src_t * bx = (const src_t *) &v;
+                uint4 o;
+                half * hy = (half *) &o;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    hy[k] = ggml_cuda_cast<half>(bx[k]);
+                }
+                ((uint4 *) yr)[i] = o;
+            }
+        }
+    } else {
+        for (int64_t i = threadIdx.x; i < ne00; i += blockDim.x) {
+            yr[i] = ggml_cuda_cast<half>(xr[i]);
+        }
+    }
+}
+
+template <typename src_t, bool vec8>
+static __global__ void convert_16b_f16_bitmap_kernel(
+        const src_t * GGML_CUDA_RESTRICT    x,
+        half * GGML_CUDA_RESTRICT           y,
+        const int64_t                       ne00,
+        const int64_t                       ne01,
+        const uint32_t * GGML_CUDA_RESTRICT bitmap) {
+    const int64_t row = (int64_t) blockIdx.x;
+    if (row >= ne01) {
+        return;
+    }
+    if (row > 0 && ((bitmap[row >> 5] >> (row & 31)) & 1u) == 0) {
+        return;
+    }
+    const src_t * xr = x + row * ne00;
+    half * yr = y + row * ne00;
+    if constexpr (vec8) {
+        const int64_t n8 = ne00 / 8;
+        for (int64_t i = threadIdx.x; i < n8; i += blockDim.x) {
+            if constexpr (std::is_same_v<src_t, half>) {
+                ((uint4 *) yr)[i] = ((const uint4 *) xr)[i];
+            } else {
+                const uint4 v = ((const uint4 *) xr)[i];
+                const src_t * bx = (const src_t *) &v;
+                uint4 o;
+                half * hy = (half *) &o;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    hy[k] = ggml_cuda_cast<half>(bx[k]);
+                }
+                ((uint4 *) yr)[i] = o;
+            }
+        }
+    } else {
+        for (int64_t i = threadIdx.x; i < ne00; i += blockDim.x) {
+            yr[i] = ggml_cuda_cast<half>(xr[i]);
+        }
+    }
+}
+
+template <typename src_t>
+static void convert_16b_f16_rows_cuda(const void * vx, half * y, const int64_t ne00, const int64_t ne01,
+        const int32_t * rows, const int64_t n_rows, cudaStream_t stream) {
+    if (ne01 <= 0 || n_rows < 0) {
+        return;
+    }
+    if (n_rows + 1 >= ne01) {
+        if constexpr (std::is_same_v<src_t, half>) {
+            CUDA_CHECK(cudaMemcpyAsync(y, vx, (size_t) ne00 * (size_t) ne01 * sizeof(half), cudaMemcpyHostToDevice, stream));
+        } else {
+            convert_unary_cont_cuda<src_t, half>(vx, y, ne00 * ne01, stream);
+        }
+        return;
+    }
+    const bool use_vec8 = (ne00 % 8 == 0) && (((uintptr_t) vx & 15) == 0) && (((uintptr_t) y & 15) == 0);
+    const int block_size = use_vec8 ? (int) std::min<int64_t>(128, std::max<int64_t>(32, ne00 / 8)) : 128;
+    const dim3 grid((unsigned int) (n_rows + 1), 1, 1);
+    if (use_vec8) {
+        convert_16b_f16_rows_kernel<src_t, true><<<grid, block_size, 0, stream>>>(
+                (const src_t *) vx, y, ne00, ne01, rows, n_rows);
+    } else {
+        convert_16b_f16_rows_kernel<src_t, false><<<grid, block_size, 0, stream>>>(
+                (const src_t *) vx, y, ne00, ne01, rows, n_rows);
+    }
+}
+
+template <typename src_t>
+static void convert_16b_f16_bitmap_cuda(const void * vx, half * y, const int64_t ne00, const int64_t ne01,
+        const uint32_t * bitmap, cudaStream_t stream) {
+    if (ne01 <= 0) {
+        return;
+    }
+    const bool use_vec8 = (ne00 % 8 == 0) && (((uintptr_t) vx & 15) == 0) && (((uintptr_t) y & 15) == 0);
+    const int block_size = use_vec8 ? (int) std::min<int64_t>(128, std::max<int64_t>(32, ne00 / 8)) : 128;
+    const dim3 grid((unsigned int) ne01, 1, 1);
+    if (use_vec8) {
+        convert_16b_f16_bitmap_kernel<src_t, true><<<grid, block_size, 0, stream>>>(
+                (const src_t *) vx, y, ne00, ne01, bitmap);
+    } else {
+        convert_16b_f16_bitmap_kernel<src_t, false><<<grid, block_size, 0, stream>>>(
+                (const src_t *) vx, y, ne00, ne01, bitmap);
+    }
+}
+
+static void convert_bf16_f16_rows_cuda(const void * vx, half * y, const int64_t ne00, const int64_t ne01,
+        const int32_t * rows, const int64_t n_rows, cudaStream_t stream) {
+    convert_16b_f16_rows_cuda<nv_bfloat16>(vx, y, ne00, ne01, rows, n_rows, stream);
+}
+
+static void convert_bf16_f16_bitmap_cuda(const void * vx, half * y, const int64_t ne00, const int64_t ne01,
+        const uint32_t * bitmap, cudaStream_t stream) {
+    convert_16b_f16_bitmap_cuda<nv_bfloat16>(vx, y, ne00, ne01, bitmap, stream);
+}
+
+void ggml_cuda_copy_f16_rows(const void * vx, half * y, const int64_t ne00, const int64_t ne01,
+        const int32_t * rows, const int64_t n_rows, cudaStream_t stream) {
+    convert_16b_f16_rows_cuda<half>(vx, y, ne00, ne01, rows, n_rows, stream);
+}
+
+void ggml_cuda_copy_f16_bitmap(const void * vx, half * y, const int64_t ne00, const int64_t ne01,
+        const uint32_t * bitmap, cudaStream_t stream) {
+    convert_16b_f16_bitmap_cuda<half>(vx, y, ne00, ne01, bitmap, stream);
+}
+
 to_fp16_rows_cuda_t ggml_get_to_fp16_rows_cuda(ggml_type type) {
     switch (type) {
         case GGML_TYPE_Q8_0:
             return fp16_available(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)
                 ? dequantize_block_q8_0_f16_rows_cuda : nullptr;
+        case GGML_TYPE_BF16:
+            return fp16_available(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)
+                ? convert_bf16_f16_rows_cuda : nullptr;
         case GGML_TYPE_Q4_0:
             return dequantize_block_f16_rows_cuda<QK4_0, QR4_0, dequantize_q4_0>;
         case GGML_TYPE_Q4_1:
@@ -797,6 +946,9 @@ to_fp16_bitmap_cuda_t ggml_get_to_fp16_bitmap_cuda(ggml_type type) {
         case GGML_TYPE_Q8_0:
             return fp16_available(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)
                 ? dequantize_block_q8_0_f16_bitmap_cuda : nullptr;
+        case GGML_TYPE_BF16:
+            return fp16_available(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)
+                ? convert_bf16_f16_bitmap_cuda : nullptr;
         case GGML_TYPE_Q4_0:
             return dequantize_block_f16_bitmap_cuda<QK4_0, QR4_0, dequantize_q4_0>;
         case GGML_TYPE_Q4_1:
