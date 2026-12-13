@@ -1286,6 +1286,7 @@ public:
     std::atomic<bool>    prefill_borrow_active   {false};
     int32_t              borrow_idle_ticks       = 0;
     int32_t              borrow_active_ubatch    = 0;
+    uint32_t             borrow_trickle_tick     = 0;
 
     int64_t effective_vram_reserve_mib() const {
         return active_vram_reserve_mib.load(std::memory_order_acquire)
@@ -1301,6 +1302,7 @@ public:
         borrow_vram_reserve_mib.store(0, std::memory_order_release);
         borrow_idle_ticks    = 0;
         borrow_active_ubatch = 0;
+        borrow_trickle_tick  = 0;
         if (ctx_dft != nullptr && !params_base.speculative.has_dft()) {
             llama_moe_cache_prefill_borrow_set_child_ubatch(ctx_dft, 0);
         }
@@ -5534,7 +5536,9 @@ private:
                     prefill_borrow_release_if_active(!generating.empty() ? "prompt->decode handoff" : "idle hysteresis");
                 }
             } else if (!prefill_borrow_active.load(std::memory_order_acquire) && !generating.empty()) {
-                llama_moe_cache_trickle_warm(ctx_tgt, 16);
+                if ((borrow_trickle_tick++ & 3u) == 0u) {
+                    llama_moe_cache_trickle_warm(ctx_tgt, 192);
+                }
             }
             // Align prompt batching and checkpoint offsets to the active borrowed ubatch ceiling
             // so llama_decode() does not split each batch into (got_ub + tiny remainder).

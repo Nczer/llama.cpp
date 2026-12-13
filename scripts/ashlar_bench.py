@@ -153,11 +153,12 @@ def parse_llama_config_ini(path: Path, preset: str) -> tuple[list[str], str]:
         if low in ("true", "1") and k in {
             "jinja", "cpu-moe", "vram-elastic", "mmproj-on-demand",
             "prefill-borrow", "kvu", "kv-unified", "no-mmap", "mlock",
+            "backend-sampling", "spec-adaptive",
         }:
             flags.append(f"{prefix}{k}")
         elif low in ("false", "0") and k in {
             "jinja", "cpu-moe", "vram-elastic", "mmproj-on-demand",
-            "prefill-borrow", "mmproj-offload",
+            "prefill-borrow", "mmproj-offload", "backend-sampling", "spec-adaptive",
         }:
             if k == "mmproj-offload":
                 flags.append("--no-mmproj-offload")

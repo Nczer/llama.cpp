@@ -1998,6 +1998,23 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     int32_t n_batch_tgt = 0;
     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
 
+    // Hysteresis-stabilized adaptive MTP draft-width controller (enabled via --spec-adaptive):
+    // In llama.cpp, changing verify window width n_tokens round-to-round breaks gf_res_prev / CUDA Graph
+    // reuse (costing ~6-10 ms/round). Keep a sticky per-seq target draft length (starting at min(3, n_max))
+    // with dwell hysteresis: only step up toward n_max during sustained high-acceptance runs (JSON/code)
+    // and step back down to 3 (or 2 on very low acceptance) during prose so >95% of rounds reuse the same
+    // captured CUDA graph.
+    struct mtp_width_state {
+        int32_t cur_n_max  = 3;
+        int32_t dwell      = 0;
+        int32_t last_draft = 0;
+        float   ema_acc    = 0.55f;
+        int32_t rounds     = 0;
+    };
+
+    bool                         adaptive_policy = false;
+    std::vector<mtp_width_state> seq_width;
+
     // Adaptive prefix draft-vocab cap for large-vocab MTP heads (e.g. 248K Qwen4):
     // BPE IDs [0..32768) cover >95% of English/code/JSON tokens and cut LM-head VRAM reads by ~7.6x.
     // Automatically widens to 65536 or full vocab if the conversation uses higher token IDs (e.g. CJK).
@@ -2252,6 +2269,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
 
         seq_vocab.resize(n_seq);
+        adaptive_policy = params.adaptive_gate;
+        seq_width.resize(n_seq);
+        for (auto & sw : seq_width) {
+            sw.cur_n_max = std::min<int32_t>(3, std::max<int32_t>(1, this->params.n_max));
+        }
         mtp_vocab_total = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_dft)));
         if (const char * env = std::getenv("LLAMA_MTP_DRAFT_VOCAB"); env != nullptr && *env != '\0') {
             mtp_vocab_mode = std::max(0, std::atoi(env));
@@ -2286,6 +2308,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (seq_id >= 0 && (size_t) seq_id < seq_vocab.size()) {
             seq_vocab[seq_id] = {};
             seq_vocab[seq_id].active = true;
+            seq_width[seq_id] = {};
+            seq_width[seq_id].cur_n_max = std::min<int32_t>(3, std::max<int32_t>(1, params.n_max));
         }
         if (!prompt.empty()) {
             update_mtp_draft_vocab_tokens(seq_id, prompt.data(), (int32_t) prompt.size());
@@ -2468,7 +2492,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         // keep track of which sequences are still drafting
         int n_drafting = 0;
-        std::vector<bool> drafting(n_seq);
+        std::vector<bool>    drafting(n_seq);
+        std::vector<int32_t> eff_n_max(n_seq, params.n_max);
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
@@ -2479,6 +2504,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             n_drafting++;
             drafting[seq_id] = true;
+            int32_t lim = dp.n_max > 0 ? std::min(params.n_max, dp.n_max) : params.n_max;
+            if (adaptive_policy) {
+                lim = std::min(lim, std::max<int32_t>(1, seq_width[seq_id].cur_n_max));
+                seq_width[seq_id].last_draft = 0;
+            }
+            eff_n_max[seq_id] = lim;
             // greedy drafting leaves no candidates behind, so the verifier falls back to sample-and-match
             if (!params.probabilistic) {
                 dp.result_q = nullptr;
@@ -2554,9 +2585,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 // add drafted token for each sequence
                 const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
+                const float p_top1   = cur_p->data[0].p;
+                auto & dp     = dparams.at(seq_id);
+                auto & result = *dp.result;
 
                 // only collect very high-confidence draft tokens
-                if (cur_p->data[0].p < params.p_min) {
+                if (p_top1 < params.p_min) {
                     drafting[seq_id] = false;
                     n_drafting--;
 
@@ -2565,16 +2599,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 common_sampler_accept(smpl, id, true);
 
-                auto & dp = dparams.at(seq_id);
-                auto & result = *dp.result;
-
                 result.push_back(id);
 
                 if (dp.result_q) {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                 }
 
-                if (params.n_max <= (int) result.size()) {
+                if (eff_n_max[seq_id] <= (int) result.size()) {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;
@@ -2624,12 +2655,37 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (dp.result->size() < (size_t) params.n_min) {
                 dp.result->clear();
             }
+            if (adaptive_policy && !dp.result->empty()) {
+                seq_width[seq_id].last_draft = (int32_t) dp.result->size();
+            }
         }
     }
 
-    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
+        }
+
+        if (adaptive_policy && !is_other && seq_width[seq_id].last_draft > 0) {
+            auto & sw = seq_width[seq_id];
+            const float rate = std::clamp((float) n_accepted / (float) sw.last_draft, 0.0f, 1.0f);
+            sw.ema_acc = sw.rounds == 0 ? rate : (0.75f * sw.ema_acc + 0.25f * rate);
+            sw.rounds++;
+            sw.dwell++;
+            sw.last_draft = 0;
+            // Sticky ladder with dwell >= 6 rounds so CUDA graphs stay warm:
+            //   prose / moderate acc (< 0.78) -> stay locked at min(3, n_max)
+            //   sustained high acc (>= 0.88 for >= 6 rounds) -> jump to n_max (e.g. 5-6 on JSON/code)
+            const int32_t base_w = std::min<int32_t>(3, std::max<int32_t>(1, params.n_max));
+            if (sw.dwell >= 6) {
+                if (sw.cur_n_max < params.n_max && sw.ema_acc >= 0.88f) {
+                    sw.cur_n_max = params.n_max;
+                    sw.dwell     = 0;
+                } else if (sw.cur_n_max > base_w && sw.ema_acc < 0.78f) {
+                    sw.cur_n_max = base_w;
+                    sw.dwell     = 0;
+                }
+            }
         }
 
         const int32_t n_rows = verify_h_rows[seq_id];
@@ -2863,8 +2919,8 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
 
         const size_t n = mod.get_n();
 
-        // add new ngrams in chunks
-        if (sinfo.i_last + 32 < cur_len) {
+        // add new ngrams in small chunks so repeating generated JSON/code structures match promptly
+        if (sinfo.i_last + 8 < cur_len) {
             for (size_t i = sinfo.i_last; i < cur_len - n; ++i) {
                 mod.add(prompt.data() + i);
             }
@@ -3836,15 +3892,9 @@ void common_speculative_draft(common_speculative * spec) {
                     spec->impl_last[seq_id] = nullptr;
                     continue;
                 }
-                if (ad.rounds >= 4 && ad.ema_accept < 0.65f) {
+                if (ad.rounds >= 4 && ad.ema_accept < spec->adaptive_min_rate) {
                     const int32_t base_max = dp.n_max > 0 ? dp.n_max : common_speculative_n_max(spec);
-                    if (ad.ema_accept < spec->adaptive_min_rate) {
-                        dp.n_max = std::min(base_max, 2); // probe round
-                    } else {
-                        const float t = (ad.ema_accept - spec->adaptive_min_rate) / std::max(0.01f, 0.65f - spec->adaptive_min_rate);
-                        const int32_t scaled = std::max<int32_t>(2, (int32_t) std::lround(2.0f + t * (float) (base_max - 2)));
-                        dp.n_max = std::min(base_max, scaled);
-                    }
+                    dp.n_max = std::min(base_max, 2); // probe round
                 }
             }
 

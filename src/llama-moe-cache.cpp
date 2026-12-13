@@ -989,6 +989,7 @@ struct llama_moe_cache::impl {
             ggml_tensor * clock    = nullptr; // I64 [n_layer + 2] then the hits and the misses
             ggml_tensor * decay    = nullptr; // F32 moe_cache_lru::device_tables
             bool    ok         = false; // the device looks up and fills the cache within the graph
+            bool    eligible   = false; // group supported in-graph cache at init (re-enable if elastic resize grows from 0 slots)
             bool    host_newer = true;  // the host changed the cache since the last upload
             bool    dev_newer  = false; // the graphs since the last download may have changed the cache on the device
             int64_t counts[2]  = {};    // hits and misses of the device at the last download
@@ -1551,6 +1552,7 @@ struct llama_moe_cache::impl {
             device & d = devices[g.id];
             g.dev.buf = llama_memory_bufs::alloc_buf(g.dev.ctx.get(), d.buft, no_alloc, "MoE cache state");
             g.dev.ok  = true;
+            g.dev.eligible = true;
             if (no_alloc) {
                 d.buf_size += ggml_backend_alloc_ctx_tensors_from_buft_size(g.dev.ctx.get(), d.buft);
             } else {
@@ -2891,6 +2893,9 @@ struct llama_moe_cache::impl {
         if (did_copy_stream) {
             cuda_ashlar_copy_commit(dev_backend);
         }
+        if (loaded > 0 && g.dev.ok) {
+            g.dev.host_newer = true;
+        }
         if (out_consumed) {
             *out_consumed = idx;
         }
@@ -3193,7 +3198,7 @@ struct llama_moe_cache::impl {
             // Re-allocate in-graph device state tensors whenever elastic resize changes g.n_slots
             for (size_t ig = 0; ig < groups.size(); ++ig) {
                 group & g = groups[ig];
-                if (g.id != (int32_t) dev_id || !g.dev.ok) {
+                if (g.id != (int32_t) dev_id || (!g.dev.ok && !g.dev.eligible)) {
                     continue;
                 }
                 g.dev.buf.reset();
@@ -3589,9 +3594,12 @@ struct llama_moe_cache::impl {
             borrow_trickle_pos.clear();
             if (!no_alloc_flag) {
                 for (size_t ig = 0; ig < groups.size(); ++ig) {
-                    const group & g = groups[ig];
+                    group & g = groups[ig];
                     if (g.n_slots <= 0) {
                         continue;
+                    }
+                    if (g.dev.ok) {
+                        download(g);
                     }
                     borrow_saved_hot[ig].reserve(g.lru.n_filled);
                     for (int32_t s = 0; s < g.n_slots; ++s) {
@@ -3640,8 +3648,24 @@ struct llama_moe_cache::impl {
                     break;
                 }
             }
-            const size_t target_bytes = (has_unpinned ? 256ULL : 512ULL) * 1024ULL * 1024ULL;
-            eff_sync_warm = std::clamp<size_t>(target_bytes / avg_slot_bytes, 64, 512);
+            const bool has_disk_dio = reader != nullptr && reader->ok;
+            bool any_dev_ok = false;
+            for (const auto & g : groups) {
+                if (g.dev.ok || g.dev.eligible) {
+                    any_dev_ok = true;
+                    break;
+                }
+            }
+            if (!has_disk_dio && any_dev_ok) {
+                // With in-graph GPU MoE cache (#33963) + RAM-resident blobs (no direct I/O disk spill),
+                // decode-time trickle_warm forces host<->device LRU syncs inside the decode CUDA graph loop;
+                // restoring all saved hot experts once at borrow_end (~0.4s on PCIe 4.0) keeps total wall
+                // time equal on short replies while lifting sustained post-borrow decode by ~20-38%.
+                eff_sync_warm = SIZE_MAX;
+            } else {
+                const size_t target_bytes = (has_unpinned ? 512ULL : 1536ULL) * 1024ULL * 1024ULL;
+                eff_sync_warm = std::clamp<size_t>(target_bytes / avg_slot_bytes, 128, 1024);
+            }
         } else if (sync_warm_slots > 0) {
             eff_sync_warm = (size_t) sync_warm_slots;
         }
@@ -3665,7 +3689,11 @@ struct llama_moe_cache::impl {
             if (ig >= borrow_trickle_hot.size() || borrow_trickle_pos[ig] >= borrow_trickle_hot[ig].size()) {
                 continue;
             }
-            if (groups[ig].lru.n_filled >= groups[ig].n_slots) {
+            group & g = groups[ig];
+            if (g.dev.ok && g.dev.dev_newer) {
+                download(g);
+            }
+            if (g.lru.n_filled >= g.n_slots) {
                 borrow_trickle_hot[ig].clear();
                 borrow_trickle_pos[ig] = 0;
                 continue;
@@ -3674,7 +3702,7 @@ struct llama_moe_cache::impl {
             // sync_dev = false, async_copy_stream = true: overlap trickle-fill PCIe traffic with decode compute.
             total += warm_group_experts(ig, borrow_trickle_hot[ig], borrow_trickle_pos[ig], max_experts - total, &consumed, false, true);
             borrow_trickle_pos[ig] = consumed;
-            if (borrow_trickle_pos[ig] >= borrow_trickle_hot[ig].size() || groups[ig].lru.n_filled >= groups[ig].n_slots) {
+            if (borrow_trickle_pos[ig] >= borrow_trickle_hot[ig].size() || g.lru.n_filled >= g.n_slots) {
                 borrow_trickle_hot[ig].clear();
                 borrow_trickle_pos[ig] = 0;
             }
