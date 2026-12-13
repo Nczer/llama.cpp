@@ -109,6 +109,10 @@ add_library(${TARGET}
     reasoning-budget.h
     sampling.cpp
     sampling.h
+    speculative-policy.cpp
+    speculative-policy.h
+    speculative-suffix.cpp
+    speculative-suffix.h
     speculative.cpp
     speculative.h
     subproc.cpp

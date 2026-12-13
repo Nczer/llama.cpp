@@ -2204,6 +2204,9 @@ private:
 
         // try speculative decoding
         if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
+            if (params_base.speculative.draft.ctx_tgt == nullptr) {
+                params_base.speculative.draft.ctx_tgt = ctx_tgt;
+            }
             const uint64_t vram_free_before_spec_init = spec_mtp && !has_draft ? query_gpu_free_bytes() : 0;
             try {
                 spec.reset(common_speculative_init(params_base.speculative, params_base.n_parallel));

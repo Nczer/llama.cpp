@@ -4636,6 +4636,36 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.speculative.ngram_mod.n_match = value;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-suffix-min-match"}, "N",
+        string_format("minimum suffix match length for --spec-type suffix (default: %d)", params.speculative.suffix.min_match),
+        [](common_params & params, int value) {
+            if (value < 3 || value > 256) {
+                throw std::invalid_argument("suffix min-match must be between 3 and 256 inclusive");
+            }
+            params.speculative.suffix.min_match = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-suffix-max-match"}, "N",
+        string_format("maximum suffix match length for --spec-type suffix (default: %d)", params.speculative.suffix.max_match),
+        [](common_params & params, int value) {
+            if (value < 4 || value > 1024) {
+                throw std::invalid_argument("suffix max-match must be between 4 and 1024 inclusive");
+            }
+            params.speculative.suffix.max_match = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-suffix-n-max"}, "N",
+        string_format("maximum draft tokens for --spec-type suffix (default: %d)", params.speculative.suffix.n_max),
+        [](common_params & params, int value) {
+            if (value < 1 || value > 64) {
+                throw std::invalid_argument("suffix n-max must be between 1 and 64 inclusive");
+            }
+            params.speculative.suffix.n_max = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
 
     add_opt(common_arg(
         {"--spec-ngram-simple-size-n"}, "N",

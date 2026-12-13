@@ -192,6 +192,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V,  // self-speculative decoding with n-gram keys and 4 m-gram values
     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,    // self-speculative decoding with 3-level n-gram cache
+    COMMON_SPECULATIVE_TYPE_SUFFIX,         // dual-order suffix + numeric progression + lazy JSON/diff Shadow SAM
     COMMON_SPECULATIVE_TYPE_COUNT           // number of types, unknown type
 };
 
@@ -397,6 +398,12 @@ struct common_params_speculative_ngram_cache {
     std::string lookup_cache_dynamic; // path of dynamic ngram cache file for lookup decoding
 };
 
+struct common_params_speculative_suffix {
+    int32_t min_match = 4;
+    int32_t max_match = 64;
+    int32_t n_max     = 16;
+};
+
 struct common_params_speculative {
     std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
 
@@ -416,6 +423,7 @@ struct common_params_speculative {
     common_params_speculative_ngram_map ngram_map_k4v;
 
     common_params_speculative_ngram_cache ngram_cache;
+    common_params_speculative_suffix      suffix;
 
     bool has_dft() const {
         return !draft.mparams.empty();
@@ -446,6 +454,11 @@ struct common_params_speculative {
                 case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
                     if (ngram_mod.n_max > 0 && ngram_mod.n_max <= 16) {
                         res = std::max<uint32_t>(res, (uint32_t) ngram_mod.n_max);
+                    }
+                    break;
+                case COMMON_SPECULATIVE_TYPE_SUFFIX:
+                    if (suffix.n_max > 0 && suffix.n_max <= 16) {
+                        res = std::max<uint32_t>(res, (uint32_t) suffix.n_max);
                     }
                     break;
                 default:
