@@ -477,8 +477,11 @@ private:
     std::vector<ggml_backend_buffer_type_t> backend_buft;
     std::vector<size_t>                     backend_buf_exp_size; // expected buffer sizes
 
-    // Separate arenas give batches with and without outputs distinct CUDA graph cache keys.
-    std::array<llm_graph_result_ptr, 2> gf_res_prev;
+    // Separate arenas give batches with/without outputs and decode/verify widths (T=1..16)
+    // distinct CUDA graph cache keys so DFlash2/Suffix/adaptive width switches avoid graph recaptures.
+    static constexpr size_t kGfResPrevMaxDecode = 16;
+    std::array<llm_graph_result_ptr, kGfResPrevMaxDecode + 2> gf_res_prev;
+    size_t gf_res_prev_max_nodes = 0;
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
@@ -490,6 +493,9 @@ private:
     ggml_context_ptr        ctx_layer_inp_dev;
     ggml_backend_buffer_ptr buf_layer_inp_dev;
     ggml_tensor *           layer_inp_dev = nullptr;
+    bool   (*layer_inp_dev_vmm_ensure)(ggml_backend_buffer_t, size_t) = nullptr;
+    size_t (*layer_inp_dev_vmm_shrink)(ggml_backend_buffer_t, size_t) = nullptr;
+    size_t (*layer_inp_dev_vmm_mapped)(ggml_backend_buffer_t)         = nullptr;
     ggml_backend_dev_t      layer_inp_dev_dev = nullptr;
     ggml_backend_t          layer_inp_backend = nullptr;
 

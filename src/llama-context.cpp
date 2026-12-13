@@ -468,10 +468,11 @@ llama_context::llama_context(
     {
         const int64_t max_nodes = graph_max_nodes();
 
+        gf_res_prev_max_nodes = (size_t) max_nodes;
         gf_res_reserve = std::make_unique<llm_graph_result>(max_nodes);
-        for (auto & res : gf_res_prev) {
-            res = std::make_unique<llm_graph_result>(max_nodes);
-        }
+        // Slots 0 (no outputs) and 1 (T=1 decode) are created eagerly; T=2..16 & large slots allocate lazily.
+        gf_res_prev[0] = std::make_unique<llm_graph_result>(max_nodes);
+        gf_res_prev[1] = std::make_unique<llm_graph_result>(max_nodes);
     }
 
     if (!hparams.vocab_only) {
@@ -919,7 +920,9 @@ void llama_context::sched_reserve() {
         gf_res_prev_active = nullptr;
         gf_res_reserve->reset();
         for (auto & res : gf_res_prev) {
-            res->reset();
+            if (res) {
+                res->reset();
+            }
         }
         sched_new({
             /*.max_nodes  =*/ this->graph_max_nodes(),
@@ -937,12 +940,15 @@ void llama_context::sched_reserve() {
     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
 
     gf_res_prev_active = nullptr;
+    gf_res_prev_max_nodes = max_nodes;
 
     gf_res_reserve->set_max_nodes(max_nodes);
     gf_res_reserve->reset();
     for (auto & res : gf_res_prev) {
-        res->set_max_nodes(max_nodes);
-        res->reset();
+        if (res) {
+            res->set_max_nodes(max_nodes);
+            res->reset();
+        }
     }
 
     sched_new({
@@ -1189,7 +1195,9 @@ bool llama_context::memory_update(bool optimize) {
         // reset the previous graph results to make sure that they won't be reused
         // TODO: make mctx->apply() report if a graph reserve is needed, then reset graph results only if the memory module reset the scheduler
         for (auto & res : gf_res_prev) {
-            res->reset();
+            if (res) {
+                res->reset();
+            }
         }
         gf_res_prev_active = nullptr;
 
@@ -1651,6 +1659,9 @@ void llama_context::layer_inp_dev_alloc() {
     layer_inp_dev     = nullptr;
     layer_inp_dev_dev = nullptr;
     layer_inp_backend = nullptr;
+    layer_inp_dev_vmm_ensure = nullptr;
+    layer_inp_dev_vmm_shrink = nullptr;
+    layer_inp_dev_vmm_mapped = nullptr;
     buf_layer_inp_dev.reset();
     ctx_layer_inp_dev.reset();
 
@@ -1679,7 +1690,30 @@ void llama_context::layer_inp_dev_alloc() {
     layer_inp_dev_dev = model.dev_output();
     auto * buft = layer_inp_dev_dev ? ggml_backend_dev_buffer_type(layer_inp_dev_dev) : ggml_backend_cpu_buffer_type();
 
-    buf_layer_inp_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_layer_inp_dev.get(), buft));
+    // Try CUDA VMM demand-paged allocation for large layer_inp_dev buffers (>= 128 MiB, e.g. 640 MiB
+    // under --prefill-borrow n_batch=16384); decode only needs ~2 MiB for DFlash2/DSpark capture.
+    if (layer_inp_dev_dev && ggml_nbytes(layer_inp_dev) >= 128ULL * 1024ULL * 1024ULL) {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(layer_inp_dev_dev);
+        using vmm_alloc_ctx_fn = ggml_backend_buffer_t (*)(ggml_context *, ggml_backend_buffer_type_t, size_t);
+        auto * vmm_alloc  = reg ? (vmm_alloc_ctx_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_vmm_demand_alloc_ctx") : nullptr;
+        auto * vmm_ensure = reg ? (bool   (*)(ggml_backend_buffer_t, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_vmm_demand_ensure") : nullptr;
+        auto * vmm_shrink = reg ? (size_t (*)(ggml_backend_buffer_t, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_vmm_demand_shrink") : nullptr;
+        auto * vmm_mapped = reg ? (size_t (*)(ggml_backend_buffer_t))         ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_vmm_demand_mapped_bytes") : nullptr;
+        if (vmm_alloc && vmm_ensure && vmm_shrink && vmm_mapped) {
+            const size_t init_bytes = 2ULL * 1024ULL * 1024ULL;
+            ggml_backend_buffer_t vbuf = vmm_alloc(ctx_layer_inp_dev.get(), buft, init_bytes);
+            if (vbuf != nullptr) {
+                buf_layer_inp_dev.reset(vbuf);
+                layer_inp_dev_vmm_ensure = vmm_ensure;
+                layer_inp_dev_vmm_shrink = vmm_shrink;
+                layer_inp_dev_vmm_mapped = vmm_mapped;
+            }
+        }
+    }
+
+    if (!buf_layer_inp_dev) {
+        buf_layer_inp_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_layer_inp_dev.get(), buft));
+    }
     if (!buf_layer_inp_dev) {
         // e.g. a large n_batch that does not fit next to the model, keep the host copies
         LLAMA_LOG_WARN("%s: failed to allocate the layer input device buffer, using host copies\n", __func__);
@@ -1690,8 +1724,15 @@ void llama_context::layer_inp_dev_alloc() {
         return;
     }
 
-    LLAMA_LOG_INFO("%s: %10s layer input buffer size = %8.2f MiB (%d layers)\n", __func__,
-            ggml_backend_buffer_name(buf_layer_inp_dev.get()), ggml_backend_buffer_get_size(buf_layer_inp_dev.get())/1024.0/1024.0, (int) n_layer_inp);
+    if (layer_inp_dev_vmm_mapped) {
+        LLAMA_LOG_INFO("%s: %10s VMM layer input buffer = %6.2f MiB mapped / %6.2f MiB virtual (%d layers)\n", __func__,
+                ggml_backend_buffer_name(buf_layer_inp_dev.get()),
+                layer_inp_dev_vmm_mapped(buf_layer_inp_dev.get())/1024.0/1024.0,
+                ggml_backend_buffer_get_size(buf_layer_inp_dev.get())/1024.0/1024.0, (int) n_layer_inp);
+    } else {
+        LLAMA_LOG_INFO("%s: %10s layer input buffer size = %8.2f MiB (%d layers)\n", __func__,
+                ggml_backend_buffer_name(buf_layer_inp_dev.get()), ggml_backend_buffer_get_size(buf_layer_inp_dev.get())/1024.0/1024.0, (int) n_layer_inp);
+    }
 
     layer_inp_backend = layer_inp_dev_dev ? backend_from_dev(layer_inp_dev_dev) : nullptr;
     if (layer_inp_backend && !ev_layer_inp_written) {
@@ -1980,9 +2021,36 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
+    // Ensure VMM demand-paged layer_inp_dev covers all batch_idxs written by this ubatch before graph build
+    if (layer_inp_dev != nullptr && layer_inp_dev_vmm_ensure != nullptr && buf_layer_inp_dev && ubatch.data != nullptr) {
+        size_t max_rows = 0;
+        for (const auto idx : ubatch.data->batch_idxs) {
+            if (idx >= 0) {
+                max_rows = std::max(max_rows, (size_t) idx + 1u);
+            }
+        }
+        const size_t need_bytes = max_rows * layer_inp_dev->nb[1];
+        const size_t cur_mapped = layer_inp_dev_vmm_mapped(buf_layer_inp_dev.get());
+        if (need_bytes > cur_mapped) {
+            if (!layer_inp_dev_vmm_ensure(buf_layer_inp_dev.get(), need_bytes)) {
+                if (moe_cache && moe_cache_owned) {
+                    synchronize();
+                    const int64_t need_mib = (int64_t) ((need_bytes - cur_mapped + 1048575ULL) / 1048576ULL);
+                    const int64_t eff_res  = cparams.vram_reserve_mib < 0 ? 0 : cparams.vram_reserve_mib;
+                    moe_cache->resize_vram(std::max<int64_t>(eff_res, 320) + need_mib + 128, -1, nullptr);
+                }
+                GGML_ASSERT(layer_inp_dev_vmm_ensure(buf_layer_inp_dev.get(), need_bytes));
+            }
+        } else if (max_rows <= 64 && cur_mapped > 16ULL * 1024ULL * 1024ULL) {
+            layer_inp_dev_vmm_shrink(buf_layer_inp_dev.get(), 2ULL * 1024ULL * 1024ULL);
+        }
+    }
+
     if (moe_cache && moe_cache->get_generation() != moe_cache_gen) {
         for (auto & r : gf_res_prev) {
-            r->reset();
+            if (r) {
+                r->reset();
+            }
         }
         gf_res_prev_active = nullptr;
         if (sched) {
@@ -3139,8 +3207,20 @@ llm_graph_result * llama_context::get_gf_res_reserve() const {
     return static_cast<llm_graph_result *>(gf_res_reserve.get());
 }
 
-llm_graph_result * llama_context::get_gf_res_prev(uint32_t /*n_tokens*/) {
-    return gf_res_prev[n_outputs > 0].get();
+llm_graph_result * llama_context::get_gf_res_prev(uint32_t n_tokens) {
+    size_t idx = 0;
+    if (n_outputs > 0) {
+        if (n_tokens >= 1 && n_tokens <= kGfResPrevMaxDecode) {
+            idx = n_tokens;
+        } else {
+            idx = kGfResPrevMaxDecode + 1;
+        }
+    }
+    if (!gf_res_prev[idx]) {
+        const size_t cap = gf_res_prev_max_nodes > 0 ? gf_res_prev_max_nodes : (size_t) graph_max_nodes();
+        gf_res_prev[idx] = std::make_unique<llm_graph_result>(cap);
+    }
+    return gf_res_prev[idx].get();
 }
 
 // pack sampler outputs into as few sequences as possible before using sequences without samplers
@@ -3214,7 +3294,9 @@ ggml_cgraph * llama_context::graph_reserve(
 
     // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
     for (auto & res : gf_res_prev) {
-        res->reset();
+        if (res) {
+            res->reset();
+        }
     }
     gf_res_prev_active = nullptr;
 
@@ -5690,7 +5772,9 @@ int32_t llama_context::moe_cache_vram_resize(int64_t reserve_mib, int32_t device
         // any graph result built before now holds dangling tensors, and graph_compute() would
         // happily reuse them. drop the cached graphs first so the next decode rebuilds them cleanly
         for (auto & res : gf_res_prev) {
-            res->reset();
+            if (res) {
+                res->reset();
+            }
         }
         gf_res_prev_active = nullptr;
         gf_res_reserve->reset();
@@ -5752,7 +5836,9 @@ uint32_t llama_context::moe_cache_prefill_borrow_begin(
 
     synchronize();
     for (auto & res : gf_res_prev) {
-        res->reset();
+        if (res) {
+            res->reset();
+        }
     }
     gf_res_prev_active = nullptr;
     gf_res_reserve->reset();
@@ -5803,11 +5889,17 @@ int32_t llama_context::moe_cache_prefill_borrow_end(int64_t restore_reserve_mib,
     }
     synchronize();
     for (auto & res : gf_res_prev) {
-        res->reset();
+        if (res) {
+            res->reset();
+        }
     }
     gf_res_prev_active = nullptr;
     gf_res_reserve->reset();
     sched.reset();
+
+    if (buf_layer_inp_dev && layer_inp_dev_vmm_shrink) {
+        layer_inp_dev_vmm_shrink(buf_layer_inp_dev.get(), 2ULL * 1024ULL * 1024ULL);
+    }
 
     // Reserve the compact decode graph FIRST while the arena is still shrunk so ggml_gallocr
     // holds its ~1 GiB CUDA compute buffer before borrow_end grows the arena into the remaining VRAM.
@@ -5829,7 +5921,9 @@ int32_t llama_context::moe_cache_prefill_borrow_end(int64_t restore_reserve_mib,
     // the allocated gallocr compute buffer) so the next decode binds fresh arena bank tensors.
     const int32_t rc = moe_cache->borrow_end(restore_reserve_mib, sync_warm_slots, out_status);
     for (auto & res : gf_res_prev) {
-        res->reset();
+        if (res) {
+            res->reset();
+        }
     }
     gf_res_prev_active = nullptr;
     gf_res_reserve->reset();
@@ -5849,7 +5943,9 @@ uint32_t llama_context::moe_cache_prefill_borrow_set_child_ubatch(uint32_t targe
 
     synchronize();
     for (auto & res : gf_res_prev) {
-        res->reset();
+        if (res) {
+            res->reset();
+        }
     }
     gf_res_prev_active = nullptr;
     gf_res_reserve->reset();
