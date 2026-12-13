@@ -74,6 +74,7 @@ public:
 
     kv_uva_info get_kv_uva_info() const override;
     int32_t     set_kv_uva_host_layers(int32_t target_host_layers) override;
+    void        set_vmm_oom_cb(vmm_oom_cb_t cb) override;
 
     // state write/load
 

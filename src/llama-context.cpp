@@ -684,6 +684,30 @@ llama_context::llama_context(
                     cparams.moe_cache_auto);
             moe_cache_owned = true;
             moe_cache_gen   = moe_cache->get_generation();
+            if (memory) {
+                memory->set_vmm_oom_cb([this](size_t needed_bytes) -> bool {
+                    if (!moe_cache || !moe_cache_owned) {
+                        return false;
+                    }
+                    llama_moe_cache_vram_status st = {};
+                    if (!moe_cache->get_vram_status(&st)) {
+                        return false;
+                    }
+                    const int64_t eff_reserve_mib   = cparams.vram_reserve_mib < 0 ? 0 : cparams.vram_reserve_mib;
+                    const size_t  eff_reserve_bytes = std::max<size_t>(320ULL * 1024ULL * 1024ULL,
+                                                                       (size_t) eff_reserve_mib * 1024ULL * 1024ULL);
+                    const size_t  headroom_bytes    = 128ULL * 1024ULL * 1024ULL;
+                    if (st.vram_free_bytes >= needed_bytes + eff_reserve_bytes + headroom_bytes) {
+                        return true;
+                    }
+                    synchronize();
+                    const int64_t need_mib = (int64_t) ((needed_bytes + 1048575ULL) / 1048576ULL);
+                    const int64_t target_reserve_mib = std::max<int64_t>(eff_reserve_mib, 320) + need_mib + 256;
+                    LLAMA_LOG_INFO("%s: VMM KV needs +%.2f MiB (free=%.2f MiB); shedding MoE cache (target reserve=%lld MiB)\n",
+                            __func__, needed_bytes / 1048576.0, st.vram_free_bytes / 1048576.0, (long long) target_reserve_mib);
+                    return moe_cache->resize_vram(target_reserve_mib, -1, nullptr) == 0;
+                });
+            }
         } else if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
                    params.ctx_other != nullptr &&
                    params.ctx_other->moe_cache != nullptr) {
@@ -5613,7 +5637,8 @@ int32_t llama_context::moe_cache_vram_resize(int64_t reserve_mib, int32_t device
             const int64_t promote_target = (int64_t) ((double) host_cap * 0.52);
 
             int32_t target_k = cur_k;
-            if (cur_k < n_mig && moe_if_host(cur_k) < evict_trigger) {
+            const size_t min_evict_vram = 512ULL * 1024ULL * 1024ULL;
+            if (cur_k < n_mig && kv.vram_bytes >= min_evict_vram && moe_if_host(cur_k) < evict_trigger) {
                 while (target_k < n_mig && moe_if_host(target_k) < evict_target) {
                     target_k++;
                 }

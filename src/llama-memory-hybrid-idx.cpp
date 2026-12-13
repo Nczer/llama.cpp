@@ -251,6 +251,13 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_bre
     return mb;
 }
 
+void llama_memory_hybrid_idx::set_vmm_oom_cb(vmm_oom_cb_t cb) {
+    llama_memory_hybrid::set_vmm_oom_cb(cb);
+    if (mem_idx) {
+        mem_idx->set_vmm_oom_cb(std::move(cb));
+    }
+}
+
 void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     llama_memory_hybrid::state_write(io, seq_id, flags);
 

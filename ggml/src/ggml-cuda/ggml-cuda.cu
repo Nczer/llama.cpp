@@ -1209,6 +1209,13 @@ struct ggml_backend_cuda_buffer_context {
     int device;
     void * dev_ptr = nullptr;
     std::string name;
+#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    bool   is_vmm          = false;
+    size_t vmm_max_size    = 0;
+    size_t vmm_mapped_size = 0;
+    size_t vmm_init_size   = 0;
+    size_t vmm_gran        = 0;
+#endif
 
     ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
         device(device), dev_ptr(dev_ptr),
@@ -1216,9 +1223,142 @@ struct ggml_backend_cuda_buffer_context {
     }
 
     ~ggml_backend_cuda_buffer_context() {
+#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        if (is_vmm) {
+            if (dev_ptr != nullptr) {
+                ggml_cuda_set_device(device);
+                CUdeviceptr va = (CUdeviceptr) dev_ptr;
+                if (vmm_mapped_size > 0) {
+                    CU_CHECK(cuMemUnmap(va, vmm_mapped_size));
+                }
+                CU_CHECK(cuMemAddressFree(va, vmm_max_size));
+            }
+            return;
+        }
+#endif
         CUDA_CHECK(cudaFree(dev_ptr));
     }
 };
+
+#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static bool ggml_backend_cuda_vmm_ensure_ctx(ggml_backend_cuda_buffer_context * ctx, size_t needed_bytes) {
+    if (!ctx || !ctx->is_vmm) {
+        return true;
+    }
+    if (needed_bytes <= ctx->vmm_mapped_size) {
+        return true;
+    }
+    const size_t gran = ctx->vmm_gran;
+    size_t target = gran * ((needed_bytes + gran - 1) / gran);
+    if (target > ctx->vmm_max_size) {
+        target = ctx->vmm_max_size;
+    }
+    if (target <= ctx->vmm_mapped_size) {
+        return true;
+    }
+
+    ggml_cuda_set_device(ctx->device);
+    const int physical_device = ggml_cuda_get_physical_device(ctx->device);
+
+    CUmemAllocationProp prop = {};
+    prop.type          = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id   = physical_device;
+
+    std::vector<CUmemAccessDesc> access_descs;
+    bool use_peer_access = ggml_cuda_p2p_enabled();
+#if defined(GGML_USE_NCCL)
+    use_peer_access = true;
+#endif
+    if (use_peer_access) {
+        bool physical_seen[GGML_CUDA_MAX_DEVICES] = {};
+        const int device_count = ggml_cuda_info().device_count;
+        for (int id = 0; id < device_count; ++id) {
+            const int id_phys = ggml_cuda_get_physical_device(id);
+            if (id_phys != physical_device) {
+                int can_peer = 0;
+                if (cudaDeviceCanAccessPeer(&can_peer, id_phys, physical_device) != cudaSuccess || !can_peer) {
+                    (void) cudaGetLastError();
+                    continue;
+                }
+            }
+            if (physical_seen[id_phys]) {
+                continue;
+            }
+            physical_seen[id_phys] = true;
+            CUmemAccessDesc acc = {};
+            acc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+            acc.location.id   = id_phys;
+            acc.flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+            access_descs.push_back(acc);
+        }
+    } else {
+        CUmemAccessDesc acc = {};
+        acc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        acc.location.id   = physical_device;
+        acc.flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        access_descs.push_back(acc);
+    }
+
+    const size_t old_mapped = ctx->vmm_mapped_size;
+    CUdeviceptr base = (CUdeviceptr) ctx->dev_ptr;
+    while (ctx->vmm_mapped_size < target) {
+        CUmemGenericAllocationHandle handle = 0;
+        CUresult err = cuMemCreate(&handle, gran, &prop, 0);
+        if (err != CUDA_SUCCESS) {
+            // Roll back any chunks mapped in this call so partial OOM leaves state clean
+            if (ctx->vmm_mapped_size > old_mapped) {
+                (void) cuMemUnmap(base + old_mapped, ctx->vmm_mapped_size - old_mapped);
+                ctx->vmm_mapped_size = old_mapped;
+            }
+            return false;
+        }
+        CUdeviceptr chunk_va = base + ctx->vmm_mapped_size;
+        err = cuMemMap(chunk_va, gran, 0, handle, 0);
+        (void) cuMemRelease(handle);
+        if (err != CUDA_SUCCESS) {
+            if (ctx->vmm_mapped_size > old_mapped) {
+                (void) cuMemUnmap(base + old_mapped, ctx->vmm_mapped_size - old_mapped);
+                ctx->vmm_mapped_size = old_mapped;
+            }
+            return false;
+        }
+        err = cuMemSetAccess(chunk_va, gran, access_descs.data(), access_descs.size());
+        if (err != CUDA_SUCCESS) {
+            (void) cuMemUnmap(base + old_mapped, (ctx->vmm_mapped_size + gran) - old_mapped);
+            ctx->vmm_mapped_size = old_mapped;
+            return false;
+        }
+        ctx->vmm_mapped_size += gran;
+    }
+
+    if (ctx->vmm_mapped_size > old_mapped) {
+        CUDA_CHECK(cudaMemsetAsync((char *) ctx->dev_ptr + old_mapped, 0, ctx->vmm_mapped_size - old_mapped, cudaStreamPerThread));
+        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    }
+    return true;
+}
+
+static size_t ggml_backend_cuda_vmm_shrink_ctx(ggml_backend_cuda_buffer_context * ctx, size_t keep_bytes) {
+    if (!ctx || !ctx->is_vmm || ctx->vmm_mapped_size == 0) {
+        return 0;
+    }
+    const size_t gran = ctx->vmm_gran;
+    size_t keep = gran * ((keep_bytes + gran - 1) / gran);
+    if (keep < ctx->vmm_init_size) {
+        keep = ctx->vmm_init_size;
+    }
+    if (keep >= ctx->vmm_mapped_size) {
+        return 0;
+    }
+    ggml_cuda_set_device(ctx->device);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const size_t freed = ctx->vmm_mapped_size - keep;
+    CU_CHECK(cuMemUnmap((CUdeviceptr) ((char *) ctx->dev_ptr + keep), freed));
+    ctx->vmm_mapped_size = keep;
+    return freed;
+}
+#endif
 
 static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
@@ -1244,6 +1384,12 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
     }
 
     if (ggml_is_quantized(tensor->type) && tensor->view_src == nullptr && ggml_backend_buffer_get_usage(buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        if (ctx->is_vmm) {
+            // VMM demand-paged buffers zero each chunk as it is mapped; never touch unmapped tail VA here.
+            return GGML_STATUS_SUCCESS;
+        }
+#endif
         // initialize padding to 0 to avoid possible NaN values
         const size_t original_size = ggml_nbytes(tensor);
         const size_t padded_size = ggml_backend_buft_get_alloc_size(buffer->buft, tensor);
@@ -1259,6 +1405,12 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
 
 static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (ctx->is_vmm && size > 0) {
+        const size_t rel = (size_t) ((char *) tensor->data - (char *) ctx->dev_ptr) + offset + size;
+        GGML_ASSERT(ggml_backend_cuda_vmm_ensure_ctx(ctx, rel));
+    }
+#endif
 
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaMemsetAsync((char *) tensor->data + offset, value, size, cudaStreamPerThread));
@@ -1267,6 +1419,12 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
 
 static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (ctx->is_vmm && size > 0) {
+        const size_t rel = (size_t) ((char *) tensor->data - (char *) ctx->dev_ptr) + offset + size;
+        GGML_ASSERT(ggml_backend_cuda_vmm_ensure_ctx(ctx, rel));
+    }
+#endif
 
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cudaStreamPerThread));
@@ -1427,8 +1585,17 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, 
 static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
+    size_t clear_size = buffer->size;
+#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (ctx->is_vmm) {
+        clear_size = ctx->vmm_mapped_size;
+    }
+#endif
+    if (clear_size == 0) {
+        return;
+    }
     ggml_cuda_set_device(ctx->device);
-    CUDA_CHECK(cudaMemsetAsync(ctx->dev_ptr, value, buffer->size, cudaStreamPerThread));
+    CUDA_CHECK(cudaMemsetAsync(ctx->dev_ptr, value, clear_size, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
 
@@ -5610,6 +5777,119 @@ static void ggml_backend_cuda_ashlar_stream_handoff(ggml_backend_t prev_backend,
     CUDA_CHECK(cudaStreamWaitEvent(next_ctx->stream(), prev_ctx->ashlar_compute_ready_event, 0));
 }
 
+static ggml_backend_buffer_t ggml_backend_cuda_vmm_demand_alloc_ctx(
+        ggml_context * ctx, ggml_backend_buffer_type_t buft, size_t init_bytes) {
+#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (ctx == nullptr || buft == nullptr || !ggml_backend_buft_is_cuda(buft)) {
+        return nullptr;
+    }
+    ggml_backend_cuda_buffer_type_context * buft_ctx = (ggml_backend_cuda_buffer_type_context *) buft->context;
+    const int dev = buft_ctx->device;
+    if (!ggml_cuda_info().devices[dev].vmm) {
+        return nullptr;
+    }
+    const size_t gran = ggml_cuda_info().devices[dev].vmm_granularity;
+    if (gran == 0) {
+        return nullptr;
+    }
+
+    // Expect a single primary tensor (plus optional views of it) so byte offset 0 == cell 0.
+    ggml_tensor * primary = nullptr;
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+        if (t->view_src == nullptr) {
+            if (primary != nullptr) {
+                return nullptr;
+            }
+            primary = t;
+        }
+    }
+    if (primary == nullptr) {
+        return nullptr;
+    }
+
+    const size_t alloc_size  = ggml_backend_buft_get_alloc_size(buft, primary);
+    const size_t aligned_max = gran * ((alloc_size + gran - 1) / gran);
+    if (aligned_max == 0) {
+        return nullptr;
+    }
+
+    ggml_cuda_set_device(dev);
+    CUdeviceptr va = 0;
+    if (cuMemAddressReserve(&va, aligned_max, gran, 0, 0) != CUDA_SUCCESS) {
+        return nullptr;
+    }
+
+    auto * bctx = new ggml_backend_cuda_buffer_context(dev, (void *) va);
+    bctx->is_vmm          = true;
+    bctx->vmm_max_size    = aligned_max;
+    bctx->vmm_mapped_size = 0;
+    bctx->vmm_gran        = gran;
+    const size_t init_aligned = std::min(aligned_max, gran * ((std::max(init_bytes, gran) + gran - 1) / gran));
+    bctx->vmm_init_size   = init_aligned;
+
+    if (!ggml_backend_cuda_vmm_ensure_ctx(bctx, init_aligned)) {
+        delete bctx;
+        return nullptr;
+    }
+
+    ggml_backend_buffer_t buf = ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, bctx, alloc_size);
+    if (ggml_backend_tensor_alloc(buf, primary, (void *) va) != GGML_STATUS_SUCCESS) {
+        ggml_backend_buffer_free(buf);
+        return nullptr;
+    }
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+        if (t->view_src != nullptr) {
+            if (ggml_backend_view_init(t) != GGML_STATUS_SUCCESS) {
+                ggml_backend_buffer_free(buf);
+                return nullptr;
+            }
+        }
+    }
+    return buf;
+#else
+    GGML_UNUSED_VARS(ctx, buft, init_bytes);
+    return nullptr;
+#endif
+}
+
+static bool ggml_backend_cuda_vmm_demand_ensure(ggml_backend_buffer_t buf, size_t needed_bytes) {
+#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (buf == nullptr || !ggml_backend_buffer_is_cuda(buf)) {
+        return true;
+    }
+    auto * ctx = (ggml_backend_cuda_buffer_context *) buf->context;
+    return ggml_backend_cuda_vmm_ensure_ctx(ctx, needed_bytes);
+#else
+    GGML_UNUSED_VARS(buf, needed_bytes);
+    return true;
+#endif
+}
+
+static size_t ggml_backend_cuda_vmm_demand_shrink(ggml_backend_buffer_t buf, size_t keep_bytes) {
+#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (buf == nullptr || !ggml_backend_buffer_is_cuda(buf)) {
+        return 0;
+    }
+    auto * ctx = (ggml_backend_cuda_buffer_context *) buf->context;
+    return ggml_backend_cuda_vmm_shrink_ctx(ctx, keep_bytes);
+#else
+    GGML_UNUSED_VARS(buf, keep_bytes);
+    return 0;
+#endif
+}
+
+static size_t ggml_backend_cuda_vmm_demand_mapped_bytes(ggml_backend_buffer_t buf) {
+#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (buf == nullptr || !ggml_backend_buffer_is_cuda(buf)) {
+        return buf ? ggml_backend_buffer_get_size(buf) : 0;
+    }
+    auto * ctx = (ggml_backend_cuda_buffer_context *) buf->context;
+    return ctx->is_vmm ? ctx->vmm_mapped_size : ggml_backend_buffer_get_size(buf);
+#else
+    return buf ? ggml_backend_buffer_get_size(buf) : 0;
+#endif
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
@@ -5670,6 +5950,18 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_ashlar_prefetch_wait") == 0) {
         return (void *)ggml_backend_cuda_ashlar_prefetch_wait;
+    }
+    if (strcmp(name, "ggml_backend_cuda_vmm_demand_alloc_ctx") == 0) {
+        return (void *)ggml_backend_cuda_vmm_demand_alloc_ctx;
+    }
+    if (strcmp(name, "ggml_backend_cuda_vmm_demand_ensure") == 0) {
+        return (void *)ggml_backend_cuda_vmm_demand_ensure;
+    }
+    if (strcmp(name, "ggml_backend_cuda_vmm_demand_shrink") == 0) {
+        return (void *)ggml_backend_cuda_vmm_demand_shrink;
+    }
+    if (strcmp(name, "ggml_backend_cuda_vmm_demand_mapped_bytes") == 0) {
+        return (void *)ggml_backend_cuda_vmm_demand_mapped_bytes;
     }
     return nullptr;
 }

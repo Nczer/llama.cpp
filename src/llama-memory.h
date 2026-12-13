@@ -163,6 +163,11 @@ struct llama_memory_i {
     virtual kv_uva_info get_kv_uva_info() const { return {}; }
     virtual int32_t     set_kv_uva_host_layers(int32_t /*target_host_layers*/) { return 0; }
 
+    // Optional callback invoked before CUDA VMM demand-paged KV maps additional physical VRAM,
+    // allowing elastic caches (e.g. llama_moe_cache) to shed cold slots to prevent OOM.
+    using vmm_oom_cb_t = std::function<bool(size_t needed_bytes)>;
+    virtual void set_vmm_oom_cb(vmm_oom_cb_t /*cb*/) {}
+
     //
     // state write/read
     //

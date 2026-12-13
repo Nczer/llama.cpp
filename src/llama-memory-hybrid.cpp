@@ -198,6 +198,10 @@ int32_t llama_memory_hybrid::set_kv_uva_host_layers(int32_t target_host_layers) 
     return mem_attn->set_kv_uva_host_layers(target_host_layers);
 }
 
+void llama_memory_hybrid::set_vmm_oom_cb(vmm_oom_cb_t cb) {
+    mem_attn->set_vmm_oom_cb(std::move(cb));
+}
+
 void llama_memory_hybrid::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     mem_attn->state_write(io, seq_id, flags);
     mem_recr->state_write(io, seq_id, flags);

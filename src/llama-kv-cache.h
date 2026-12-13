@@ -284,6 +284,11 @@ public:
 
     kv_uva_info get_kv_uva_info() const override;
     int32_t     set_kv_uva_host_layers(int32_t target_host_layers) override;
+    void        set_vmm_oom_cb(vmm_oom_cb_t cb) override;
+
+    // CUDA VMM demand-paged KV helpers (no-op when VMM demand-paging is inactive)
+    void ensure_vmm_cells(uint32_t cells_needed);
+    void shrink_vmm_cells(uint32_t keep_cells);
 
 private:
     const llama_model & model;
@@ -306,12 +311,30 @@ private:
         ggml_tensor * k_rot = nullptr;
         ggml_tensor * v_rot = nullptr;
 
-        // Per-layer CUDA UVA host migration metadata (buf_idx >= 0 when per-layer owned)
+        // Per-layer CUDA UVA host migration & VMM demand-paging metadata (buf_idx >= 0 when per-layer owned)
         ggml_backend_buffer_type_t gpu_buft    = nullptr;
         ggml_backend_buffer_type_t uva_buft    = nullptr;
         int32_t                    buf_idx     = -1;
+        int32_t                    v_buf_idx   = -1;
         bool                       on_uva_host = false;
+        bool                       on_vmm      = false;
     };
+
+    using vmm_alloc_ctx_fn    = ggml_backend_buffer_t (*)(ggml_context *, ggml_backend_buffer_type_t, size_t);
+    using vmm_ensure_fn       = bool   (*)(ggml_backend_buffer_t, size_t);
+    using vmm_shrink_fn       = size_t (*)(ggml_backend_buffer_t, size_t);
+    using vmm_mapped_bytes_fn = size_t (*)(ggml_backend_buffer_t);
+
+    vmm_alloc_ctx_fn    vmm_alloc_ctx    = nullptr;
+    vmm_ensure_fn       vmm_ensure       = nullptr;
+    vmm_shrink_fn       vmm_shrink       = nullptr;
+    vmm_mapped_bytes_fn vmm_mapped_bytes = nullptr;
+    vmm_oom_cb_t        vmm_oom_cb;
+    uint32_t            vmm_init_cells   = 4096;
+    uint32_t            vmm_mapped_cells = 0;
+    bool                has_vmm          = false;
+
+    void recompute_vmm_mapped_cells();
 
     bool migrate_layer_uva(size_t idx, bool to_uva_host);
 

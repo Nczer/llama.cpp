@@ -175,7 +175,18 @@ llama_kv_cache::llama_kv_cache(
         ggml_backend_buffer_type_t buft;
         ggml_context_ptr           ctx;
     };
+    struct vmm_layer_alloc {
+        size_t                     layer_idx;
+        ggml_backend_buffer_type_t buft;
+        ggml_context_ptr           k_ctx;
+        ggml_context_ptr           v_ctx;
+    };
     std::vector<per_layer_alloc_entry> per_layer_allocs;
+    std::vector<vmm_layer_alloc>       vmm_layer_allocs;
+
+    const char * env_kv_vmm = getenv("LLAMA_KV_VMM");
+    const bool allow_vmm_kv = !no_alloc && offload && !v_trans && n_stream == 1 && kv_size >= 8192 &&
+        !other && !reuse && (env_kv_vmm == nullptr || atoi(env_kv_vmm) != 0);
 
     const bool is_mla = hparams.is_mla();
 
@@ -233,6 +244,7 @@ llama_kv_cache::llama_kv_cache(
         ggml_backend_buffer_type_t uva_buft = nullptr;
         bool on_uva_host = false;
         bool use_per_layer_buf = false;
+        bool use_vmm_layer = false;
 
         if (offload) {
             auto * dev = model.dev_layer(il);
@@ -258,8 +270,8 @@ llama_kv_cache::llama_kv_cache(
             const bool want_elastic_uva = is_non_idx && kv_host_mode == 3 &&
                 hparams.indexer_kpool > 0 && !other && !reuse;
 
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
             if (want_static_uva || want_elastic_uva) {
-                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
                 using uva_buft_fn = ggml_backend_buffer_type_t (*)(void);
                 auto * get_uva_buft = reg
                     ? (uva_buft_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_uva_host_buffer_type")
@@ -275,32 +287,63 @@ llama_kv_cache::llama_kv_cache(
                     }
                 }
             }
+
+            if (allow_vmm_kv && !on_uva_host && reg != nullptr && !ggml_backend_buft_is_host(gpu_buft)) {
+                if (vmm_alloc_ctx == nullptr) {
+                    vmm_alloc_ctx    = (vmm_alloc_ctx_fn)    ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_vmm_demand_alloc_ctx");
+                    vmm_ensure       = (vmm_ensure_fn)       ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_vmm_demand_ensure");
+                    vmm_shrink       = (vmm_shrink_fn)       ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_vmm_demand_shrink");
+                    vmm_mapped_bytes = (vmm_mapped_bytes_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_vmm_demand_mapped_bytes");
+                }
+                if (vmm_alloc_ctx != nullptr && vmm_ensure != nullptr && vmm_shrink != nullptr && vmm_mapped_bytes != nullptr) {
+                    use_vmm_layer = true;
+                    use_per_layer_buf = false;
+                }
+            }
         }
 
         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
 
-        ggml_context * ctx = nullptr;
+        const bool has_k = true;
+        const bool has_v = !is_mla;
+
+        ggml_context * k_ctx_raw = nullptr;
+        ggml_context * v_ctx_raw = nullptr;
         ggml_context_ptr per_layer_ctx;
-        if (use_per_layer_buf) {
+        ggml_context_ptr vmm_k_ctx;
+        ggml_context_ptr vmm_v_ctx;
+
+        if (use_vmm_layer) {
+            ggml_init_params kparams = {
+                /*.mem_size   =*/ size_t((1u + n_stream)*ggml_tensor_overhead()),
+                /*.mem_buffer =*/ NULL,
+                /*.no_alloc   =*/ true,
+            };
+            vmm_k_ctx.reset(ggml_init(kparams));
+            k_ctx_raw = vmm_k_ctx.get();
+            if (has_v) {
+                vmm_v_ctx.reset(ggml_init(kparams));
+                v_ctx_raw = vmm_v_ctx.get();
+            }
+        } else if (use_per_layer_buf) {
             ggml_init_params lparams = {
                 /*.mem_size   =*/ size_t(2u*(1 + n_stream)*ggml_tensor_overhead()),
                 /*.mem_buffer =*/ NULL,
                 /*.no_alloc   =*/ true,
             };
             per_layer_ctx.reset(ggml_init(lparams));
-            ctx = per_layer_ctx.get();
+            k_ctx_raw = per_layer_ctx.get();
+            v_ctx_raw = per_layer_ctx.get();
         } else {
-            ctx = ctx_for_buft(buft);
+            k_ctx_raw = ctx_for_buft(buft);
+            v_ctx_raw = k_ctx_raw;
         }
-        if (!ctx) {
+        if (!k_ctx_raw || (has_v && !v_ctx_raw)) {
             throw std::runtime_error("failed to create ggml context for kv cache");
         }
 
-        const bool has_k = true;
-        const bool has_v = !is_mla;
-
-        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
-        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
+        ggml_tensor * k = has_k ? ggml_new_tensor_3d(k_ctx_raw, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
+        ggml_tensor * v = has_v ? ggml_new_tensor_3d(v_ctx_raw, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
 
         has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
         has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
@@ -309,8 +352,8 @@ llama_kv_cache::llama_kv_cache(
         std::vector<ggml_tensor *> v_stream;
 
         for (uint32_t s = 0; s < n_stream; ++s) {
-            k_stream.push_back(has_k ? ggml_view_2d(ctx, k, n_embd_k_gqa, kv_size, k->nb[1], s*k->nb[2]) : nullptr);
-            v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]) : nullptr);
+            k_stream.push_back(has_k ? ggml_view_2d(k_ctx_raw, k, n_embd_k_gqa, kv_size, k->nb[1], s*k->nb[2]) : nullptr);
+            v_stream.push_back(has_v ? ggml_view_2d(v_ctx_raw, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]) : nullptr);
         }
 
         const size_t layer_idx = layers.size();
@@ -327,10 +370,14 @@ llama_kv_cache::llama_kv_cache(
         l.gpu_buft    = gpu_buft;
         l.uva_buft    = uva_buft;
         l.buf_idx     = -1;
+        l.v_buf_idx   = -1;
         l.on_uva_host = on_uva_host;
+        l.on_vmm      = false;
         layers.push_back(std::move(l));
 
-        if (use_per_layer_buf) {
+        if (use_vmm_layer) {
+            vmm_layer_allocs.push_back({ layer_idx, gpu_buft, std::move(vmm_k_ctx), std::move(vmm_v_ctx) });
+        } else if (use_per_layer_buf) {
             per_layer_allocs.push_back({ layer_idx, buft, std::move(per_layer_ctx) });
         }
     }
@@ -380,6 +427,58 @@ llama_kv_cache::llama_kv_cache(
         LLAMA_LOG_INFO("%s: %10s elastic KV buffers (%zu layers) size = %8.2f MiB\n",
                 __func__, first_buf_name ? first_buf_name : "GPU", per_layer_allocs.size(),
                 total_elastic_bytes / 1024.0 / 1024.0);
+    }
+
+    if (!vmm_layer_allocs.empty()) {
+        size_t total_virtual_bytes = 0;
+        size_t total_mapped_bytes  = 0;
+        const char * first_buf_name = nullptr;
+        for (auto & entry : vmm_layer_allocs) {
+            auto & layer = layers[entry.layer_idx];
+            const size_t init_k = (size_t) std::min(kv_size, vmm_init_cells) * layer.k->nb[1];
+            ggml_backend_buffer_t k_buf_raw = vmm_alloc_ctx(entry.k_ctx.get(), entry.buft, init_k);
+            ggml_backend_buffer_t v_buf_raw = nullptr;
+            if (k_buf_raw != nullptr && layer.v != nullptr) {
+                const size_t init_v = (size_t) std::min(kv_size, vmm_init_cells) * layer.v->nb[1];
+                v_buf_raw = vmm_alloc_ctx(entry.v_ctx.get(), entry.buft, init_v);
+                if (v_buf_raw == nullptr) {
+                    ggml_backend_buffer_free(k_buf_raw);
+                    k_buf_raw = nullptr;
+                }
+            }
+            if (k_buf_raw != nullptr) {
+                ctxs_bufs.bufs.emplace_back(std::move(entry.k_ctx), ggml_backend_buffer_ptr(k_buf_raw));
+                layer.buf_idx = (int32_t) (ctxs_bufs.bufs.size() - 1);
+                total_virtual_bytes += ggml_backend_buffer_get_size(k_buf_raw);
+                total_mapped_bytes  += vmm_mapped_bytes(k_buf_raw);
+                if (!first_buf_name) {
+                    first_buf_name = ggml_backend_buffer_name(k_buf_raw);
+                }
+                if (v_buf_raw != nullptr) {
+                    ctxs_bufs.bufs.emplace_back(std::move(entry.v_ctx), ggml_backend_buffer_ptr(v_buf_raw));
+                    layer.v_buf_idx = (int32_t) (ctxs_bufs.bufs.size() - 1);
+                    total_virtual_bytes += ggml_backend_buffer_get_size(v_buf_raw);
+                    total_mapped_bytes  += vmm_mapped_bytes(v_buf_raw);
+                }
+                layer.on_vmm = true;
+                has_vmm = true;
+            } else {
+                ggml_backend_buffer_t kb = ctxs_bufs.emplace(std::move(entry.k_ctx), entry.buft, "kv cache");
+                layer.buf_idx = (int32_t) (ctxs_bufs.bufs.size() - 1);
+                total_virtual_bytes += ggml_backend_buffer_get_size(kb);
+                total_mapped_bytes  += ggml_backend_buffer_get_size(kb);
+                if (entry.v_ctx) {
+                    ggml_backend_buffer_t vb = ctxs_bufs.emplace(std::move(entry.v_ctx), entry.buft, "kv cache");
+                    layer.v_buf_idx = (int32_t) (ctxs_bufs.bufs.size() - 1);
+                    total_virtual_bytes += ggml_backend_buffer_get_size(vb);
+                    total_mapped_bytes  += ggml_backend_buffer_get_size(vb);
+                }
+            }
+        }
+        recompute_vmm_mapped_cells();
+        LLAMA_LOG_INFO("%s: %10s VMM demand-paged KV (%zu layers): %.2f MiB mapped / %.2f MiB virtual (%u cells ready)\n",
+                __func__, first_buf_name ? first_buf_name : "GPU", vmm_layer_allocs.size(),
+                total_mapped_bytes / 1024.0 / 1024.0, total_virtual_bytes / 1024.0 / 1024.0, vmm_mapped_cells);
     }
 
     {
@@ -535,9 +634,15 @@ void llama_kv_cache::clear(bool data) {
         v_heads[s] = 0;
     }
 
+    if (has_vmm) {
+        shrink_vmm_cells(vmm_init_cells);
+    }
+
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
-            ggml_backend_buffer_clear(buf.get(), 0);
+            if (buf) {
+                ggml_backend_buffer_clear(buf.get(), 0);
+            }
         }
     }
 }
@@ -593,6 +698,13 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
             if (new_head != cells.size() && new_head < head) {
                 head = new_head;
             }
+        }
+    }
+
+    if (has_vmm && n_stream == 1) {
+        const uint32_t keep = std::max(vmm_init_cells, v_cells[0].used_max_p1() + 256);
+        if (vmm_mapped_cells > keep + 16384) {
+            shrink_vmm_cells(keep);
         }
     }
 
@@ -846,28 +958,226 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() 
 llama_memory_i::kv_uva_info llama_kv_cache::get_kv_uva_info() const {
     kv_uva_info info;
     for (const auto & layer : layers) {
-        const size_t lbytes = (layer.k ? ggml_nbytes(layer.k) : 0) + (layer.v ? ggml_nbytes(layer.v) : 0);
+        const size_t full_bytes = (layer.k ? ggml_nbytes(layer.k) : 0) + (layer.v ? ggml_nbytes(layer.v) : 0);
+        size_t phys_bytes = full_bytes;
+        if (layer.on_vmm && vmm_mapped_bytes != nullptr) {
+            phys_bytes = (layer.k && layer.k->buffer ? vmm_mapped_bytes(layer.k->buffer) : 0) +
+                         (layer.v && layer.v->buffer ? vmm_mapped_bytes(layer.v->buffer) : 0);
+        }
         info.n_layers_total++;
         if (layer.on_uva_host) {
             info.n_layers_host++;
-            info.host_bytes += lbytes;
+            info.host_bytes += full_bytes;
         } else if (layer.k && layer.k->buffer && !ggml_backend_buft_is_host(ggml_backend_buffer_get_type(layer.k->buffer))) {
-            info.vram_bytes += lbytes;
+            info.vram_bytes += phys_bytes;
         }
         if (layer.buf_idx >= 0 && layer.gpu_buft && layer.uva_buft) {
             info.n_layers_migratable++;
             if (info.bytes_per_layer == 0) {
-                info.bytes_per_layer = lbytes;
+                info.bytes_per_layer = phys_bytes;
             }
         }
     }
     return info;
 }
 
+void llama_kv_cache::set_vmm_oom_cb(vmm_oom_cb_t cb) {
+    vmm_oom_cb = std::move(cb);
+}
+
+void llama_kv_cache::recompute_vmm_mapped_cells() {
+    if (!has_vmm || vmm_mapped_bytes == nullptr) {
+        vmm_mapped_cells = 0;
+        return;
+    }
+    uint32_t min_cells = get_size();
+    bool any = false;
+    for (const auto & layer : layers) {
+        if (!layer.on_vmm) {
+            continue;
+        }
+        if (layer.k && layer.k->buffer && layer.k->nb[1] > 0) {
+            const uint32_t c = (uint32_t) std::min<uint64_t>(get_size(), vmm_mapped_bytes(layer.k->buffer) / layer.k->nb[1]);
+            min_cells = std::min(min_cells, c);
+            any = true;
+        }
+        if (layer.v && layer.v->buffer && layer.v->nb[1] > 0) {
+            const uint32_t c = (uint32_t) std::min<uint64_t>(get_size(), vmm_mapped_bytes(layer.v->buffer) / layer.v->nb[1]);
+            min_cells = std::min(min_cells, c);
+            any = true;
+        }
+    }
+    vmm_mapped_cells = any ? min_cells : 0;
+}
+
+void llama_kv_cache::ensure_vmm_cells(uint32_t cells_needed) {
+    if (!has_vmm || vmm_ensure == nullptr || vmm_mapped_bytes == nullptr) {
+        return;
+    }
+    const uint32_t clamped = std::min(cells_needed, get_size());
+    if (clamped <= vmm_mapped_cells) {
+        return;
+    }
+
+    constexpr size_t kGranEst = 2ULL * 1024ULL * 1024ULL;
+    size_t delta_bytes = 0;
+    auto add_delta = [&](ggml_tensor * t) {
+        if (!t || !t->buffer) {
+            return;
+        }
+        const size_t need = (size_t) clamped * t->nb[1];
+        const size_t cur  = vmm_mapped_bytes(t->buffer);
+        if (need > cur) {
+            const size_t target = kGranEst * ((need + kGranEst - 1) / kGranEst);
+            if (target > cur) {
+                delta_bytes += target - cur;
+            }
+        }
+    };
+    for (const auto & layer : layers) {
+        if (!layer.on_vmm) {
+            continue;
+        }
+        add_delta(layer.k);
+        add_delta(layer.v);
+    }
+
+    if (delta_bytes > 0 && vmm_oom_cb) {
+        vmm_oom_cb(delta_bytes);
+    }
+
+    auto grow_tensor = [&](ggml_tensor * t) {
+        if (!t || !t->buffer) {
+            return;
+        }
+        const size_t need = (size_t) clamped * t->nb[1];
+        if (!vmm_ensure(t->buffer, need)) {
+            if (vmm_oom_cb) {
+                vmm_oom_cb(std::max<size_t>(delta_bytes * 2, 256ULL * 1024ULL * 1024ULL));
+            }
+            if (!vmm_ensure(t->buffer, need)) {
+                GGML_ABORT("llama_kv_cache: CUDA VMM failed to map %.2f MiB for %u cells (OOM)",
+                        need / 1024.0 / 1024.0, clamped);
+            }
+        }
+    };
+
+    for (const auto & layer : layers) {
+        if (!layer.on_vmm) {
+            continue;
+        }
+        grow_tensor(layer.k);
+        grow_tensor(layer.v);
+    }
+
+    const uint32_t prev_cells = vmm_mapped_cells;
+    recompute_vmm_mapped_cells();
+    if (delta_bytes > 0) {
+        size_t total_mapped = 0;
+        for (const auto & layer : layers) {
+            if (!layer.on_vmm) {
+                continue;
+            }
+            if (layer.k && layer.k->buffer) { total_mapped += vmm_mapped_bytes(layer.k->buffer); }
+            if (layer.v && layer.v->buffer) { total_mapped += vmm_mapped_bytes(layer.v->buffer); }
+        }
+        LLAMA_LOG_INFO("%s: VMM KV grew %u -> %u cells (+%.2f MiB, total %.2f MiB mapped)\n",
+                __func__, prev_cells, vmm_mapped_cells,
+                delta_bytes / 1024.0 / 1024.0, total_mapped / 1024.0 / 1024.0);
+    }
+}
+
+void llama_kv_cache::shrink_vmm_cells(uint32_t keep_cells) {
+    if (!has_vmm || vmm_shrink == nullptr) {
+        return;
+    }
+    const uint32_t clamped = std::min(std::max(keep_cells, vmm_init_cells), get_size());
+    size_t freed_total = 0;
+    for (const auto & layer : layers) {
+        if (!layer.on_vmm) {
+            continue;
+        }
+        if (layer.k && layer.k->buffer) {
+            freed_total += vmm_shrink(layer.k->buffer, (size_t) clamped * layer.k->nb[1]);
+        }
+        if (layer.v && layer.v->buffer) {
+            freed_total += vmm_shrink(layer.v->buffer, (size_t) clamped * layer.v->nb[1]);
+        }
+    }
+    if (freed_total > 0) {
+        const uint32_t prev_cells = vmm_mapped_cells;
+        recompute_vmm_mapped_cells();
+        LLAMA_LOG_INFO("%s: VMM KV shrunk %u -> %u cells (freed %.2f MiB VRAM)\n",
+                __func__, prev_cells, vmm_mapped_cells, freed_total / 1024.0 / 1024.0);
+    }
+}
+
 bool llama_kv_cache::migrate_layer_uva(size_t idx, bool to_uva_host) {
     auto & layer = layers[idx];
     if (layer.buf_idx < 0 || !layer.gpu_buft || !layer.uva_buft || layer.on_uva_host == to_uva_host) {
         return false;
+    }
+
+    const bool use_vmm_dst = !to_uva_host && !ctxs_bufs.no_alloc && vmm_alloc_ctx != nullptr &&
+        !v_trans && n_stream == 1 && get_size() >= 8192;
+
+    if (use_vmm_dst) {
+        ggml_tensor * old_k = layer.k;
+        ggml_tensor * old_v = layer.v;
+        const uint32_t init_cells = std::min(get_size(), std::max(vmm_init_cells, v_cells[0].used_max_p1() + 256));
+
+        ggml_init_params kparams = {
+            /*.mem_size   =*/ size_t((1u + n_stream)*ggml_tensor_overhead()),
+            /*.mem_buffer =*/ NULL,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr k_ctx(ggml_init(kparams));
+        ggml_context_ptr v_ctx(old_v ? ggml_init(kparams) : nullptr);
+        if (!k_ctx || (old_v && !v_ctx)) {
+            return false;
+        }
+        ggml_tensor * new_k = old_k ? ggml_new_tensor_3d(k_ctx.get(), old_k->type, old_k->ne[0], old_k->ne[1], old_k->ne[2]) : nullptr;
+        ggml_tensor * new_v = old_v ? ggml_new_tensor_3d(v_ctx.get(), old_v->type, old_v->ne[0], old_v->ne[1], old_v->ne[2]) : nullptr;
+        if (new_k) { ggml_set_name(new_k, old_k->name); }
+        if (new_v) { ggml_set_name(new_v, old_v->name); }
+
+        std::vector<ggml_tensor *> new_k_stream;
+        std::vector<ggml_tensor *> new_v_stream;
+        for (uint32_t s = 0; s < n_stream; ++s) {
+            new_k_stream.push_back(new_k ? ggml_view_2d(k_ctx.get(), new_k, new_k->ne[0], new_k->ne[1], new_k->nb[1], s*new_k->nb[2]) : nullptr);
+            new_v_stream.push_back(new_v ? ggml_view_2d(v_ctx.get(), new_v, new_v->ne[0], new_v->ne[1], new_v->nb[1], s*new_v->nb[2]) : nullptr);
+        }
+
+        ggml_backend_buffer_ptr new_k_buf(new_k ? vmm_alloc_ctx(k_ctx.get(), layer.gpu_buft, (size_t) init_cells * new_k->nb[1]) : nullptr);
+        ggml_backend_buffer_ptr new_v_buf(new_v ? vmm_alloc_ctx(v_ctx.get(), layer.gpu_buft, (size_t) init_cells * new_v->nb[1]) : nullptr);
+        if ((new_k && !new_k_buf) || (new_v && !new_v_buf)) {
+            return false;
+        }
+        const uint32_t n_used = v_cells[0].used_max_p1();
+        if (n_used > 0) {
+            if (old_k && new_k) { ggml_backend_tensor_set(new_k, old_k->data, 0, (size_t) n_used * new_k->nb[1]); }
+            if (old_v && new_v) { ggml_backend_tensor_set(new_v, old_v->data, 0, (size_t) n_used * new_v->nb[1]); }
+        }
+
+        layer.k           = new_k;
+        layer.v           = new_v;
+        layer.k_stream    = std::move(new_k_stream);
+        layer.v_stream    = std::move(new_v_stream);
+        layer.on_uva_host = false;
+        layer.on_vmm      = true;
+        has_vmm           = true;
+
+        ctxs_bufs.bufs[(size_t) layer.buf_idx] = std::make_pair(std::move(k_ctx), std::move(new_k_buf));
+        if (new_v_buf) {
+            if (layer.v_buf_idx >= 0) {
+                ctxs_bufs.bufs[(size_t) layer.v_buf_idx] = std::make_pair(std::move(v_ctx), std::move(new_v_buf));
+            } else {
+                ctxs_bufs.bufs.emplace_back(std::move(v_ctx), std::move(new_v_buf));
+                layer.v_buf_idx = (int32_t) (ctxs_bufs.bufs.size() - 1);
+            }
+        }
+        recompute_vmm_mapped_cells();
+        return true;
     }
 
     ggml_backend_buffer_type_t dst_buft = to_uva_host ? layer.uva_buft : layer.gpu_buft;
@@ -960,8 +1270,16 @@ bool llama_kv_cache::migrate_layer_uva(size_t idx, bool to_uva_host) {
     layer.k_stream    = std::move(new_k_stream);
     layer.v_stream    = std::move(new_v_stream);
     layer.on_uva_host = to_uva_host;
+    layer.on_vmm      = false;
 
     ctxs_bufs.bufs[(size_t) layer.buf_idx] = std::make_pair(std::move(new_ctx), std::move(new_buf));
+    if (layer.v_buf_idx >= 0) {
+        ctxs_bufs.bufs[(size_t) layer.v_buf_idx] = std::make_pair(nullptr, nullptr);
+        layer.v_buf_idx = -1;
+    }
+    if (has_vmm) {
+        recompute_vmm_mapped_cells();
+    }
     return true;
 }
 
@@ -2510,7 +2828,9 @@ size_t llama_kv_cache::total_size() const {
     size_t size = 0;
 
     for (const auto & [_, buf] : ctxs_bufs) {
-        size += ggml_backend_buffer_get_size(buf.get());
+        if (buf) {
+            size += ggml_backend_buffer_get_size(buf.get());
+        }
     }
 
     return size;
@@ -3173,6 +3493,14 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         return false;
     }
 
+    if (has_vmm && !runs.empty()) {
+        uint32_t max_cell = 0;
+        for (const auto & r : runs) {
+            max_cell = std::max(max_cell, r.to);
+        }
+        ensure_vmm_cells(max_cell + 256);
+    }
+
     // For each layer, read the keys for each cell, one row is one cell, read as one contiguous block
     for (const auto & layer : layers) {
         const uint32_t il = layer.il;
@@ -3460,6 +3788,7 @@ bool llama_kv_cache_context::apply() {
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
     n_kv      = kv->get_n_kv(sinfos[i_cur]);
     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
+    kv->ensure_vmm_cells(std::max<uint32_t>(n_kv > 0 ? (uint32_t) n_kv : 0u, n_kv_rows) + 1u);
 
     return true;
 }
