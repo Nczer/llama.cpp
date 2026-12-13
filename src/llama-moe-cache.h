@@ -20,6 +20,8 @@ struct llama_moe_cache_layer {
     ggml_tensor * gate_up_exps;
     bool          weight_before_ffn; // the router weights scale the expert input
     bool          biases;            // the gate or up projection of the experts has a bias
+    ggml_tensor * cur            = nullptr; // [n_embd, n_tokens] expert input (for in-graph CPU miss offload)
+    bool          silu_unclamped = false;   // true iff activation is standard gated SiLU(gate)*up without clamping
 };
 
 // the lookup of the selected experts of a layer in the MoE cache, see llama_moe_cache::build_lookup
@@ -31,6 +33,9 @@ struct llama_moe_cache_lookup {
     // two passes: slots has -1 for the experts that are copied to the cache within the graph, slots_miss has their slots and -1 for the others
     // the first pass reads the cache while the experts are copied, the second pass follows the copies
     ggml_tensor * slots_miss = nullptr;
+
+    // in-graph mapped-host CPU miss offload kick token (non-null iff CPU collect must follow build_experts)
+    ggml_tensor * cpu_kick   = nullptr;
 };
 
 // builds the experts selected by mm_ids up to the down projection, from the MoE cache if cached: [n_embd, n_expert_used, n_tokens]

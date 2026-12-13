@@ -2598,8 +2598,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_build_forward_expand(gf, cur);
 
     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
+    const bool silu_unclamped = (type_op == LLM_FFN_SILU) && (gate_exps != nullptr || gate_up_exps != nullptr) &&
+        !(gate_exps != nullptr && il >= 0 && hparams.swiglu_clamp_exp[il] > 1e-6f);
     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
-        moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b }, selected_experts);
+        moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b, cur, silu_unclamped }, selected_experts);
 
     // Schedule independent compute (e.g. dense shared experts) right after the MoE cache split starts
     // and before MUL_MAT_ID so GPU compute overlaps with Ashlar's async 1-DMA on the copy stream.

@@ -1,5 +1,6 @@
 #include "internal-ops.cuh"
 #include "top-k-mask.cuh"
+#include "ggml-moe-cpu.h"
 
 #include <algorithm>
 
@@ -214,21 +215,24 @@ static __device__ int32_t cache_victim(const cache_state & st, const int il, con
 // one block, the list updates are serial
 static __global__ void cache_assign(
         const int32_t * ids_ptr, int32_t * dst_ptr, const cache_state st,
-        const int il, const int n_ids, const int n_tokens) {
+        const int il, const int n_ids, const int n_tokens,
+        const bool has_cpu_plane, const int cpu_max_hits, const int cpu_max_exp) {
     const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
     int32_t       * GGML_CUDA_RESTRICT dst = dst_ptr;
 
     ggml_cuda_pdl_lc();
 
     extern __shared__ int32_t smem[];
-    int32_t * s_slot  = smem;                  // [n_expert] slot of each expert, -2 if not selected, -1 if a miss without a slot yet
+    int32_t * s_slot  = smem;                  // [n_expert] slot of each expert, -2 if not selected, -1 if miss, -3 if CPU-routed
     int32_t * s_first = s_slot  + st.n_expert; // [n_expert] 1 + index of the expert in s_uniq, 0 if not selected
-    int32_t * s_uniq  = s_first + st.n_expert; // [n_ids] selected experts in the order of their first use
+    int32_t * s_cnt   = s_first + st.n_expert; // [n_expert] token hit count of each expert in this ubatch
+    int32_t * s_uniq  = s_cnt   + st.n_expert; // [n_ids] selected experts in the order of their first use
     int32_t * s_pos   = s_uniq  + n_ids;       // [n_ids] index in ids of the first use
-    int32_t * s_miss  = s_pos   + n_ids;       // [n_ids] misses, as indices in s_uniq
+    int32_t * s_miss  = s_pos   + n_ids;       // [n_ids] GPU misses, as indices in s_uniq
     int32_t * s_ids   = s_miss  + n_ids;       // [n_ids]
     __shared__ int n_uniq;
     __shared__ int n_miss;
+    __shared__ int n_hit_shr;
 
     int32_t * map = st.map + (int64_t) il*st.n_expert;
 
@@ -240,6 +244,7 @@ static __global__ void cache_assign(
     for (int e = threadIdx.x; e < st.n_expert; e += blockDim.x) {
         s_slot[e]  = -2;
         s_first[e] = 0;
+        s_cnt[e]   = 0;
     }
     __syncthreads();
 
@@ -258,6 +263,7 @@ static __global__ void cache_assign(
         int n = 0;
         for (int i = 0; i < n_ids; ++i) {
             const int32_t e = s_ids[i];
+            s_cnt[e]++;
             if (s_first[e] == 0) {
                 s_uniq[n] = e;
                 s_pos[n]  = i;
@@ -268,7 +274,7 @@ static __global__ void cache_assign(
     }
     __syncthreads();
 
-    // the CRF of the misses, the hits are left to the book kernel
+    // the CRF of the misses (including CPU-routed ones so frequent cold experts warm up), the hits are left to the book kernel
     for (int k = threadIdx.x; k < n_uniq; k += blockDim.x) {
         if (s_slot[s_uniq[k]] < 0) {
             cache_use(st, il, il*st.n_expert + s_uniq[k]);
@@ -277,14 +283,22 @@ static __global__ void cache_assign(
     __syncthreads();
 
     if (threadIdx.x == 0) {
+        const bool allow_cpu = has_cpu_plane && cpu_max_hits > 0 && cpu_max_exp > 0 && (*st.n_filled >= st.n_slots);
         int n     = 0;
         int n_hit = 0;
+        int n_cpu = 0;
         for (int k = 0; k < n_uniq; ++k) {
-            const int32_t s = s_slot[s_uniq[k]];
+            const int32_t e = s_uniq[k];
+            const int32_t s = s_slot[e];
             if (s < 0) {
-                s_miss[n++] = k;
+                if (allow_cpu && s_cnt[e] <= cpu_max_hits && n_cpu < cpu_max_exp && cache_class_of(st, il*st.n_expert + e) == 0) {
+                    s_slot[e] = -3;
+                    n_cpu++;
+                } else {
+                    s_miss[n++] = k;
+                }
             } else {
-                st.log[3 + 2*n_hit + 0] = s_uniq[k];
+                st.log[3 + 2*n_hit + 0] = e;
                 st.log[3 + 2*n_hit + 1] = s;
                 n_hit++;
             }
@@ -298,7 +312,8 @@ static __global__ void cache_assign(
             }
             s_miss[j] = k;
         }
-        n_miss = n;
+        n_miss    = n;
+        n_hit_shr = n_hit;
     }
     __syncthreads();
 
@@ -319,8 +334,8 @@ static __global__ void cache_assign(
                 s_slot[e]    = v;
                 cache_move(st, v, cache_class_of(st, il*st.n_expert + e));
                 dst[n_ids + s_pos[k]] = e;
-                st.log[3 + 2*(n_uniq - n_miss + i) + 0] = e;
-                st.log[3 + 2*(n_uniq - n_miss + i) + 1] = v;
+                st.log[3 + 2*(n_hit_shr + i) + 0] = e;
+                st.log[3 + 2*(n_hit_shr + i) + 1] = v;
             }
             __syncwarp();
         }
@@ -328,16 +343,28 @@ static __global__ void cache_assign(
     __syncthreads();
 
     for (int i = threadIdx.x; i < n_ids; i += blockDim.x) {
-        const int32_t e      = s_ids[i];
-        const int32_t s      = s_slot[e];
-        const bool    copied = dst[n_ids + s_pos[s_first[e] - 1]] >= 0;
-        dst[i]           = s;
-        dst[2*n_ids + i] = copied ? -1 : s;
-        dst[3*n_ids + i] = copied ? s : -1;
+        const int32_t e = s_ids[i];
+        const int32_t s = s_slot[e];
+        if (s == -3) {
+            dst[i]           = -1;
+            dst[2*n_ids + i] = -1;
+            dst[3*n_ids + i] = -1;
+            if (has_cpu_plane) {
+                dst[4*n_ids + i] = e;
+            }
+        } else {
+            const bool copied = dst[n_ids + s_pos[s_first[e] - 1]] >= 0;
+            dst[i]           = s;
+            dst[2*n_ids + i] = copied ? -1 : s;
+            dst[3*n_ids + i] = copied ? s : -1;
+            if (has_cpu_plane) {
+                dst[4*n_ids + i] = -1;
+            }
+        }
     }
 
     if (threadIdx.x == 0) {
-        st.log[0] = n_uniq - n_miss;
+        st.log[0] = n_hit_shr;
         st.log[1] = n_miss;
         st.log[2] = n_tokens;
     }
@@ -377,7 +404,7 @@ static __global__ void cache_book(const cache_state st, const int il) {
 // the CRF and the list position of the hits, the clock and the counters are left to ggml_internal_cache_book,
 // which must run before the next assign on the same state
 static size_t ggml_cuda_internal_cache_assign_smem(const ggml_tensor * op) {
-    return (2*op->src[3]->ne[0] + 4*ggml_nelements(op->src[0]))*sizeof(int32_t);
+    return (3*op->src[3]->ne[0] + 4*ggml_nelements(op->src[0]))*sizeof(int32_t);
 }
 
 static bool ggml_cuda_internal_cache_assign_supported(const ggml_tensor * op) {
@@ -389,7 +416,7 @@ static bool ggml_cuda_internal_cache_assign_supported(const ggml_tensor * op) {
     const int64_t     n_ids = ggml_nelements(ids);
 
     return ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids) && op->type == GGML_TYPE_I32 && ggml_is_contiguous(op) &&
-        op->ne[0] == n_ids && op->ne[1] == 4 && n_ids > 0 &&
+        op->ne[0] == n_ids && (op->ne[1] == 4 || op->ne[1] == 5) && n_ids > 0 &&
         std::min<int64_t>(n_ids, st.n_expert) <= std::min(st.n_slots, st.n_log) &&
         ggml_cuda_internal_cache_assign_smem(op) <= CUDA_CACHE_MAX_SMEM;
 }
@@ -397,12 +424,16 @@ static bool ggml_cuda_internal_cache_assign_supported(const ggml_tensor * op) {
 static void ggml_cuda_internal_cache_assign(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * ids = dst->src[0];
     const int32_t       il  = dst->op_params[GGML_INTERNAL_OP_PARAMS + 0];
+    const bool has_cpu_plane = dst->ne[1] == 5;
+    const int32_t cpu_max_hits = has_cpu_plane ? dst->op_params[GGML_INTERNAL_OP_PARAMS + 3] : 0;
+    const int32_t cpu_max_exp  = has_cpu_plane ? dst->op_params[GGML_INTERNAL_OP_PARAMS + 4] : 0;
 
     const cache_state st = cache_state_init(dst, dst->src[1], dst->src[2], dst->src[3], dst->src[4], dst->src[5], dst->src[6]);
 
     const ggml_cuda_kernel_launch_params launch_params(dim3(1), dim3(CUDA_CACHE_BLOCK_SIZE), ggml_cuda_internal_cache_assign_smem(dst), ctx.stream());
     ggml_cuda_kernel_launch(cache_assign, launch_params,
-        (const int32_t *) ids->data, (int32_t *) dst->data, st, il, (int) ggml_nelements(ids), (int) ggml_nrows(ids));
+        (const int32_t *) ids->data, (int32_t *) dst->data, st, il, (int) ggml_nelements(ids), (int) ggml_nrows(ids),
+        has_cpu_plane, cpu_max_hits, cpu_max_exp);
 }
 
 // few blocks: the source is read over the bus, more loads in flight do not make it faster
@@ -569,6 +600,192 @@ static void ggml_cuda_internal_cache_book(ggml_backend_cuda_context & ctx, ggml_
     ggml_cuda_kernel_launch(cache_book, launch_params, st, il);
 }
 
+// ggml_internal_cache_cpu_kick: pack CPU-routed miss descriptors + needed cur rows into UVA doorbell and wake CPU pool
+static __global__ void cache_cpu_kick(
+        const int32_t * assign_ptr, const char * cur_ptr, size_t cur_nb1,
+        ggml_moe_cpu_doorbell * db, int il, int n_ids, int n_used, int n_tokens, int n_embd, int max_embd) {
+    __shared__ int32_t s_pair_idx[GGML_MOE_CPU_MAX_PAIRS];
+    __shared__ int32_t s_exp_id[GGML_MOE_CPU_MAX_PAIRS];
+    __shared__ int32_t s_tok_idx[GGML_MOE_CPU_MAX_PAIRS];
+    __shared__ int32_t s_tok_mask[GGML_MOE_CPU_MAX_TOKENS];
+    __shared__ int32_t s_n_pairs;
+    __shared__ int32_t s_n_exp;
+
+    if (threadIdx.x == 0) {
+        for (int t = 0; t < GGML_MOE_CPU_MAX_TOKENS; ++t) {
+            s_tok_mask[t] = 0;
+        }
+        const int32_t * cpu_plane = assign_ptr + 4 * n_ids;
+        int np = 0;
+        int ne = 0;
+        for (int i = 0; i < n_ids && np < GGML_MOE_CPU_MAX_PAIRS; ++i) {
+            const int32_t e = cpu_plane[i];
+            if (e >= 0) {
+                const int32_t t = i / n_used;
+                bool dup = false;
+                for (int q = 0; q < np; ++q) {
+                    if (s_exp_id[q] == e) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    ne++;
+                }
+                s_pair_idx[np] = i;
+                s_exp_id[np]   = e;
+                s_tok_idx[np]  = t;
+                if (t < GGML_MOE_CPU_MAX_TOKENS) {
+                    s_tok_mask[t] = 1;
+                }
+                np++;
+            }
+        }
+        s_n_pairs = np;
+        s_n_exp   = ne;
+    }
+    __syncthreads();
+
+    const int np = s_n_pairs;
+    if (np == 0) {
+        if (threadIdx.x == 0) {
+            db->active_n_pairs = 0;
+        }
+        return;
+    }
+
+    // Copy only the active token input rows into UVA h_x
+    float * h_x = (float *) ((char *) db + ggml_moe_cpu_doorbell_x_offset());
+    for (int t = 0; t < n_tokens && t < GGML_MOE_CPU_MAX_TOKENS; ++t) {
+        if (s_tok_mask[t] == 0) {
+            continue;
+        }
+        const float * src_row = (const float *) (cur_ptr + (size_t) t * cur_nb1);
+        float * dst_row = h_x + (size_t) t * (size_t) max_embd;
+        for (int d = threadIdx.x; d < n_embd; d += blockDim.x) {
+            dst_row[d] = src_row[d];
+        }
+    }
+
+    for (int p = threadIdx.x; p < np; p += blockDim.x) {
+        db->pair_idx[p]  = s_pair_idx[p];
+        db->expert_id[p] = s_exp_id[p];
+        db->tok_idx[p]   = s_tok_idx[p];
+    }
+    if (threadIdx.x < GGML_MOE_CPU_MAX_TOKENS) {
+        db->tok_mask[threadIdx.x] = s_tok_mask[threadIdx.x];
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        db->layer_idx      = il;
+        db->n_tokens       = n_tokens;
+        db->n_pairs        = np;
+        db->n_used         = n_used;
+        db->n_embd         = n_embd;
+        db->active_n_pairs = np;
+        db->total_cpu_experts += (uint32_t) s_n_exp;
+        db->total_cpu_pairs   += (uint32_t) np;
+        const uint32_t next_seq = db->gpu_seq + 1u;
+        db->gpu_seq = next_seq;
+        __threadfence_system();
+#if __CUDA_ARCH__ >= 700
+        asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(&db->kick_seq), "r"(next_seq) : "memory");
+#else
+        db->kick_seq = next_seq;
+        __threadfence_system();
+#endif
+    }
+}
+
+static bool ggml_cuda_internal_cache_cpu_kick_supported(const ggml_tensor * op) {
+    const ggml_tensor * assign = op->src[0];
+    const ggml_tensor * cur    = op->src[1];
+    return assign != nullptr && cur != nullptr &&
+        assign->type == GGML_TYPE_I32 && assign->ne[1] == 5 && ggml_is_contiguous(assign) &&
+        cur->type == GGML_TYPE_F32 && cur->ne[1] <= GGML_MOE_CPU_MAX_TOKENS &&
+        assign->ne[0] <= GGML_MOE_CPU_MAX_PAIRS;
+}
+
+static void ggml_cuda_internal_cache_cpu_kick(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * assign = dst->src[0];
+    const ggml_tensor * cur    = dst->src[1];
+    int64_t db_addr = 0;
+    memcpy(&db_addr, &dst->op_params[GGML_INTERNAL_OP_PARAMS + 0], sizeof(db_addr));
+    const int32_t il       = dst->op_params[GGML_INTERNAL_OP_PARAMS + 2];
+    const int32_t n_used   = dst->op_params[GGML_INTERNAL_OP_PARAMS + 3];
+    const int32_t max_embd = dst->op_params[GGML_INTERNAL_OP_PARAMS + 4];
+    auto * db = (ggml_moe_cpu_doorbell *) (intptr_t) db_addr;
+
+    const ggml_cuda_kernel_launch_params launch_params(dim3(1), dim3(256), 0, ctx.stream());
+    ggml_cuda_kernel_launch(cache_cpu_kick, launch_params,
+        (const int32_t *) assign->data, (const char *) cur->data, (size_t) cur->nb[1],
+        db, (int) il, (int) assign->ne[0], (int) n_used, (int) cur->ne[1], (int) cur->ne[0], (int) max_embd);
+}
+
+// ggml_internal_cache_cpu_collect: wait for CPU pool completion and scatter-add h_y into experts [n_embd, n_used, n_tokens]
+static __global__ void cache_cpu_collect(
+        char * experts_ptr, size_t nb1, size_t nb2,
+        ggml_moe_cpu_doorbell * db, int n_embd, int n_used, int max_embd) {
+    __shared__ int32_t s_n_pairs;
+    if (threadIdx.x == 0) {
+        const int np = db->active_n_pairs;
+        s_n_pairs = np;
+        if (np > 0) {
+            const uint32_t expected = db->gpu_seq;
+            while (true) {
+                uint32_t done = 0;
+#if __CUDA_ARCH__ >= 700
+                asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(done) : "l"(&db->done_seq) : "memory");
+#else
+                done = db->done_seq;
+                __threadfence_system();
+#endif
+                if (done == expected) {
+                    break;
+                }
+#if __CUDA_ARCH__ >= 700
+                __nanosleep(200);
+#endif
+            }
+        }
+    }
+    __syncthreads();
+
+    const int np = s_n_pairs;
+    if (np > 0) {
+        const float * h_y = (const float *) ((const char *) db + ggml_moe_cpu_doorbell_y_offset(max_embd));
+        for (int p = 0; p < np; ++p) {
+            const int flat = db->pair_idx[p];
+            const int tok  = flat / n_used;
+            const int k    = flat - tok * n_used;
+            float * dst_row = (float *) (experts_ptr + (size_t) tok * nb2 + (size_t) k * nb1);
+            const float * src_row = h_y + (size_t) p * (size_t) max_embd;
+            for (int d = threadIdx.x; d < n_embd; d += blockDim.x) {
+                // Bypass GPU L1 cache when reading CPU-written UVA host memory (same h_y address reused each layer!)
+                dst_row[d] += __ldcv(&src_row[d]);
+            }
+        }
+    }
+}
+
+static bool ggml_cuda_internal_cache_cpu_collect_supported(const ggml_tensor * op) {
+    return op->type == GGML_TYPE_F32 && op->src[0] != nullptr && op->src[1] != nullptr &&
+        op->src[0]->type == GGML_TYPE_F32;
+}
+
+static void ggml_cuda_internal_cache_cpu_collect(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    int64_t db_addr = 0;
+    memcpy(&db_addr, &dst->op_params[GGML_INTERNAL_OP_PARAMS + 0], sizeof(db_addr));
+    const int32_t max_embd = dst->op_params[GGML_INTERNAL_OP_PARAMS + 2];
+    auto * db = (ggml_moe_cpu_doorbell *) (intptr_t) db_addr;
+
+    const ggml_cuda_kernel_launch_params launch_params(dim3(1), dim3(256), 0, ctx.stream());
+    ggml_cuda_kernel_launch(cache_cpu_collect, launch_params,
+        (char *) dst->data, (size_t) dst->nb[1], (size_t) dst->nb[2],
+        db, (int) dst->ne[0], (int) dst->ne[1], (int) max_embd);
+}
+
 static bool cache_is_fill(const ggml_tensor * node) {
     const char * id = ggml_internal_op_id(node);
     return id != nullptr && strcmp(id, "ggml_internal_cache_fill") == 0;
@@ -665,9 +882,11 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_saxpy",        ggml_cuda_internal_saxpy_supported,        ggml_cuda_internal_saxpy        },
     { "ggml_internal_top_k_rows",   ggml_cuda_internal_top_k_rows_supported,   ggml_cuda_op_top_k_rows         },
 #ifdef GGML_CUDA_INTERNAL_CACHE_OPS
-    { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
-    { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book   },
-    { "ggml_internal_cache_fill",   ggml_cuda_internal_cache_fill_supported,   ggml_cuda_internal_cache_fill   },
+    { "ggml_internal_cache_assign",      ggml_cuda_internal_cache_assign_supported,      ggml_cuda_internal_cache_assign      },
+    { "ggml_internal_cache_book",        ggml_cuda_internal_cache_book_supported,        ggml_cuda_internal_cache_book        },
+    { "ggml_internal_cache_fill",        ggml_cuda_internal_cache_fill_supported,        ggml_cuda_internal_cache_fill        },
+    { "ggml_internal_cache_cpu_kick",    ggml_cuda_internal_cache_cpu_kick_supported,    ggml_cuda_internal_cache_cpu_kick    },
+    { "ggml_internal_cache_cpu_collect", ggml_cuda_internal_cache_cpu_collect_supported, ggml_cuda_internal_cache_cpu_collect },
 #endif
 };
 

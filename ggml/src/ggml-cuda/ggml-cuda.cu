@@ -3568,6 +3568,13 @@ static int ggml_cuda_ashlar_find_overlap_split(const ggml_cgraph * cgraph) {
     bool seen_mul_mat = false;
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_tensor * node = cgraph->nodes[i];
+        // In-graph MoE cache already runs cache_fill/cache_book on internal side streams inside one CUDA graph
+        if (node->op == GGML_OP_CUSTOM) {
+            const char * id = ggml_internal_op_id(node);
+            if (id != nullptr && strncmp(id, "ggml_internal_cache_", 20) == 0) {
+                return -1;
+            }
+        }
         if (node->op == GGML_OP_MUL_MAT_ID) {
             return seen_mul_mat ? i : -1;
         }
@@ -3688,7 +3695,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 #ifdef USE_CUDA_GRAPH
                 // Ashlar Phase 2: split CUDA graph right before the first MUL_MAT_ID so shared-expert
                 // compute in chunk 0 overlaps with the async 1-DMA on ashlar_copy_stream
-                if (use_cuda_graph && ashlar_split_idx >= 0 && graph->ashlar_wait_before_chunk < 0 && i >= ashlar_split_idx && !is_concurrent_event_active) {
+                if (use_cuda_graph && ashlar_split_idx >= 0 && graph->ashlar_wait_before_chunk < 0 && i >= ashlar_split_idx && !is_concurrent_event_active && !ggml_cuda_internal_async_open(*cuda_ctx)) {
                     ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
                     graph->ashlar_wait_before_chunk = (int) n_chunks;
                     cuda_ctx->ashlar_wait_copy_done();
