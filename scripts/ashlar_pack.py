@@ -426,6 +426,8 @@ def main() -> None:
         if m and n_nextn > 0 and int(m.group(1)) >= n_trunk:
             if args.strip_nextn:
                 continue
+            if use_exclusive and name in packed_blob_names:
+                continue  # Stored exclusively in model.experts.blobs
             tier_cold.append(name)
         elif is_cold_table(name):
             tier_cold.append(name)
