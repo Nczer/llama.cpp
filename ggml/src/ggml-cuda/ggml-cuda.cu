@@ -72,6 +72,7 @@
 #include "ggml-cuda/cumsum.cuh"
 #include "ggml-cuda/fill.cuh"
 #include "ggml-cuda/lightning-indexer.cuh"
+#include "ggml-cuda/q80-screen.cuh"
 #include "ggml-cuda/top-k-mask.cuh"
 #include "ggml.h"
 
@@ -1221,6 +1222,7 @@ struct ggml_backend_cuda_buffer_context {
 
 static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+    ggml_cuda_q80_screen_evict_range(ctx->device, ctx->dev_ptr, buffer->size);
     delete ctx;
 }
 
@@ -3765,6 +3767,14 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     i += nodes_to_skip;
                     continue;
                 }
+
+                if (!ggml_cuda_fusion_disabled() && node->op == GGML_OP_MUL_MAT) {
+                    const int screen_skip = ggml_cuda_try_q80_screen(cuda_ctx, cgraph, i);
+                    if (screen_skip >= 0) {
+                        i += screen_skip;
+                        continue;
+                    }
+                }
 #ifndef NDEBUG
                 // On integrated GPUs (APUs, e.g. RDNA3.5) the scheduler may place a
                 // node's output on the host-visible buffer, which the compute path
@@ -3925,6 +3935,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         }
     }
 #endif // USE_CUDA_GRAPH
+
+    ggml_cuda_q80_screen_prepare(cuda_ctx, cgraph);
 
     if (use_cuda_graph && cuda_graph_update_required) {
         // Start CUDA graph capture

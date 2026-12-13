@@ -11,6 +11,7 @@
 #include "mmvq.cuh"
 #include "moe-weighted-reduction.cuh"
 #include "norm.cuh"
+#include "q80-screen.cuh"
 #include "rope.cuh"
 #include "snake.cuh"
 #include "softcap.cuh"
@@ -3448,6 +3449,14 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
 
         // Keep the inputs of the fused gate/up/GLU MMQ kernel alive until the GLU so that they cannot alias its output (under op offload the weights are buffer copies).
+        if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT) {
+            const int screen_span = ggml_cuda_q80_screen_fusion_span(cgraph, i);
+            if (screen_span > 0) {
+                add_alloc_deps(i, i + screen_span);
+                i += screen_span;
+                continue;
+            }
+        }
         if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
             ggml_tensor * glu  = cgraph->nodes[i + 2];
             ggml_tensor * gate = glu->src[0];
