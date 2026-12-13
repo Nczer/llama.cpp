@@ -4031,6 +4031,14 @@ bool llama_moe_cache::get_vram_status(llama_moe_cache_vram_status * out_status) 
     return pimpl->get_vram_status(out_status);
 }
 
+size_t llama_moe_cache::total_host_bytes() const {
+    size_t total = 0;
+    for (const auto & d : pimpl->devices) {
+        total += d.host_bytes;
+    }
+    return total;
+}
+
 bool llama_moe_cache::sample_expert_map(uint32_t max_cells, llama_moe_cache_expert_map * out_map) const {
     return pimpl->sample_expert_map(max_cells, out_map);
 }

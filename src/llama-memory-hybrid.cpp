@@ -190,6 +190,14 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid::memory_breakdo
     return mb;
 }
 
+llama_memory_i::kv_uva_info llama_memory_hybrid::get_kv_uva_info() const {
+    return mem_attn->get_kv_uva_info();
+}
+
+int32_t llama_memory_hybrid::set_kv_uva_host_layers(int32_t target_host_layers) {
+    return mem_attn->set_kv_uva_host_layers(target_host_layers);
+}
+
 void llama_memory_hybrid::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     mem_attn->state_write(io, seq_id, flags);
     mem_recr->state_write(io, seq_id, flags);

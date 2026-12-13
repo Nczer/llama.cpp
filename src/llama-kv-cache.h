@@ -282,6 +282,9 @@ public:
     // collect cell indices in [0, n_kv) for seq_id with position in [p0, p1)
     void get_cells_in_pos_range(llama_seq_id seq_id, llama_pos p0, llama_pos p1, uint32_t n_kv, std::vector<uint32_t> & res) const;
 
+    kv_uva_info get_kv_uva_info() const override;
+    int32_t     set_kv_uva_host_layers(int32_t target_host_layers) override;
+
 private:
     const llama_model & model;
     const llama_hparams & hparams;
@@ -302,7 +305,15 @@ private:
 
         ggml_tensor * k_rot = nullptr;
         ggml_tensor * v_rot = nullptr;
+
+        // Per-layer CUDA UVA host migration metadata (buf_idx >= 0 when per-layer owned)
+        ggml_backend_buffer_type_t gpu_buft    = nullptr;
+        ggml_backend_buffer_type_t uva_buft    = nullptr;
+        int32_t                    buf_idx     = -1;
+        bool                       on_uva_host = false;
     };
+
+    bool migrate_layer_uva(size_t idx, bool to_uva_host);
 
     bool v_trans = true;  // the value tensor is transposed
 

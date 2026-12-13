@@ -170,6 +170,13 @@ llama_kv_cache::llama_kv_cache(
                 __func__, hparams.n_embd_v_gqa_max());
     }
 
+    struct per_layer_alloc_entry {
+        size_t                     layer_idx;
+        ggml_backend_buffer_type_t buft;
+        ggml_context_ptr           ctx;
+    };
+    std::vector<per_layer_alloc_entry> per_layer_allocs;
+
     const bool is_mla = hparams.is_mla();
 
     for (uint32_t il = 0; il < n_layer; il++) {
@@ -222,38 +229,69 @@ llama_kv_cache::llama_kv_cache(
         const char * dev_name = "CPU";
 
         ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
+        ggml_backend_buffer_type_t gpu_buft = nullptr;
+        ggml_backend_buffer_type_t uva_buft = nullptr;
+        bool on_uva_host = false;
+        bool use_per_layer_buf = false;
 
         if (offload) {
             auto * dev = model.dev_layer(il);
-            buft = ggml_backend_dev_buffer_type(dev);
+            gpu_buft = ggml_backend_dev_buffer_type(dev);
+            buft = gpu_buft;
 
             dev_name = ggml_backend_dev_name(dev);
 
             // Opt-in pinned UVA host KV cache for QSA layers (keeps indexer kpool cache on GPU).
-            // --kv-host-qsa / LLAMA_KV_HOST_QSA: 1 = QSA models only; 2 = any non-indexer KV cache.
+            // --kv-host-qsa / LLAMA_KV_HOST_QSA:
+            //   0 = off (GPU VRAM), 1 = QSA layers on UVA host, 2 = all non-indexer KV on UVA host,
+            //   3 / auto = per-layer dynamic elastic migration between GPU VRAM and UVA host.
             int kv_host_mode = g_kv_host_qsa_mode;
             if (kv_host_mode <= 0) {
                 const char * env_kv_host_qsa = getenv("LLAMA_KV_HOST_QSA");
-                kv_host_mode = env_kv_host_qsa ? atoi(env_kv_host_qsa) : 0;
+                if (env_kv_host_qsa) {
+                    kv_host_mode = (strcmp(env_kv_host_qsa, "auto") == 0) ? 3 : atoi(env_kv_host_qsa);
+                }
             }
-            const bool want_uva_host = !is_indexer && strcmp(name_tag, "idx_") != 0 &&
-                (kv_host_mode >= 2 || (kv_host_mode == 1 && hparams.indexer_kpool > 0));
-            if (want_uva_host) {
+            const bool is_non_idx = !is_indexer && strcmp(name_tag, "idx_") != 0;
+            const bool want_static_uva = is_non_idx &&
+                (kv_host_mode == 2 || (kv_host_mode == 1 && hparams.indexer_kpool > 0));
+            const bool want_elastic_uva = is_non_idx && kv_host_mode == 3 &&
+                hparams.indexer_kpool > 0 && !other && !reuse;
+
+            if (want_static_uva || want_elastic_uva) {
                 ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
                 using uva_buft_fn = ggml_backend_buffer_type_t (*)(void);
                 auto * get_uva_buft = reg
                     ? (uva_buft_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_uva_host_buffer_type")
                     : nullptr;
                 if (get_uva_buft != nullptr) {
-                    buft = get_uva_buft();
-                    dev_name = ggml_backend_buft_name(buft);
+                    uva_buft = get_uva_buft();
+                    if (want_static_uva) {
+                        buft = uva_buft;
+                        dev_name = ggml_backend_buft_name(buft);
+                        on_uva_host = true;
+                    } else if (want_elastic_uva && !ggml_backend_buft_is_host(gpu_buft)) {
+                        use_per_layer_buf = true;
+                    }
                 }
             }
         }
 
         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
 
-        ggml_context * ctx = ctx_for_buft(buft);
+        ggml_context * ctx = nullptr;
+        ggml_context_ptr per_layer_ctx;
+        if (use_per_layer_buf) {
+            ggml_init_params lparams = {
+                /*.mem_size   =*/ size_t(2u*(1 + n_stream)*ggml_tensor_overhead()),
+                /*.mem_buffer =*/ NULL,
+                /*.no_alloc   =*/ true,
+            };
+            per_layer_ctx.reset(ggml_init(lparams));
+            ctx = per_layer_ctx.get();
+        } else {
+            ctx = ctx_for_buft(buft);
+        }
         if (!ctx) {
             throw std::runtime_error("failed to create ggml context for kv cache");
         }
@@ -275,9 +313,26 @@ llama_kv_cache::llama_kv_cache(
             v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]) : nullptr);
         }
 
-        map_layer_ids[il] = layers.size();
+        const size_t layer_idx = layers.size();
+        map_layer_ids[il] = layer_idx;
 
-        layers.push_back({ il, k, v, model.layers[il].k_cache_s, model.layers[il].v_cache_s, k_stream, v_stream, });
+        kv_layer l;
+        l.il          = il;
+        l.k           = k;
+        l.v           = v;
+        l.k_scale     = model.layers[il].k_cache_s;
+        l.v_scale     = model.layers[il].v_cache_s;
+        l.k_stream    = std::move(k_stream);
+        l.v_stream    = std::move(v_stream);
+        l.gpu_buft    = gpu_buft;
+        l.uva_buft    = uva_buft;
+        l.buf_idx     = -1;
+        l.on_uva_host = on_uva_host;
+        layers.push_back(std::move(l));
+
+        if (use_per_layer_buf) {
+            per_layer_allocs.push_back({ layer_idx, buft, std::move(per_layer_ctx) });
+        }
     }
 
     if (reuse) {
@@ -309,6 +364,22 @@ llama_kv_cache::llama_kv_cache(
         ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
 
         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
+    }
+
+    if (!per_layer_allocs.empty()) {
+        size_t total_elastic_bytes = 0;
+        const char * first_buf_name = nullptr;
+        for (auto & entry : per_layer_allocs) {
+            ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(entry.ctx), entry.buft, "kv cache");
+            layers[entry.layer_idx].buf_idx = (int32_t) (ctxs_bufs.bufs.size() - 1);
+            total_elastic_bytes += ggml_backend_buffer_get_size(buf);
+            if (!first_buf_name) {
+                first_buf_name = ggml_backend_buffer_name(buf);
+            }
+        }
+        LLAMA_LOG_INFO("%s: %10s elastic KV buffers (%zu layers) size = %8.2f MiB\n",
+                __func__, first_buf_name ? first_buf_name : "GPU", per_layer_allocs.size(),
+                total_elastic_bytes / 1024.0 / 1024.0);
     }
 
     {
@@ -770,6 +841,168 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() 
     }
 
     return ret;
+}
+
+llama_memory_i::kv_uva_info llama_kv_cache::get_kv_uva_info() const {
+    kv_uva_info info;
+    for (const auto & layer : layers) {
+        const size_t lbytes = (layer.k ? ggml_nbytes(layer.k) : 0) + (layer.v ? ggml_nbytes(layer.v) : 0);
+        info.n_layers_total++;
+        if (layer.on_uva_host) {
+            info.n_layers_host++;
+            info.host_bytes += lbytes;
+        } else if (layer.k && layer.k->buffer && !ggml_backend_buft_is_host(ggml_backend_buffer_get_type(layer.k->buffer))) {
+            info.vram_bytes += lbytes;
+        }
+        if (layer.buf_idx >= 0 && layer.gpu_buft && layer.uva_buft) {
+            info.n_layers_migratable++;
+            if (info.bytes_per_layer == 0) {
+                info.bytes_per_layer = lbytes;
+            }
+        }
+    }
+    return info;
+}
+
+bool llama_kv_cache::migrate_layer_uva(size_t idx, bool to_uva_host) {
+    auto & layer = layers[idx];
+    if (layer.buf_idx < 0 || !layer.gpu_buft || !layer.uva_buft || layer.on_uva_host == to_uva_host) {
+        return false;
+    }
+
+    ggml_backend_buffer_type_t dst_buft = to_uva_host ? layer.uva_buft : layer.gpu_buft;
+
+    ggml_init_params lparams = {
+        /*.mem_size   =*/ size_t(2u*(1 + n_stream)*ggml_tensor_overhead()),
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr new_ctx(ggml_init(lparams));
+    if (!new_ctx) {
+        return false;
+    }
+
+    ggml_tensor * old_k = layer.k;
+    ggml_tensor * old_v = layer.v;
+
+    ggml_tensor * new_k = old_k ? ggml_new_tensor_3d(new_ctx.get(), old_k->type, old_k->ne[0], old_k->ne[1], old_k->ne[2]) : nullptr;
+    ggml_tensor * new_v = old_v ? ggml_new_tensor_3d(new_ctx.get(), old_v->type, old_v->ne[0], old_v->ne[1], old_v->ne[2]) : nullptr;
+    if (new_k) {
+        ggml_set_name(new_k, old_k->name);
+    }
+    if (new_v) {
+        ggml_set_name(new_v, old_v->name);
+    }
+
+    std::vector<ggml_tensor *> new_k_stream;
+    std::vector<ggml_tensor *> new_v_stream;
+    new_k_stream.reserve(n_stream);
+    new_v_stream.reserve(n_stream);
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        new_k_stream.push_back(new_k ? ggml_view_2d(new_ctx.get(), new_k, new_k->ne[0], new_k->ne[1], new_k->nb[1], s*new_k->nb[2]) : nullptr);
+        new_v_stream.push_back(new_v ? ggml_view_2d(new_ctx.get(), new_v, new_v->ne[0], new_v->ne[1], new_v->nb[1], s*new_v->nb[2]) : nullptr);
+    }
+
+    ggml_backend_buffer_ptr new_buf;
+    if (ctxs_bufs.no_alloc) {
+        new_buf = llama_memory_bufs::alloc_buf(new_ctx.get(), dst_buft, true, "kv cache");
+    } else {
+        new_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(new_ctx.get(), dst_buft));
+        if (!new_buf) {
+            LLAMA_LOG_WARN("%s: failed to allocate %.2f MiB on %s for layer %u; keeping on %s\n",
+                    __func__,
+                    (double)((old_k ? ggml_nbytes(old_k) : 0) + (old_v ? ggml_nbytes(old_v) : 0)) / (1024.0 * 1024.0),
+                    ggml_backend_buft_name(dst_buft), layer.il,
+                    layer.on_uva_host ? ggml_backend_buft_name(layer.uva_buft) : ggml_backend_buft_name(layer.gpu_buft));
+            return false;
+        }
+
+        auto copy_tensor = [&](ggml_tensor * src, ggml_tensor * dst, bool is_v_trans) {
+            if (!src || !dst) {
+                return;
+            }
+            const size_t total_bytes = ggml_nbytes(src);
+            if (is_v_trans) {
+                if (to_uva_host) {
+                    ggml_backend_tensor_get(src, dst->data, 0, total_bytes);
+                } else {
+                    ggml_backend_tensor_set(dst, src->data, 0, total_bytes);
+                }
+                return;
+            }
+            for (uint32_t s = 0; s < n_stream; ++s) {
+                const uint32_t n_used     = v_cells[s].used_max_p1();
+                const size_t stream_off   = (size_t) s * src->nb[2];
+                const size_t copy_bytes   = (size_t) n_used * src->nb[1];
+                const size_t stream_bytes = (size_t) src->ne[1] * src->nb[1];
+                if (copy_bytes > 0) {
+                    if (to_uva_host) {
+                        ggml_backend_tensor_get(src, (uint8_t *) dst->data + stream_off, stream_off, copy_bytes);
+                    } else {
+                        ggml_backend_tensor_set(dst, (const uint8_t *) src->data + stream_off, stream_off, copy_bytes);
+                    }
+                }
+                if (to_uva_host && copy_bytes < stream_bytes) {
+                    memset((uint8_t *) dst->data + stream_off + copy_bytes, 0, stream_bytes - copy_bytes);
+                }
+            }
+        };
+
+        if (!to_uva_host) {
+            ggml_backend_buffer_clear(new_buf.get(), 0);
+        }
+        copy_tensor(old_k, new_k, false);
+        copy_tensor(old_v, new_v, v_trans);
+    }
+
+    layer.k           = new_k;
+    layer.v           = new_v;
+    layer.k_stream    = std::move(new_k_stream);
+    layer.v_stream    = std::move(new_v_stream);
+    layer.on_uva_host = to_uva_host;
+
+    ctxs_bufs.bufs[(size_t) layer.buf_idx] = std::make_pair(std::move(new_ctx), std::move(new_buf));
+    return true;
+}
+
+int32_t llama_kv_cache::set_kv_uva_host_layers(int32_t target_host_layers) {
+    std::vector<size_t> mig_idxs;
+    mig_idxs.reserve(layers.size());
+    for (size_t i = 0; i < layers.size(); ++i) {
+        if (layers[i].buf_idx >= 0 && layers[i].gpu_buft && layers[i].uva_buft) {
+            mig_idxs.push_back(i);
+        }
+    }
+    if (mig_idxs.empty()) {
+        return 0;
+    }
+
+    const int32_t n_mig = (int32_t) mig_idxs.size();
+    const int32_t want  = std::clamp(target_host_layers, 0, n_mig);
+    const int32_t split = n_mig - want; // [0, split) -> GPU VRAM; [split, n_mig) -> UVA host
+
+    int32_t delta = 0;
+    // Evict GPU -> UVA host first (frees VRAM)
+    for (int32_t p = n_mig - 1; p >= split; --p) {
+        const size_t idx = mig_idxs[(size_t) p];
+        if (!layers[idx].on_uva_host) {
+            if (!migrate_layer_uva(idx, true)) {
+                break;
+            }
+            delta++;
+        }
+    }
+    // Promote UVA host -> GPU VRAM (stops cleanly if VRAM is tight)
+    for (int32_t p = 0; p < split; ++p) {
+        const size_t idx = mig_idxs[(size_t) p];
+        if (layers[idx].on_uva_host) {
+            if (!migrate_layer_uva(idx, false)) {
+                break;
+            }
+            delta--;
+        }
+    }
+    return delta;
 }
 
 llama_memory_context_ptr llama_kv_cache::init_batch(

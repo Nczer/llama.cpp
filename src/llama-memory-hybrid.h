@@ -72,6 +72,9 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
+    kv_uva_info get_kv_uva_info() const override;
+    int32_t     set_kv_uva_host_layers(int32_t target_host_layers) override;
+
     // state write/load
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;

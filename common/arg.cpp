@@ -2417,13 +2417,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_OFFLOAD"));
     add_opt(common_arg(
-        {"--kv-host-qsa"}, "N",
-        string_format("pinned UVA host KV cache streaming mode for CUDA (0 = off / GPU VRAM, 1 = QSA layers only, 2 = all non-indexer KV caches; default: %d)", params.kv_host_qsa),
-        [](common_params & params, int value) {
-            if (value < 0 || value > 2) {
-                throw std::invalid_argument("kv-host-qsa must be 0, 1, or 2");
+        {"--kv-host-qsa"}, "N|auto",
+        string_format("pinned UVA host KV cache streaming mode for CUDA (0/off = GPU VRAM, 1/qsa = QSA layers on UVA host, 2/all = all non-indexer KV on UVA host, 3/auto = dynamic per-layer elastic VRAM<->UVA host migration; default: %d)", params.kv_host_qsa),
+        [](common_params & params, const std::string & value) {
+            if (value == "auto" || value == "3") {
+                params.kv_host_qsa = 3;
+            } else if (value == "off" || value == "0") {
+                params.kv_host_qsa = 0;
+            } else if (value == "qsa" || value == "1") {
+                params.kv_host_qsa = 1;
+            } else if (value == "all" || value == "2") {
+                params.kv_host_qsa = 2;
+            } else {
+                throw std::invalid_argument("kv-host-qsa must be 0/off, 1/qsa, 2/all, or 3/auto");
             }
-            params.kv_host_qsa = value;
         }
     ).set_env("LLAMA_KV_HOST_QSA"));
     add_opt(common_arg(

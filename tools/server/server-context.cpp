@@ -2257,8 +2257,9 @@ private:
         }
 
         // Run post-load rebalance AFTER common_speculative_init() so h_nextn_dev and all draft buffers
-        // are already allocated before expanding the auto-sized MoE cache up to the 320 MiB VMM floor.
-        if (params_base.moe_cache_auto && startup_extra_reserve_mib > 0 && ctx_tgt != nullptr) {
+        // are already allocated before expanding the auto-sized MoE cache up to the 320 MiB VMM floor
+        // (and applying initial --kv-host-qsa auto placement if VRAM is constrained at startup).
+        if (params_base.moe_cache_auto && (startup_extra_reserve_mib > 0 || params_base.kv_host_qsa == 3) && ctx_tgt != nullptr) {
             llama_moe_cache_vram_status st = {};
             if (llama_moe_cache_vram_resize(ctx_tgt, user_vram_reserve_mib, -1, &st) == 0) {
                 SRV_INF("[moe-cache-auto] post-load rebalance after draft/mmproj -> %llu MiB cache, %llu MiB free VRAM (target reserve = %lld MiB)\n",

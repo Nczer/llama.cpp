@@ -5576,13 +5576,94 @@ int32_t llama_context::moe_cache_vram_resize(int64_t reserve_mib, int32_t device
         return -1;
     }
     synchronize();
+
+    int32_t kv_moved = 0;
+
+    // Auto elastic per-layer QSA KV migration (--kv-host-qsa auto / 3):
+    // Keep QSA KV layers in GPU VRAM when the MoE cache is comfortably above the Zipf knee (~50% of
+    // host experts), and smoothly spill layers to CUDA_UVA_Host (272 MiB granularity on Qwen4-35B)
+    // when elastic VRAM reserve or external GPU demand would push the MoE cache below the knee.
+    if (memory && cparams.kv_host_qsa == 3 && device_idx < 0) {
+        const auto kv = memory->get_kv_uva_info();
+        const size_t host_cap = moe_cache->total_host_bytes();
+        llama_moe_cache_vram_status cur_st = {};
+        if (kv.n_layers_migratable > 0 && kv.bytes_per_layer > 0 && host_cap > 0 && moe_cache->get_vram_status(&cur_st)) {
+            const int64_t eff_reserve_mib   = reserve_mib < 0 ? 0 : reserve_mib;
+            const size_t  runtime_floor_b   = 320ULL * 1024ULL * 1024ULL;
+            const size_t  eff_reserve_bytes = std::max<size_t>(runtime_floor_b, (size_t) eff_reserve_mib * 1024ULL * 1024ULL);
+
+            const int64_t avail_signed = (int64_t) cur_st.expert_cache_bytes
+                                       + (int64_t) kv.vram_bytes
+                                       + (int64_t) cur_st.vram_free_bytes
+                                       - (int64_t) eff_reserve_bytes;
+            const int64_t budget = avail_signed > 0 ? avail_signed : 0;
+
+            const int32_t n_mig = kv.n_layers_migratable;
+            const int32_t cur_k = kv.n_layers_host;
+
+            auto moe_if_host = [&](int32_t k) -> int64_t {
+                const int64_t vram_kv_k = (int64_t) (n_mig - k) * (int64_t) kv.bytes_per_layer;
+                const int64_t rem       = budget - vram_kv_k;
+                return rem <= 0 ? 0 : std::min<int64_t>(rem, (int64_t) host_cap);
+            };
+
+            // 4% hysteresis deadband around 50% host-expert residency (48% evict / 50% target / 52% promote)
+            const int64_t evict_trigger  = (int64_t) ((double) host_cap * 0.48);
+            const int64_t evict_target   = (int64_t) ((double) host_cap * 0.50);
+            const int64_t promote_target = (int64_t) ((double) host_cap * 0.52);
+
+            int32_t target_k = cur_k;
+            if (cur_k < n_mig && moe_if_host(cur_k) < evict_trigger) {
+                while (target_k < n_mig && moe_if_host(target_k) < evict_target) {
+                    target_k++;
+                }
+            } else if (cur_k > 0 && moe_if_host(cur_k - 1) >= promote_target) {
+                while (target_k > 0 && moe_if_host(target_k - 1) >= promote_target) {
+                    target_k--;
+                }
+            }
+
+            if (target_k > cur_k) {
+                // Evict GPU -> UVA host FIRST so moe_cache->resize_vram immediately sees the freed VRAM.
+                const int64_t t0_us = ggml_time_us();
+                kv_moved = memory->set_kv_uva_host_layers(target_k);
+                const double dt_ms = (ggml_time_us() - t0_us) / 1000.0;
+                if (kv_moved != 0) {
+                    const auto kv_after = memory->get_kv_uva_info();
+                    LLAMA_LOG_INFO("%s: [kv-host-qsa auto] migrated %d QSA layer(s) GPU -> UVA_Host (%d/%d on host, %.1f ms)\n",
+                            __func__, kv_moved, kv_after.n_layers_host, kv_after.n_layers_migratable, dt_ms);
+                }
+            } else if (target_k < cur_k) {
+                // Promote UVA host -> GPU: shrink moe_cache first if free VRAM is not yet enough for the promoted layers.
+                const size_t need_bytes = (size_t) (cur_k - target_k) * kv.bytes_per_layer;
+                if (cur_st.vram_free_bytes < need_bytes + eff_reserve_bytes) {
+                    const int64_t need_mib = (int64_t) ((need_bytes + 1048575ULL) / 1048576ULL);
+                    moe_cache->resize_vram(eff_reserve_mib + need_mib + 256, device_idx, nullptr);
+                }
+                const int64_t t0_us = ggml_time_us();
+                kv_moved = memory->set_kv_uva_host_layers(target_k);
+                const double dt_ms = (ggml_time_us() - t0_us) / 1000.0;
+                if (kv_moved != 0) {
+                    const auto kv_after = memory->get_kv_uva_info();
+                    LLAMA_LOG_INFO("%s: [kv-host-qsa auto] migrated %d QSA layer(s) UVA_Host -> GPU (%d/%d on host, %.1f ms)\n",
+                            __func__, -kv_moved, kv_after.n_layers_host, kv_after.n_layers_migratable, dt_ms);
+                }
+            }
+        }
+    }
+
     const int32_t rc = moe_cache->resize_vram(reserve_mib, device_idx, out_status);
-    if (rc == 0) {
-        // resizing the arena rebuilds every cache tensor in a new ggml_context (see
-        // llama_moe_cache::rebuild_device) - any graph result built before the resize now holds
-        // dangling tensors, and graph_compute() would happily reuse them (llm_graph_result::can_reuse
-        // does not know about the arena). same invalidation as graph_reserve() does when it resets the
-        // scheduler: drop the cached graphs first, so the next decode rebuilds them from the new arena
+    if (out_status && memory) {
+        const auto kv = memory->get_kv_uva_info();
+        out_status->kv_host_layers  = kv.n_layers_host;
+        out_status->kv_total_layers = kv.n_layers_total;
+        out_status->kv_host_bytes   = kv.host_bytes;
+        out_status->kv_vram_bytes   = kv.vram_bytes;
+    }
+    if (rc == 0 || kv_moved != 0) {
+        // resizing the arena or migrating KV tensors rebuilds tensors in new ggml_contexts -
+        // any graph result built before now holds dangling tensors, and graph_compute() would
+        // happily reuse them. drop the cached graphs first so the next decode rebuilds them cleanly
         for (auto & res : gf_res_prev) {
             res->reset();
         }
@@ -5598,10 +5679,23 @@ int32_t llama_context::moe_cache_vram_resize(int64_t reserve_mib, int32_t device
 }
 
 bool llama_context::moe_cache_vram_get_status(llama_moe_cache_vram_status * out_status) const {
-    if (!moe_cache) {
+    if (!out_status) {
         return false;
     }
-    return moe_cache->get_vram_status(out_status);
+    bool ok = false;
+    if (moe_cache) {
+        ok = moe_cache->get_vram_status(out_status);
+    } else {
+        *out_status = {};
+    }
+    if (memory) {
+        const auto kv = memory->get_kv_uva_info();
+        out_status->kv_host_layers  = kv.n_layers_host;
+        out_status->kv_total_layers = kv.n_layers_total;
+        out_status->kv_host_bytes   = kv.host_bytes;
+        out_status->kv_vram_bytes   = kv.vram_bytes;
+    }
+    return ok;
 }
 
 bool llama_context::moe_cache_sample_map(uint32_t max_cells, llama_moe_cache_expert_map * out_map) const {

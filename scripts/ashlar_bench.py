@@ -39,7 +39,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_BIN = REPO_ROOT / "build" / "bin" / "llama-server"
+DEFAULT_BIN = REPO_ROOT / "build" / "bin" / "llama"
 
 # ---------------------------------------------------------------------------
 # Deterministic prompt suite covering cold/warm decode, structured/n-gram,
@@ -424,7 +424,8 @@ def run_single_benchmark(
         base_url = args.url.rstrip("/")
     else:
         base_url = f"http://127.0.0.1:{args.port}"
-        server_cmd = [str(args.bin), "--host", "127.0.0.1", "--port", str(args.port), "-lv", "4"] + base_flags
+        cmd_prefix = [str(args.bin), "serve"] if args.bin.name == "llama" else [str(args.bin)]
+        server_cmd = cmd_prefix + ["--host", "127.0.0.1", "--port", str(args.port), "-lv", "4"] + base_flags
         env = os.environ.copy()
         env.update(extra_env)
 
@@ -435,7 +436,7 @@ def run_single_benchmark(
         else:
             log_path.parent.mkdir(parents=True, exist_ok=True)
 
-        print(f"\nStarting llama-server ({label}) on {base_url} ...", flush=True)
+        print(f"\nStarting {' '.join(cmd_prefix)} ({label}) on {base_url} ...", flush=True)
         lf = open(log_path, "wb")
         proc = subprocess.Popen(server_cmd, stdout=lf, stderr=subprocess.STDOUT, env=env)
         try:
@@ -663,7 +664,7 @@ def main() -> int:
         argv = argv[:idx]
 
     ap = argparse.ArgumentParser(description="Benchmark & calibrate llama-server speed, MTP acceptance, and greedy parity.")
-    ap.add_argument("--bin", type=Path, default=DEFAULT_BIN, help=f"Path to llama-server binary (default: {DEFAULT_BIN})")
+    ap.add_argument("--bin", type=Path, default=DEFAULT_BIN, help=f"Path to llama or llama-server binary (default: {DEFAULT_BIN})")
     ap.add_argument("--config", type=Path, help="Path to llama-server models config.ini")
     ap.add_argument("--preset", type=str, help="Preset section name inside --config (e.g. Qwen4-35B-A3B-Q4_K_XL)")
     ap.add_argument("--model", "-m", type=str, help="Model path (standalone mode) or model alias (with --url)")
@@ -703,7 +704,7 @@ def main() -> int:
         label = args.label or f"live:{model_alias}"
     else:
         if not args.bin.exists():
-            ap.error(f"llama-server binary not found: {args.bin}")
+            ap.error(f"server binary not found: {args.bin}")
         if not args.force:
             gpu_procs = check_gpu_idle()
             if gpu_procs:

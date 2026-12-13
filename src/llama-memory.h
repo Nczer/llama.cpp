@@ -150,6 +150,19 @@ struct llama_memory_i {
 
     virtual std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const = 0;
 
+    // Dynamic per-layer CUDA UVA host KV migration status & control
+    struct kv_uva_info {
+        int32_t n_layers_total      = 0; // total attention KV layers
+        int32_t n_layers_host       = 0; // layers currently on CUDA_UVA_Host
+        int32_t n_layers_migratable = 0; // layers eligible for runtime migration (kv_host_qsa == auto)
+        size_t  bytes_per_layer     = 0; // K + V bytes of one migratable layer
+        size_t  host_bytes          = 0; // bytes currently on CUDA_UVA_Host
+        size_t  vram_bytes          = 0; // bytes currently on GPU VRAM
+    };
+
+    virtual kv_uva_info get_kv_uva_info() const { return {}; }
+    virtual int32_t     set_kv_uva_host_layers(int32_t /*target_host_layers*/) { return 0; }
+
     //
     // state write/read
     //

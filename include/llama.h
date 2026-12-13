@@ -417,7 +417,7 @@ extern "C" {
         bool     prefill_borrow;              // enable server-coordinated MoE cache borrowing for long prompts
         uint32_t prefill_borrow_decode_ubatch; // startup/decode graph ubatch cap (0 = n_ubatch, or min(n_ubatch, 512) when prefill_borrow is on)
         uint32_t mtp_n_swa;                   // sliding window size for built-in MTP KV cache (0 = full target ctx)
-        int32_t  kv_host_qsa;                 // pinned UVA host KV cache mode: 0 = off (GPU VRAM), 1 = QSA layers only, 2 = all non-indexer KV caches
+        int32_t  kv_host_qsa;                 // pinned UVA host KV cache mode: 0 = off (GPU VRAM), 1 = QSA layers only, 2 = all non-indexer KV caches, 3 = auto elastic per-layer migration
 
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted
@@ -1268,6 +1268,10 @@ extern "C" {
         uint64_t cache_cpu;
         int32_t  n_devices;
         struct llama_moe_cache_vram_device_info devices[16];
+        int32_t  kv_host_layers;
+        int32_t  kv_total_layers;
+        size_t   kv_host_bytes;
+        size_t   kv_vram_bytes;
     };
 
     // Resize the MoE expert cache to leave at least reserve_mib MiB free on device_idx (-1 = all cache devices).

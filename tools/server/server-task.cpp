@@ -1791,6 +1791,10 @@ json server_task_result_vram::to_json() {
         {"borrow_reserve_mib",    borrow_reserve_mib},
         {"mmproj_on_demand",      mmproj_on_demand},
         {"mmproj_loaded",         mmproj_loaded},
+        {"kv_host_layers",        status.kv_host_layers},
+        {"kv_total_layers",       status.kv_total_layers},
+        {"kv_host_mib",           (int64_t) (status.kv_host_bytes / (1024ULL * 1024ULL))},
+        {"kv_vram_mib",           (int64_t) (status.kv_vram_bytes / (1024ULL * 1024ULL))},
         {"per_device",            per_device},
     };
     if (target_device >= 0) {
