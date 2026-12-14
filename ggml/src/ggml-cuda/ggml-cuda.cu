@@ -2,6 +2,28 @@
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+static void ggml_cuda_madvise_dontfork(void * ptr, size_t size) {
+    if (ptr == nullptr || size == 0) {
+        return;
+    }
+    const long ps = sysconf(_SC_PAGESIZE);
+    if (ps <= 0) {
+        return;
+    }
+    const uintptr_t page_mask = (uintptr_t) ps - 1;
+    const uintptr_t start = (uintptr_t) ptr & ~page_mask;
+    const uintptr_t end   = ((uintptr_t) ptr + size + page_mask) & ~page_mask;
+    if (end > start) {
+        (void) madvise((void *) start, (size_t) (end - start), MADV_DONTFORK);
+    }
+}
+#else
+static void ggml_cuda_madvise_dontfork(void *, size_t) {}
+#endif
+
 #include "ggml-cuda/allreduce.cuh"
 #include "ggml-cuda/common.cuh"
 #include "ggml-cuda/graph.cuh"
@@ -2150,6 +2172,8 @@ static ggml_backend_buffer_t ggml_backend_cuda_host_buffer_type_alloc_buffer(ggm
         return ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
     }
 
+    ggml_cuda_madvise_dontfork(ptr, size);
+
     ggml_backend_buffer_t buffer = ggml_backend_cpu_buffer_from_ptr(ptr, size);
     buffer->buft = buft;
     buffer->iface.free_buffer = ggml_backend_cuda_host_buffer_free_buffer;
@@ -2224,6 +2248,8 @@ static ggml_backend_buffer_t ggml_backend_cuda_uva_host_buffer_type_alloc_buffer
                 __func__, size / (1024.0 * 1024.0), cudaGetErrorString(err));
         return nullptr;
     }
+
+    ggml_cuda_madvise_dontfork(ptr, size);
 
     ggml_backend_buffer_t buffer = ggml_backend_cpu_buffer_from_ptr(ptr, size);
     buffer->buft = buft;
@@ -4499,6 +4525,9 @@ bool ggml_backend_cuda_register_host_buffer(void * buffer, size_t size) {
                            size / 1024.0 / 1024.0, cudaGetErrorString(err));
         return false;
     }
+    // DMA-pinned memory cannot be COW-shared across fork(); without MADV_DONTFORK,
+    // any fork() (e.g. ggml_print_backtrace) eagerly duplicates all pinned RAM and OOMs.
+    ggml_cuda_madvise_dontfork(buffer, size);
     return true;
 #else
     GGML_UNUSED(buffer);

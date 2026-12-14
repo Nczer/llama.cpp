@@ -3456,6 +3456,13 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
             runs.push_back({idxs[i0], idxs[i1 - 1] + 1});
             i0 = i1;
         }
+        uint32_t max_cell = 0;
+        for (const auto & run : runs) {
+            max_cell = std::max(max_cell, run.to);
+        }
+        if (max_cell > 0) {
+            ensure_vmm_cells(max_cell);
+        }
     }
 
     uint32_t v_trans;
@@ -3662,6 +3669,18 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
     const uint32_t cell_count = sinfo.size();
 
     const bool is_contiguous = sinfo.is_contiguous();
+
+    if (has_vmm) {
+        uint32_t max_cell = is_contiguous ? sinfo.head() + cell_count : 0;
+        if (!is_contiguous) {
+            for (uint32_t i = 0; i < cell_count; ++i) {
+                max_cell = std::max(max_cell, sinfo.idxs[0][i] + 1);
+            }
+        }
+        if (max_cell > 0) {
+            ensure_vmm_cells(max_cell);
+        }
+    }
 
     for (const auto & layer : layers) {
         const uint32_t il = layer.il;
