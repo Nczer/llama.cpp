@@ -1978,6 +1978,7 @@ private:
 
         try {
             decision.init(model_tgt);
+            decision.n_spans_max = llama_n_spans_max(ctx_tgt);
         } catch (const std::exception & e) {
             SRV_ERR("failed to init decision model: %s\n", e.what());
             return false;
@@ -3057,7 +3058,7 @@ private:
         // if context shifting is disabled, make sure that we don't run out of context
         if (!params_base.ctx_shift && slot.prompt.n_tokens() + 1 >= slot.n_ctx) {
             slot.truncated      = true;
-            slot.stop           = STOP_TYPE_LIMIT;
+            slot.stop           = STOP_TYPE_LIMIT_CONTEXT;
             slot.has_next_token = false;
 
             SLT_DBG(slot, "stopped due to running out of context capacity, prompt.n_tokens() = %d, task.n_tokens = %d, n_gen = %d, n_ctx = %d\n",
@@ -3066,11 +3067,13 @@ private:
 
         // check the limits
         if (slot.stats.n_gen > 0 && slot.has_next_token && !slot.has_budget()) {
-            slot.stop           = STOP_TYPE_LIMIT;
+            slot.stop           = STOP_TYPE_LIMIT_TOKEN;
             slot.has_next_token = false;
 
             SLT_DBG(slot, "stopped by limit, n_gen = %d, n_predict = %d\n", (int) slot.stats.n_gen, slot.task->params.n_predict);
         }
+
+        const bool hit_token_or_context_limit = slot.stop == STOP_TYPE_LIMIT_TOKEN || slot.stop == STOP_TYPE_LIMIT_CONTEXT;
 
         if (slot.has_new_line) {
             // require that each new line has a whitespace prefix (i.e. indentation) of at least slot.params.n_indent
@@ -3087,13 +3090,15 @@ private:
                     }
 
                     if (pos < slot.generated.text.size() && n_indent < slot.task->params.n_indent) {
-                        slot.stop           = STOP_TYPE_LIMIT;
+                        // Still trim the line if the token or context limit stopped generation.
+                        if (!hit_token_or_context_limit) {
+                            slot.stop = STOP_TYPE_LIMIT_INDENTATION;
+                            SLT_DBG(slot, "stopped by indentation limit, n_gen = %d, n_indent = %d\n", (int) slot.stats.n_gen, n_indent);
+                        }
                         slot.has_next_token = false;
 
                         // cut the last line
                         slot.generated.truncate(pos);
-
-                        SLT_DBG(slot, "stopped by indentation limit, n_gen = %d, n_indent = %d\n", (int) slot.stats.n_gen, n_indent);
                     }
                 }
 
@@ -3113,8 +3118,8 @@ private:
             slot.has_new_line = true;
 
             // if we have seen a new line, we stop after a certain time limit, but only upon another new line
-            if (slot.task->params.t_max_predict_ms > 0 && slot.stats.t_gen_ms() > slot.task->params.t_max_predict_ms) {
-                slot.stop           = STOP_TYPE_LIMIT;
+            if (slot.stop == STOP_TYPE_NONE && slot.task->params.t_max_predict_ms > 0 && slot.stats.t_gen_ms() > slot.task->params.t_max_predict_ms) {
+                slot.stop           = STOP_TYPE_LIMIT_TIME;
                 slot.has_next_token = false;
 
                 SLT_DBG(slot, "stopped by time limit, n_gen = %d, t_max_predict_ms = %d ms\n", (int) slot.stats.n_gen, (int) slot.task->params.t_max_predict_ms);
@@ -3339,10 +3344,19 @@ private:
             rec.id               = slot.task->id;
             rec.time_s           = (int64_t) std::time(nullptr);
             switch (slot.stop) {
-                case STOP_TYPE_EOS:   rec.finish = "stop";   break;
-                case STOP_TYPE_WORD:  rec.finish = "stop";   break;
-                case STOP_TYPE_LIMIT: rec.finish = "length"; break;
-                default:              rec.finish = "cancel"; break;
+                case STOP_TYPE_EOS:
+                case STOP_TYPE_WORD:
+                    rec.finish = "stop";
+                    break;
+                case STOP_TYPE_LIMIT_TOKEN:
+                case STOP_TYPE_LIMIT_CONTEXT:
+                case STOP_TYPE_LIMIT_INDENTATION:
+                case STOP_TYPE_LIMIT_TIME:
+                    rec.finish = "length";
+                    break;
+                default:
+                    rec.finish = "cancel";
+                    break;
             }
             rec.prompt_tokens    = (uint64_t) slot.task->n_tokens();
             rec.reused           = slot.stats.n_prompt_cached;
@@ -7112,10 +7126,13 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
         if (built_from_vision_cache) {
             // already built into inputs[0] without reloading mmproj
-        } else if (ctx_server.mctx != nullptr && chat_session.has_template()) {
-            // chat path, only the media markers from the chat template are replaced by files
-            server_tokens toks = process_mtmd_chat_prompt(ctx_server.mctx, chat_session, files, ctx_server.init_opt);
-            if (!files.empty()) {
+        } else if (res_type != TASK_RESPONSE_TYPE_NONE && !files.empty() && ctx_server.mctx == nullptr) {
+            res->error(format_error_response("failed to load multimodal projector for image/media input", ERROR_TYPE_SERVER));
+            return res;
+        } else if (chat_session.has_template()) {
+            // OAI compatible chat path, the session holds the rendered prompt split into template and user input parts
+            server_tokens toks = tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, chat_session, files, params.chat_input_special, ctx_server.init_opt);
+            if (ctx_server.mctx != nullptr && !files.empty()) {
                 ctx_server.vision_cache.record_chat_layouts(ctx_server.vocab, chat_session, files, toks);
             }
             inputs.push_back(std::move(toks));
@@ -7126,9 +7143,6 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                 ctx_server.vision_cache.record_raw_layouts(ctx_server.vocab, prompt.get<std::string>(), get_media_marker(), files, toks);
             }
             inputs.push_back(std::move(toks));
-        } else if (res_type != TASK_RESPONSE_TYPE_NONE && !files.empty()) {
-            res->error(format_error_response("failed to load multimodal projector for image/media input", ERROR_TYPE_SERVER));
-            return res;
         } else {
             // Everything else, including multimodal completions.
             inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true, ctx_server.init_opt);
@@ -9422,16 +9436,13 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
     }
 
     common_chat_session session;
-    json body_parsed = oaicompat_chat_params_parse(
+    oaicompat_chat_params_parse(
             ctx_server.vocab,
             body,
             meta->chat_params,
             files,
             session);
-    json prompt = body_parsed.at("prompt");
-    // SRV_DBG("prompt = %s\n", prompt.dump().c_str());
 
-    // TODO @ngxson : refactor this code block, move this to server-common and reuse it in other places
     std::optional<server_context_impl::mmproj_flight_guard> mm_guard;
     if (params.mmproj_on_demand && !files.empty()) {
         mm_guard.emplace(ctx_server.mmproj_in_flight, ctx_server.t_mmproj_last_used_us);
@@ -9441,12 +9452,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
         mm_rd.post_task(std::move(mm_task), true);
         mm_rd.next(req.should_stop);
     }
-    size_t n_tokens;
-    if (ctx_server.mctx != nullptr) {
-        n_tokens = process_mtmd_chat_prompt(ctx_server.mctx, session, files, ctx_server.init_opt, true).size();
-    } else {
-        n_tokens = tokenize_mixed(ctx_server.vocab, prompt, true, true).size();
-    }
+    size_t n_tokens = tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, session, files, params.chat_input_special, ctx_server.init_opt, /* is_placeholder */ true).size();
 
     json response = {{"input_tokens", static_cast<int64_t>(n_tokens)}};
     if (is_oai) {
