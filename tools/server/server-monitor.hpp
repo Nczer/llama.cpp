@@ -689,6 +689,7 @@ td, th, .num, .mono { font-family: var(--lm-mono); font-variant-numeric: tabular
 }
 .hdr-btn:hover:not(:disabled) { border-color: var(--fg-3); color: var(--fg); background: var(--surface-2); }
 .hdr-btn:disabled { opacity: .45; cursor: not-allowed; }
+.hdr-btn .btn-ico { display: none; }
 .hdr-btn.accent { border-color: var(--accent-line); color: var(--accent); background: transparent; }
 .hdr-btn.accent:hover:not(:disabled) { background: var(--accent-tint); }
 .hdr-state {
@@ -712,6 +713,17 @@ td, th, .num, .mono { font-family: var(--lm-mono); font-variant-numeric: tabular
 }
 .hdr-state[data-s="error"], .hdr-state[data-s="offline"] { color: var(--err); }
 .hdr-state[data-s="error"] .hdr-dot, .hdr-state[data-s="offline"] .hdr-dot { background: var(--err); }
+/* coarse state letter, shown instead of the text on phones */
+.hdr-short { display: none; }
+.hdr-state[data-s="idle"]       .hdr-short::after { content: "I"; }
+.hdr-state[data-s="generating"] .hdr-short::after { content: "R"; }
+.hdr-state[data-s="reading"]    .hdr-short::after { content: "R"; }
+.hdr-state[data-s="queued"]     .hdr-short::after { content: "Q"; }
+.hdr-state[data-s="loading"]    .hdr-short::after { content: "L"; }
+.hdr-state[data-s="sleeping"]   .hdr-short::after { content: "S"; }
+.hdr-state[data-s="unloaded"]   .hdr-short::after { content: "U"; }
+.hdr-state[data-s="error"]      .hdr-short::after { content: "E"; }
+.hdr-state[data-s="offline"]    .hdr-short::after { content: "O"; }
 .hdr-state[data-s="idle"] .hdr-dot { background: var(--ok); }
 .sse-tag {
   font: 500 10.5px/1 var(--lm-mono); padding: 2px 6px; border-radius: 4px;
@@ -765,6 +777,10 @@ main {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
   font: 400 12px/1 var(--lm-mono); color: var(--fg-3);
 }
+/* the status tag owns a row; the controls then wrap as one group.
+   the parenthesised split moves to a second line as one unit, never breaking mid-value */
+#elastic-tag { flex: 1 1 100%; }
+.tag-split { white-space: nowrap; }
 .vram-inline input, .vram-inline select {
   height: 26px; padding: 0 7px; border-radius: 5px;
   border: 1px solid var(--line); background: var(--surface); color: var(--fg);
@@ -1142,14 +1158,18 @@ main {
 }
 @media (max-width: 680px) {
   :root { --gut: 16px; }
-  /* fixed-height sticky row clips the long loading-state text on phones; let it wrap */
-  .top { gap: 10px; height: auto; min-height: var(--head); flex-wrap: wrap; row-gap: 6px; padding: 8px var(--gut); }
-  .hdr-state { flex: 0 1 auto; min-width: 0; }
-  #hdr-state-txt { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  /* phone header stays one stable row: the state collapses to dot + one letter and the
+     dev-facing transport badge gives way; row 1 then fits in every state */
+  .top { gap: 10px; }
+  #hdr-state-txt { display: none; }
+  .hdr-short { display: inline; font: 500 12.5px/1 var(--lm-mono); color: inherit; }
+  .hdr-btn .btn-txt { display: none; }
+  .hdr-btn .btn-ico { display: inline; }
+  #sse-tag { display: none; }
   .hero { grid-template-columns: minmax(0, 1fr); }
   .scard-secs { grid-template-columns: minmax(0, 1fr); gap: 14px; }
   .model-spec { display: none; }
-  .model-name { max-width: 44vw; }
+  .model-name { max-width: 34vw; } /* icon buttons + dot/letter state eat row width; keeps a stable single row */
   .exp-foot { flex-wrap: wrap; white-space: normal; }
   .hk { flex-wrap: wrap; }
   #exp-sub { white-space: normal; }
@@ -1203,11 +1223,12 @@ main {
     <span class="model-spec" id="hdr-spec"></span>
   </div>
   <span class="grow"></span>
-  <button type="button" class="hdr-btn accent" id="btn-sleep" hidden title="Discard model from VRAM while keeping KV in RAM">Sleep</button>
+  <button type="button" class="hdr-btn accent" id="btn-sleep" hidden title="Discard model from VRAM while keeping KV in RAM"><span class="btn-txt">Sleep</span><span class="btn-ico" aria-hidden="true">&#x263E;</span></button>
   <button type="button" class="hdr-btn" id="btn-theme" title="Toggle light/dark theme">&#x25D0;</button>
   <span class="hdr-state" id="hdr-state" data-s="idle">
     <span class="hdr-dot"></span>
     <span id="hdr-state-txt">Connecting</span>
+    <span class="hdr-short" aria-hidden="true"></span>
   </span>
   <span class="sse-tag" id="sse-tag" title="State telemetry transport">POLL</span>
 </header>
@@ -1527,6 +1548,19 @@ function renderExperts(d) {
     foot.innerHTML = d.status === 'sleeping'
       ? `<span>Model evicted from VRAM · ${fmt((d.sleep && d.sleep.kv_states_saved) || 0)} KV states saved (${fmt((d.sleep && d.sleep.kv_cache_mib) || 0, 1)} MiB)</span>`
       : '<span>No model loaded</span>';
+    const cls = Array(240).fill('off');
+    paintHexMap(cls, cls.map(() => ''));
+    return;
+  }
+
+  // loading: gpu bytes are buffers, not placed experts — no residency claims yet
+  if (d && (d.status === 'loading' || (d.live && d.live.state === 'loading'))) {
+    $('exp-title').textContent = vram.active ? 'Experts' : 'Residency';
+    $('exp-sub').textContent = 'Loading…';
+    $('exp-sub').title = '';
+    leg.innerHTML = '';
+    foot.innerHTML = '<span>Model loading…</span>';
+    mapEl.title = '';
     const cls = Array(240).fill('off');
     paintHexMap(cls, cls.map(() => ''));
     return;
@@ -1985,7 +2019,8 @@ function applyStatus(d) {
   const state = live.queued > 0 && rawState === 'idle' ? 'queued' : rawState;
 
   // Header
-  $('hdr-model').textContent = model.name || (d.status === 'unloaded' ? 'Unloaded' : 'llama.cpp');
+  const mLabel = model.name ? (modelAliases[model.name] || model.name) : '';
+  $('hdr-model').textContent = mLabel || (d.status === 'unloaded' ? 'Unloaded' : 'llama.cpp');
   const mSpecs = [];
   if (model.n_ctx) mSpecs.push(`${ctxfmt(model.n_ctx)} ctx`);
   if (model.n_ubatch) mSpecs.push(`ub ${model.n_ubatch}`);
@@ -2019,7 +2054,8 @@ function applyStatus(d) {
     sBtn.hidden = false;
     if (!sleepBusy) {
       sBtn.disabled = isLoading || state === 'generating' || state === 'reading';
-      sBtn.textContent = isSleeping ? 'Wake' : 'Sleep';
+      sBtn.querySelector('.btn-txt').textContent = isSleeping ? 'Wake' : 'Sleep';
+      sBtn.querySelector('.btn-ico').textContent = isSleeping ? '\u2600' : '\u263E';
       sBtn.className = 'hdr-btn' + (isSleeping ? ' accent' : '');
       sBtn.title = isSleeping
         ? `Reload model and keep ${fmt(sleep.kv_states_saved || 0)} RAM KV state(s)`
@@ -2101,8 +2137,8 @@ function applyStatus(d) {
     const resParts = [`user ${fmt(resUser)}`];
     if (resHold) resParts.push(`mmproj ${fmt(resHold)}`);
     if (resBorr) resParts.push(`borrow ${fmt(resBorr)}`);
-    $('elastic-tag').textContent = (resUser || resHold || resBorr)
-      ? `Reserve ${fmt(resTotal)} MiB (${resParts.join(' + ')})`
+    $('elastic-tag').innerHTML = (resUser || resHold || resBorr)
+      ? `Reserve ${fmt(resTotal)} MiB <span class="tag-split">(${resParts.join(' + ')})</span>`
       : `Reserve ${fmt(resTotal)} MiB`;
     $('elastic-tag').title = `Effective reserve ${fmt(resTotal)} MiB = ${resParts.join(' + ')}.`
       + (resHold ? ' Full cache cannot clear an active mmproj hold; it is released when mmproj unloads.' : '');
@@ -2182,6 +2218,18 @@ function applyStatus(d) {
   // Tab 2: Hardware
   renderHardware(d);
 }
+
+// ---------- Model display aliases (router /v1/models: id -> first ini alias) ----------
+const modelAliases = {};
+(async () => {
+  try {
+    const r = await fetch('/v1/models', { cache: 'no-store' });
+    const j = await r.json();
+    for (const m of (j.data || [])) {
+      if (m.id && Array.isArray(m.aliases) && m.aliases.length > 0) modelAliases[m.id] = m.aliases[0];
+    }
+  } catch (e) { /* header falls back to the full model name */ }
+})();
 
 // ---------- Single-Publisher SSE State Stream (/api/state/stream) with /v1/status fallback ----------
 let sseConnected = false;
