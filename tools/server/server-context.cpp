@@ -4693,6 +4693,9 @@ private:
                             {"active",                vram_ok},
                             {"elastic",               params_base.vram_elastic},
                             {"reserve_mib",           vram_st.reserve_mib},
+                            {"user_reserve_mib",      active_vram_reserve_mib.load(std::memory_order_acquire)},
+                            {"borrow_mib",            borrow_vram_reserve_mib.load(std::memory_order_acquire)},
+                            {"mmproj_hold_mib",       mmproj_vram_held_mib.load(std::memory_order_acquire)},
                             {"expert_slots",          vram_st.expert_slots},
                             {"expert_slots_full",     vram_st.expert_slots_full},
                             {"expert_cache_mib",      (int64_t) (vram_st.expert_cache_bytes      / (1024ULL * 1024ULL))},
@@ -4708,6 +4711,7 @@ private:
                             {"on_demand",      params_base.mmproj_on_demand},
                             {"loaded",         mctx != nullptr},
                             {"on_gpu",         mmproj_loaded_on_gpu},
+                            {"vram_held_mib",  mmproj_vram_held_mib.load(std::memory_order_acquire)},
                             {"idle_timeout_s", params_base.mmproj_idle_timeout},
                         }},
                         {"tps", {

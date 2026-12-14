@@ -1142,18 +1142,26 @@ main {
 }
 @media (max-width: 680px) {
   :root { --gut: 16px; }
-  .top { gap: 10px; }
+  /* fixed-height sticky row clips the long loading-state text on phones; let it wrap */
+  .top { gap: 10px; height: auto; min-height: var(--head); flex-wrap: wrap; row-gap: 6px; padding: 8px var(--gut); }
+  .hdr-state { flex: 0 1 auto; min-width: 0; }
+  #hdr-state-txt { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   .hero { grid-template-columns: minmax(0, 1fr); }
   .scard-secs { grid-template-columns: minmax(0, 1fr); gap: 14px; }
   .model-spec { display: none; }
   .model-name { max-width: 44vw; }
   .exp-foot { flex-wrap: wrap; white-space: normal; }
+  .hk { flex-wrap: wrap; }
+  #exp-sub { white-space: normal; }
   .kv-blk .sec-hd > span { white-space: nowrap; }
   /* Tabs: let the list scroll instead of pushing the mmproj chip off-screen */
+  .tabs-bar { flex-wrap: wrap; gap: 2px 12px; }
   .tabs-list { overflow-x: auto; min-width: 0; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
   .tabs-list::-webkit-scrollbar { display: none; }
   .tab-btn { padding: 13px 10px 12px; }
-  #mm-chip { white-space: nowrap; flex: none; font-size: 11px; }
+  /* the -14px optical margin clips unreachable-left inside the mobile scroll container */
+  .tab-btn:first-child { margin-left: 0; }
+  #mm-chip { white-space: nowrap; flex: 1 1 100%; overflow: hidden; text-overflow: ellipsis; font-size: 11px; }
 }
 </style>
 <script>
@@ -1514,6 +1522,7 @@ function renderExperts(d) {
   if (d && (d.status === 'unloaded' || d.status === 'sleeping')) {
     $('exp-title').textContent = 'Experts';
     $('exp-sub').textContent = d.status === 'sleeping' ? 'model sleeping · KV in RAM' : '';
+    $('exp-sub').title = '';
     leg.innerHTML = '';
     foot.innerHTML = d.status === 'sleeping'
       ? `<span>Model evicted from VRAM · ${fmt((d.sleep && d.sleep.kv_states_saved) || 0)} KV states saved (${fmt((d.sleep && d.sleep.kv_cache_mib) || 0, 1)} MiB)</span>`
@@ -1536,7 +1545,10 @@ function renderExperts(d) {
     const pinSub = (em.total_blob_mib > 0 && em.disk > 0)
       ? ` · pinned ${(em.pinned_mib / 1024).toFixed(1)} / ${(em.total_blob_mib / 1024).toFixed(1)} GiB`
       : '';
-    $('exp-sub').textContent = `${fmt(em.vram)} / ${fmt(em.total)} in VRAM${pinSub}${engSub}`;
+    const capSub = vram.expert_slots_full > 0 ? ` · Max ${fmt(vram.expert_slots_full)}` : '';
+    const subEl = $('exp-sub');
+    subEl.textContent = `${fmt(em.vram)} / ${fmt(em.total)} in VRAM${capSub}${pinSub}${engSub}`;
+    subEl.title = capSub ? `Max ${fmt(vram.expert_slots_full)} = expert cache slots reachable at zero reserve.` : '';
     const tot = em.total || em.tier.length;
     const vramPct = tot > 0 ? (100 * (em.vram || 0)) / tot : 0;
     const ramPct  = tot > 0 ? (100 * (em.ram  || 0)) / tot : 0;
@@ -1572,6 +1584,7 @@ function renderExperts(d) {
 
   $('exp-title').textContent = vram.active ? 'Experts' : 'Residency';
   $('exp-sub').textContent = eng ? `Engram ${(eng.resident_mib / 1024).toFixed(1)} / ${(eng.total_mib / 1024).toFixed(1)} GiB in ${eng.on_gpu ? 'VRAM' : 'RAM'}` : '';
+  $('exp-sub').title = '';
   const N = 240;
   const gpus = (d && d.gpus) || [];
   const gpuUsed = gpus.reduce((a, g) => a + (g.vram_used_bytes || 0), 0);
@@ -2081,7 +2094,18 @@ function applyStatus(d) {
   const vInline = $('vram-inline');
   vInline.hidden = !vram.elastic;
   if (vram.elastic) {
-    $('elastic-tag').textContent = `Reserve ${vram.reserve_mib || 0} MiB`;
+    const resTotal = vram.reserve_mib  || 0;
+    const resUser  = vram.user_reserve_mib || 0;
+    const resHold  = vram.mmproj_hold_mib  || 0;
+    const resBorr  = vram.borrow_mib        || 0;
+    const resParts = [`user ${fmt(resUser)}`];
+    if (resHold) resParts.push(`mmproj ${fmt(resHold)}`);
+    if (resBorr) resParts.push(`borrow ${fmt(resBorr)}`);
+    $('elastic-tag').textContent = (resUser || resHold || resBorr)
+      ? `Reserve ${fmt(resTotal)} MiB (${resParts.join(' + ')})`
+      : `Reserve ${fmt(resTotal)} MiB`;
+    $('elastic-tag').title = `Effective reserve ${fmt(resTotal)} MiB = ${resParts.join(' + ')}.`
+      + (resHold ? ' Full cache cannot clear an active mmproj hold; it is released when mmproj unloads.' : '');
     const devSel = $('devSelect');
     if (gpus.length && devSel.options.length === 1) {
       gpus.forEach((g) => {
@@ -2097,10 +2121,11 @@ function applyStatus(d) {
   let mmTxt = mm.configured
     ? 'mmproj: ' + (mm.loaded ? (mm.on_gpu ? 'GPU' : 'CPU') : 'unloaded (on-demand)')
     : '';
-  const vHits = (vc.hits_layout || 0) + (vc.hits_embd || 0);
-  if (mmTxt && (vc.embd_entries > 0 || vHits > 0)) {
-    mmTxt += ` (${vc.embd_entries || 0} embd · ${mb(vc.bytes || 0)} MiB · ${fmt(vHits)} hits)`;
-  }
+  const vHits  = (vc.hits_layout || 0) + (vc.hits_embd || 0);
+  const mmBits = [];
+  if (mmTxt && (vc.embd_entries > 0 || vHits > 0)) mmBits.push(`vision cache ${vc.embd_entries || 0} embd / ${mb(vc.bytes || 0)} MiB`);
+  if (mmTxt && vHits > 0) mmBits.push(`${fmt(vHits)} hits`);
+  if (mmBits.length) mmTxt += ` (${mmBits.join(' · ')})`;
   $('mm-chip').textContent = mmTxt;
 
   // Hero Col 3: Experts Honeycomb
