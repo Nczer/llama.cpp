@@ -737,7 +737,7 @@ llama_context::llama_context(
                     const int64_t target_reserve_mib = std::max<int64_t>(eff_reserve_mib, 320) + need_mib + 256;
                     LLAMA_LOG_INFO("%s: VMM KV needs +%.2f MiB (free=%.2f MiB); shedding MoE cache (target reserve=%lld MiB)\n",
                             __func__, needed_bytes / 1048576.0, st.vram_free_bytes / 1048576.0, (long long) target_reserve_mib);
-                    return moe_cache->resize_vram(target_reserve_mib, -1, nullptr) == 0;
+                    return moe_cache->resize_vram(target_reserve_mib, -1, nullptr, /* update_reserve = */ false) == 0;
                 });
             }
         } else if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP &&
@@ -2068,7 +2068,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                     synchronize();
                     const int64_t need_mib = (int64_t) ((need_bytes - cur_mapped + 1048575ULL) / 1048576ULL);
                     const int64_t eff_res  = cparams.vram_reserve_mib < 0 ? 0 : cparams.vram_reserve_mib;
-                    moe_cache->resize_vram(std::max<int64_t>(eff_res, 320) + need_mib + 128, -1, nullptr);
+                    moe_cache->resize_vram(std::max<int64_t>(eff_res, 320) + need_mib + 128, -1, nullptr, /* update_reserve = */ false);
                 }
                 GGML_ASSERT(layer_inp_dev_vmm_ensure(buf_layer_inp_dev.get(), need_bytes));
             }
@@ -5719,6 +5719,9 @@ int32_t llama_context::moe_cache_vram_resize(int64_t reserve_mib, int32_t device
         return -1;
     }
     synchronize();
+    if (device_idx < 0) {
+        cparams.vram_reserve_mib = reserve_mib < 0 ? 0 : reserve_mib;
+    }
 
     int32_t kv_moved = 0;
 

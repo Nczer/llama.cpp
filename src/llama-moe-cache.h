@@ -96,7 +96,7 @@ public:
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
     // Elastic VRAM resize, prefill arena borrow/restore, and status reporting
-    int32_t resize_vram(int64_t reserve_mib, int32_t device_idx, llama_moe_cache_vram_status * out_status);
+    int32_t resize_vram(int64_t reserve_mib, int32_t device_idx, llama_moe_cache_vram_status * out_status, bool update_reserve = true);
     int32_t borrow_begin(int64_t total_reserve_mib, int64_t floor_mib, llama_moe_cache_vram_status * out_status = nullptr);
     int32_t borrow_end(int64_t restore_reserve_mib, int32_t sync_warm_slots, llama_moe_cache_vram_status * out_status = nullptr);
     size_t  trickle_warm(size_t max_experts);

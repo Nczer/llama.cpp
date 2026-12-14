@@ -3630,7 +3630,7 @@ struct llama_moe_cache::impl {
         return true;
     }
 
-    int32_t resize_vram_impl(int64_t reserve_mib, int32_t device_idx, int64_t floor_mib, llama_moe_cache_vram_status * out_status) {
+    int32_t resize_vram_impl(int64_t reserve_mib, int32_t device_idx, int64_t floor_mib, llama_moe_cache_vram_status * out_status, bool update_reserve = true) {
         if (groups.empty()) {
             return -1;
         }
@@ -3642,7 +3642,9 @@ struct llama_moe_cache::impl {
         // --vram-reserve-mib 0 and elastic restore (reserve_mib: null) never starve runtime scratch.
         const size_t  runtime_floor_b   = 320ULL * 1024ULL * 1024ULL;
         const size_t  reserve_bytes     = std::max<size_t>(runtime_floor_b, (size_t) effective_reserve * 1024ULL * 1024ULL);
-        current_reserve_mib = effective_reserve;
+        if (update_reserve) {
+            current_reserve_mib = effective_reserve;
+        }
 
         for (size_t id = 0; id < devices.size(); ++id) {
             if (device_idx >= 0 && (int32_t) id != device_idx) {
@@ -3702,8 +3704,8 @@ struct llama_moe_cache::impl {
         return 0;
     }
 
-    int32_t resize_vram(int64_t reserve_mib, int32_t device_idx, llama_moe_cache_vram_status * out_status) {
-        return resize_vram_impl(reserve_mib, device_idx, 0, out_status);
+    int32_t resize_vram(int64_t reserve_mib, int32_t device_idx, llama_moe_cache_vram_status * out_status, bool update_reserve = true) {
+        return resize_vram_impl(reserve_mib, device_idx, 0, out_status, update_reserve);
     }
 
     int32_t borrow_begin(int64_t total_reserve_mib, int64_t floor_mib, llama_moe_cache_vram_status * out_status) {
@@ -4169,8 +4171,8 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
     return res;
 }
 
-int32_t llama_moe_cache::resize_vram(int64_t reserve_mib, int32_t device_idx, llama_moe_cache_vram_status * out_status) {
-    return pimpl->resize_vram(reserve_mib, device_idx, out_status);
+int32_t llama_moe_cache::resize_vram(int64_t reserve_mib, int32_t device_idx, llama_moe_cache_vram_status * out_status, bool update_reserve) {
+    return pimpl->resize_vram(reserve_mib, device_idx, out_status, update_reserve);
 }
 
 int32_t llama_moe_cache::borrow_begin(int64_t total_reserve_mib, int64_t floor_mib, llama_moe_cache_vram_status * out_status) {
