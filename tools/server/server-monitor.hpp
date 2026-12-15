@@ -820,7 +820,7 @@ main {
 .exp-map polygon.off { fill: none; stroke: var(--raised); stroke-width: .85; fill-opacity: 1; }
 .exp-foot {
   display: flex; justify-content: space-between; gap: 10px; margin-top: 10px; flex-wrap: wrap;
-  font: 400 11px/1.3 var(--lm-mono); color: var(--fg-3); white-space: nowrap;
+  font: 400 10px/1.3 var(--lm-mono); color: var(--fg-3); white-space: nowrap;
 }
 .exp-foot i { font-style: normal; color: var(--accent); }
 
