@@ -819,7 +819,7 @@ main {
 .exp-map polygon.miss { stroke: var(--t-miss); stroke-width: 1.3; }
 .exp-map polygon.off { fill: none; stroke: var(--raised); stroke-width: .85; fill-opacity: 1; }
 .exp-foot {
-  display: flex; justify-content: space-between; gap: 10px; margin-top: 10px;
+  display: flex; justify-content: space-between; gap: 10px; margin-top: 10px; flex-wrap: wrap;
   font: 400 11px/1.3 var(--lm-mono); color: var(--fg-3); white-space: nowrap;
 }
 .exp-foot i { font-style: normal; color: var(--accent); }
@@ -1170,7 +1170,7 @@ main {
   .scard-secs { grid-template-columns: minmax(0, 1fr); gap: 14px; }
   .model-spec { display: none; }
   .model-name { max-width: 34vw; } /* icon buttons + dot/letter state eat row width; keeps a stable single row */
-  .exp-foot { flex-wrap: wrap; white-space: normal; }
+  .exp-foot { white-space: normal; } /* spans may break mid-text on narrow phones; base rule already wraps between them */
   .hk { flex-wrap: wrap; }
   #exp-sub { white-space: normal; }
   .kv-blk .sec-hd > span { white-space: nowrap; }
