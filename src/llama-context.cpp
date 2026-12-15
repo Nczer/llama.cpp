@@ -2072,8 +2072,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 }
                 GGML_ASSERT(layer_inp_dev_vmm_ensure(buf_layer_inp_dev.get(), need_bytes));
             }
-        } else if (max_rows <= 64 && cur_mapped > 16ULL * 1024ULL * 1024ULL) {
-            layer_inp_dev_vmm_shrink(buf_layer_inp_dev.get(), 2ULL * 1024ULL * 1024ULL);
         }
     }
 
@@ -2629,6 +2627,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (layer_inp_dev && ev_layer_inp_read && ev_layer_inp_read_recorded) {
         // do not overwrite rows the reader has not consumed yet
         ggml_backend_event_wait(layer_inp_backend, ev_layer_inp_read.get());
+    }
+    if (layer_inp_dev != nullptr && layer_inp_dev_vmm_shrink != nullptr && layer_inp_dev_vmm_mapped != nullptr && buf_layer_inp_dev) {
+        const size_t need_bytes = (size_t) n_tokens_all * layer_inp_dev->nb[1];
+        const size_t cur_mapped = layer_inp_dev_vmm_mapped(buf_layer_inp_dev.get());
+        const size_t keep_bytes = std::max<size_t>(need_bytes, 2ULL * 1024ULL * 1024ULL);
+        if (n_tokens_all <= 64 && cur_mapped > 16ULL * 1024ULL * 1024ULL && keep_bytes < cur_mapped) {
+            layer_inp_dev_vmm_shrink(buf_layer_inp_dev.get(), keep_bytes);
+        }
     }
 
     // ordering for the h_nextn device buffer, as for the layer input buffer
