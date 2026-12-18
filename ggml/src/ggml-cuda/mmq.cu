@@ -221,13 +221,14 @@ void ggml_cuda_mul_mat_q(
     void        *  dst_d =                  dst->data;
 
     // If src0 (or the fused gate weight) is a temporary compute buffer, clear any potential padding.
+    // A view cannot be cleared in place (see ggml_cuda_mul_mat_vec_q): the MoE cache zeroes its
+    // blob bank before filling it instead.
     for (const ggml_tensor * t : { src0, gate }) {
         if (t && ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
             const size_t size_data  = ggml_nbytes(t);
             const size_t size_alloc = ggml_backend_buffer_get_alloc_size(t->buffer, t);
-            if (size_alloc > size_data) {
+            if (size_alloc > size_data && t->view_src == nullptr) {
                 GGML_ASSERT(ggml_is_contiguously_allocated(t));
-                GGML_ASSERT(!t->view_src);
                 CUDA_CHECK(cudaMemsetAsync((char *) t->data + size_data, 0, size_alloc - size_data, stream));
             }
         }
