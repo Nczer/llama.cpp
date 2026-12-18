@@ -914,6 +914,13 @@ struct moe_cache_pins {
             return 0;
         }
 
+#ifdef __linux__
+        // v2 parity: ggml-cuda's host registration gate defaults to off on Linux; the Ashlar
+        // blob path needs cudaHostRegisterMapped for 1-DMA in-graph fills. Unless the user
+        // explicitly disabled it, enable the gate before the first registration call.
+        setenv("GGML_CUDA_REGISTER_HOST", "1", 0);
+#endif
+
         table_t & tab = table();
         std::lock_guard<std::mutex> lock(tab.mutex);
 
