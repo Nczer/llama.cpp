@@ -1875,8 +1875,15 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                     // create a copy of the input in the split's backend
                     if (new_copy) {
                         ggml_backend_t backend = sched->backends[cur_backend_id];
+                        // a host weight with a strided expert axis (the Ashlar blob views) is copied as a compact tensor:
+                        // the copy callback handles the strided source, and the device copy needs no padding
+                        const bool compact_host_weight = sched->callback_copy != NULL &&
+                            ggml_backend_sched_is_host_weight(src) &&
+                            src->nb[2] > (size_t) src->ne[1] * src->nb[1];
                         for (int c = 0; c < sched->n_copies; c++) {
-                            struct ggml_tensor * tensor_copy = ggml_dup_tensor_layout(sched->ctx, src);
+                            struct ggml_tensor * tensor_copy = compact_host_weight
+                                ? ggml_dup_tensor(sched->ctx, src)
+                                : ggml_dup_tensor_layout(sched->ctx, src);
                             if (is_split_host_copy) {
                                 ggml_format_name(tensor_copy, "s%d#%s#%s", i_split, ggml_backend_name(backend), src->name);
                             } else {
