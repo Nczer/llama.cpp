@@ -1373,6 +1373,12 @@ private:
         const std::string media_marker = get_media_marker();
         mtmd_context_params load_params = mparams_saved;
         load_params.media_marker = media_marker.c_str();
+        // mparams_saved holds load_progress_mmproj from load_model(), a stack local that is gone
+        // by the time the first multimodal request arrives; supply a local for this call
+        load_progress_data load_progress_mmproj(this, "mmproj_model");
+        load_progress_mmproj.stages = {"text_model", "mmproj_model"};
+        load_params.progress_callback           = load_progress_callback;
+        load_params.progress_callback_user_data = &load_progress_mmproj;
 
         mctx = mtmd_init_from_file(mmproj_path_saved.c_str(), model_tgt, load_params);
         mmproj_loaded_on_gpu = (mctx != nullptr) && want_gpu;
@@ -1965,7 +1971,7 @@ private:
             slot.n_ctx   = n_ctx_slot();
 
             slot.mctx                   = mctx;
-            slot.prompt.tokens.has_mtmd = mctx != nullptr;
+            slot.prompt.tokens.has_mtmd = mctx != nullptr || !mmproj_path_saved.empty();
 
             if (has_cap_tts()) {
                 slot.tts.ctx.init(ctx_tgt, mctx);
@@ -6233,7 +6239,7 @@ server_context_meta server_context::get_meta() const {
         /* model_tags              */ impl->model_tags,
         /* model_path              */ impl->params_base.model.path,
         /* model_output_modalities */ server_model_output_modalities(impl->model_tgt, impl->has_cap_chat(), impl->has_cap_tts()),
-        /* has_mtmd                */ impl->mctx != nullptr,
+        /* has_mtmd                */ impl->mctx != nullptr || !impl->mmproj_path_saved.empty(),
         /* has_inp_image           */ impl->chat_params.allow_image,
         /* has_inp_audio           */ impl->chat_params.allow_audio,
         /* has_inp_video           */ impl->chat_params.allow_video,
