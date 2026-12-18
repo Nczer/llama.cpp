@@ -971,6 +971,13 @@ struct moe_cache_pins {
         ggml_backend_dev_memory(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), &ram_free, &ram_total);
         const size_t margin = 4ull*1024*1024*1024;
         size_t budget       = ram_total/2 > margin ? ram_total/2 - margin : 0;
+        // override the pin budget (MiB) when the mmap'd experts need more than the default half-RAM budget
+        if (const char * env = getenv("LLAMA_MOE_CACHE_PIN_MIB"); env != nullptr && *env != '\0') {
+            const long long mib = atoll(env);
+            if (mib > 0) {
+                budget = (size_t) mib * 1024 * 1024;
+            }
+        }
 #ifdef _WIN32
         size_t n_dev = 0;
         for (const auto & d : model.devices) {
@@ -1035,6 +1042,11 @@ struct llama_moe_cache::impl {
         ggml_backend_buffer_type_t buft;
         size_t host_bytes = 0; // host experts of the layers it caches
         double split = 0.0;    // share of the budget
+
+        // strided (Ashlar blob bank view) -> compact device copy, from the backend (nullptr if it cannot)
+        using copy_2d_fn = void (*)(ggml_backend_t backend, ggml_tensor * dst, size_t dst_off, size_t dst_pitch,
+            const ggml_tensor * src, size_t src_off, size_t src_pitch, size_t width, size_t count, bool is_d2d);
+        copy_2d_fn copy_2d = nullptr;
 
         // banks and their views
         ggml_context_ptr ctx;
@@ -1239,6 +1251,9 @@ struct llama_moe_cache::impl {
                 auto & d = devices.emplace_back();
                 d.backend = backends[i];
                 d.buft    = bufts[i];
+                if (ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backends[i]))) {
+                    d.copy_2d = (device::copy_2d_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_ashlar_copy_2d_async");
+                }
             }
         }
         if (devices.empty()) {
@@ -2596,6 +2611,20 @@ struct llama_moe_cache::impl {
         }
 
         ggml_tensor * bank = g.banks[b.ip];
+        if (bank->nb[2] != dst->nb[2]) {
+            // Ashlar strided bank view -> compact device copy: one 2D device-to-device copy (the
+            // scheduler's copy of a strided host weight is compact, see ggml_backend_sched_split_graph)
+            const size_t tight = (size_t) dst->ne[1] * dst->nb[1];
+            if (it_dev->copy_2d == nullptr || bank->nb[0] != dst->nb[0] || bank->nb[1] != dst->nb[1]) {
+                return 0; // the caller uploads the experts from the host instead
+            }
+            it_dev->copy_2d(backend, dst, (size_t) e * dst->nb[2], dst->nb[2],
+                bank, (size_t) slots[e] * bank->nb[2], bank->nb[2], tight, (size_t) n, /*is_d2d=*/ true);
+            stats_copy.hits  += n;
+            stats_copy.bytes += (size_t) n * tight;
+            return n;
+        }
+
         ggml_reset(ctx_views.get());
         ggml_tensor * src_view = ggml_view_3d(ctx_views.get(), bank, bank->ne[0], bank->ne[1], n, bank->nb[1], bank->nb[2], slots[e]*bank->nb[2]);
         ggml_tensor * dst_view = ggml_view_3d(ctx_views.get(), dst,  dst->ne[0],  dst->ne[1],  n, dst->nb[1],  dst->nb[2],  e*dst->nb[2]);
