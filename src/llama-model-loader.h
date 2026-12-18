@@ -33,6 +33,11 @@ struct llama_model_loader {
         uint16_t  idx; // source file index
         size_t   offs; // tensor data offset in the original file
 
+        // Ashlar exclusive-blob metadata (0 for standard GGUF tensors)
+        size_t ashlar_blob_bytes = 0; // per-expert stride in model.experts.blobs
+        size_t ashlar_layer_offs = 0; // layer base offset in model.experts.blobs
+        size_t ashlar_proj_bytes = 0; // single-expert tight byte size for this projection
+
         ggml_tensor * tensor;
 
         llama_tensor_weight(const llama_file * file, uint16_t idx, const struct gguf_context * gguf_ctx, ggml_tensor * tensor) : idx(idx), tensor(tensor) {
@@ -45,6 +50,25 @@ struct llama_model_loader {
             if (offs + ggml_nbytes(tensor) < offs || offs + ggml_nbytes(tensor) > file->size()) {
                 throw std::runtime_error(format("tensor '%s' data is not within the file bounds, model is corrupted or incomplete", ggml_get_name(tensor)));
             }
+        }
+
+        // Constructor for Ashlar strided blob-backed MoE expert tensors
+        llama_tensor_weight(const llama_file * file, uint16_t idx, size_t layer_offs, size_t sub_offs, size_t blob_bytes, size_t proj_bytes, ggml_tensor * tensor)
+            : idx(idx), offs(layer_offs + sub_offs), ashlar_blob_bytes(blob_bytes), ashlar_layer_offs(layer_offs), ashlar_proj_bytes(proj_bytes), tensor(tensor) {
+            const size_t span_end = layer_offs + (size_t) tensor->ne[2] * blob_bytes;
+            if (sub_offs + proj_bytes > blob_bytes || span_end < layer_offs || span_end > file->size()) {
+                throw std::runtime_error(format("ashlar tensor '%s' exceeds blob file bounds", ggml_get_name(tensor)));
+            }
+        }
+
+        size_t file_span_start() const {
+            return ashlar_blob_bytes > 0 ? ashlar_layer_offs : offs;
+        }
+
+        size_t file_span_end() const {
+            return ashlar_blob_bytes > 0
+                ? ashlar_layer_offs + (size_t) tensor->ne[2] * ashlar_blob_bytes
+                : offs + ggml_nbytes(tensor);
         }
     };
 
@@ -82,6 +106,7 @@ struct llama_model_loader {
     bool check_tensors;
     bool no_alloc;
     bool load_mtp;
+    int32_t ashlar_blob_file_idx = -1;
 
     // handle TENSOR_READ_LAZY
     // use case: keep PLE / engrams embd tensors on disk, read them on demand
