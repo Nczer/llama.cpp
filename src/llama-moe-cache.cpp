@@ -964,32 +964,48 @@ struct moe_cache_pins {
             return 0;
         }
 
-        // pinned pages cannot be evicted, so pin at most half of the RAM and leave 4 GiB free
-        // on Windows WDDM, CUDA maps every registered range into each initialized GPU against the system-wide shared GPU memory limit (50-80% of RAM)
+        // pinned pages cannot be evicted, so keep 6 GiB of the available RAM free for the OS, the KV
+        // cache checkpoints and the page cache (v2 parity, cgroup-aware, unlike half of the total RAM)
         size_t ram_free;
         size_t ram_total;
         ggml_backend_dev_memory(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), &ram_free, &ram_total);
-        const size_t margin = 4ull*1024*1024*1024;
-        size_t budget       = ram_total/2 > margin ? ram_total/2 - margin : 0;
-        // override the pin budget (MiB) when the mmap'd experts need more than the default half-RAM budget
-        if (const char * env = getenv("LLAMA_MOE_CACHE_PIN_MIB"); env != nullptr && *env != '\0') {
-            const long long mib = atoll(env);
-            if (mib > 0) {
-                budget = (size_t) mib * 1024 * 1024;
+        const size_t reserve  = 6ull*1024*1024*1024;
+        const size_t avail    = llama_moe_cache_mem_available();
+        size_t budget         = avail > reserve ? avail - reserve : 0;
+        if (avail == 0) {
+            // no MemAvailable here: the old conservative choice, at most half of the total RAM
+            const size_t margin = 4ull*1024*1024*1024;
+            const size_t half   = ram_total/2 > margin ? ram_total/2 - margin : 0;
+            const size_t free   = ram_free > reserve ? ram_free - reserve : 0;
+            budget = std::min(half, free);
+        }
+        // override the pin budget (MiB); 0 disables pinning, as in v2's LLAMA_ASHLAR_PIN_MIB
+        for (const char * name : { "LLAMA_MOE_CACHE_PIN_MIB", "LLAMA_ASHLAR_PIN_MIB" }) {
+            const char * env = getenv(name);
+            if (env != nullptr && *env != '\0') {
+                const long long mib = atoll(env);
+                budget = mib > 0 ? (size_t) mib * 1024 * 1024 : 0;
+                break;
             }
         }
 #ifdef _WIN32
-        size_t n_dev = 0;
-        for (const auto & d : model.devices) {
-            if (ggml_backend_dev_backend_reg(d.dev) == reg) {
-                n_dev++;
+        {
+            size_t n_dev = 0;
+            for (const auto & d : model.devices) {
+                if (ggml_backend_dev_backend_reg(d.dev) == reg) {
+                    n_dev++;
+                }
+            }
+            if (n_dev > 1) {
+                budget /= n_dev;
             }
         }
-        if (n_dev > 1) {
-            budget /= n_dev;
-        }
 #endif
-        const size_t rem_free = ram_free > margin ? ram_free - margin : 0;
+        if (budget == 0) {
+            LLAMA_LOG_INFO("%s: pinning skipped (no headroom above the 6 GiB reserve or disabled)\n", __func__);
+            return 0;
+        }
+        const size_t rem_free = ram_free > reserve ? ram_free - reserve : 0;
         const size_t rem      = std::min(budget > tab.total_bytes ? budget - tab.total_bytes : 0, rem_free);
 
         // each weight is pinned exactly, because a copy that starts in a pinned range must end in it
