@@ -1305,11 +1305,18 @@ void common_moe_cache_fit(common_params & params) {
 
                 std::vector<ggml_backend_dev_t> devs_dft;
                 uint32_t n_expert_dft = 0;
-                const auto mem_dft = common_get_device_memory_data(params_dft.model.get_paths(), &mparams_dft, &cparams_dft, devs_dft,
-                    n_gpu_layers, n_skip, n_ctx_train, n_expert_dft, log_level);
+                common_device_memory_data_vec mem_dft;
+                try {
+                    mem_dft = common_get_device_memory_data(params_dft.model.get_paths(), &mparams_dft, &cparams_dft, devs_dft,
+                        n_gpu_layers, n_skip, n_ctx_train, n_expert_dft, log_level);
+                } catch (const std::exception & e) {
+                    // some draft arches (DFlash, Gemma4Assistant) need ctx_other to create a context; fit the main
+                    // model without it rather than giving up, as common_fit_params does for the extra model
+                    LOG_WRN("%s: failed to measure the draft model, fitting without it: %s\n", __func__, e.what());
+                }
                 // it allocates its graphs in the compute buffers of the main context if the program pairs the two contexts,
                 // unless the cache keeps experts in them
-                const bool shared = params.speculative.draft.ctx_paired && devs_dft == m.devs &&
+                const bool shared = params.speculative.draft.ctx_paired && !mem_dft.empty() && devs_dft == m.devs &&
                     m.mem.back().compute_shareable && mem_dft.back().compute_shareable;
                 for (size_t j = 0; j < devs_dft.size(); j++) {
                     for (size_t i = 0; i < m.devs.size(); i++) {
