@@ -79,6 +79,12 @@ struct server_context {
     // terminate main loop (will unblock start_loop), readers waiting for a result get an error
     void terminate();
 
+    // returns the embedded HTML for the /monitor dashboard
+    static const char * monitor_html();
+
+    // returns live host/GPU telemetry JSON when router mode has no single loaded model
+    static json monitor_unloaded_status_json(const std::vector<std::string> & running_models);
+
     // get the underlaying llama_context, can return nullptr if sleeping
     // not thread-safe, should only be used from the main thread
     llama_context * get_llama_context() const;
@@ -144,6 +150,11 @@ struct server_routes {
     server_http_context::handler_t post_systemone;
     server_http_context::handler_t get_lora_adapters;
     server_http_context::handler_t post_lora_adapters;
+    server_http_context::handler_t get_status;
+    server_http_context::handler_t get_state_stream;
+    server_http_context::handler_t get_monitor;
+    server_http_context::handler_t get_monitor_requests;
+    server_http_context::handler_t get_monitor_logs;
 
     // to be used in router mode
     json get_model_info() const;

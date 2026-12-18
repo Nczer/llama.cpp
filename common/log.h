@@ -99,6 +99,9 @@ void common_log_set_prefix    (struct common_log * log, bool prefix);       // w
 void common_log_set_timestamps(struct common_log * log, bool timestamps);   // whether to output timestamps in the prefix
 void common_log_flush         (struct common_log * log);                    // flush all pending log messages
 
+typedef void (*common_log_sink_fn)(enum ggml_log_level level, int64_t timestamp_us, const char * text, void * user_data);
+void common_log_set_sink      (struct common_log * log, common_log_sink_fn fn, void * user_data);
+
 // helper macros for logging
 // use these to avoid computing log arguments if the verbosity of the log is higher than the threshold
 //

@@ -2,6 +2,7 @@
 #include "http.h"
 #include "server-models.h"
 #include "server-context.h"
+#include "server-monitor-store.hpp"
 #include "server-stream.h"
 
 #include "build-info.h"
@@ -245,7 +246,14 @@ private:
                     int exit_code = it->proc->join();
                     it->proc->stopped.store(true, std::memory_order_release);
                     models.on_child_exit(it->name, it->proc, it->role, exit_code);
-                    SRV_INF("instance name=%s exited with status %d\n", it->name.c_str(), exit_code);
+                    // note: subprocess_join() maps any signal death to EXIT_FAILURE (1), so a crash is
+                    // indistinguishable from a clean error exit here - see vendor/sheredom/subprocess.h
+                    if (exit_code != 0) {
+                        SRV_WRN("instance name=%s exited with status %d (a crash is reported as status 1 too - look at the child's own output, or coredumpctl)\n",
+                                it->name.c_str(), exit_code);
+                    } else {
+                        SRV_INF("instance name=%s exited with status %d\n", it->name.c_str(), exit_code);
+                    }
                     it = children.erase(it);
                 } else {
                     ++it;
@@ -2107,7 +2115,7 @@ bool server_models::ensure_model_ready(const std::string & name, const std::func
     return true;
 }
 
-server_http_res_ptr server_models::proxy_request(const server_http_req & req, const std::string & method, const std::string & name, bool update_last_used, bool detached) {
+server_http_res_ptr server_models::proxy_request(const server_http_req & req, const std::string & method, const std::string & name, bool update_last_used, bool detached, bool count_busy) {
     auto meta = get_meta(name);
     if (!meta.has_value()) {
         throw std::runtime_error("model name=" + name + " is not found");
@@ -2115,12 +2123,14 @@ server_http_res_ptr server_models::proxy_request(const server_http_req & req, co
     if (!meta->is_running()) {
         throw std::invalid_argument("model name=" + name + " is not running");
     }
-    {
+    if (update_last_used || count_busy) {
         std::unique_lock<std::mutex> lk(mutex);
         if (update_last_used) {
             mapping[name].meta.last_used = ggml_time_ms();
         }
-        mapping[name].req_count++;
+        if (count_busy) {
+            mapping[name].req_count++;
+        }
     }
     if (debug_fake_timing) {
         // sleep after req_count++, so the model counts as busy while we wait here
@@ -2148,16 +2158,18 @@ server_http_res_ptr server_models::proxy_request(const server_http_req & req, co
             base_params.timeout_write
             );
 
-    proxy->cleanup = [this, name]() {
-        std::unique_lock<std::mutex> lk(mutex);
-        auto it = mapping.find(name);
-        if (it != mapping.end() && it->second.req_count > 0) {
-            it->second.req_count--;
-            if (it->second.req_count == 0) {
-                sched->tick(lk);
+    if (count_busy) {
+        proxy->cleanup = [this, name]() {
+            std::unique_lock<std::mutex> lk(mutex);
+            auto it = mapping.find(name);
+            if (it != mapping.end() && it->second.req_count > 0) {
+                it->second.req_count--;
+                if (it->second.req_count == 0) {
+                    sched->tick(lk);
+                }
             }
-        }
-    };
+        };
+    }
 
     return proxy;
 }
@@ -2496,6 +2508,24 @@ static std::optional<server_model_meta> resolve_child_for_conv(
     return std::nullopt;
 }
 
+// the diagnostics page (/monitor) and its own polls carry no model name: if exactly one instance is
+// running, that can only be the target; with none or several, say so instead of guessing
+static std::optional<std::string> router_single_running_model(server_models & models) {
+    std::optional<std::string> name;
+
+    for (const auto & meta : models.get_all_meta()) {
+        if (!meta.is_running()) {
+            continue;
+        }
+        if (name.has_value()) {
+            return std::nullopt;
+        }
+        name = meta.name;
+    }
+
+    return name;
+}
+
 void server_models_routes::init_routes() {
     if (!common_subproc::is_supported()) {
         throw std::runtime_error("subprocess is not enabled on this build");
@@ -2544,6 +2574,126 @@ void server_models_routes::init_routes() {
             models.ensure_model_ready(name, req.should_stop);
         }
         return models.proxy_request(req, method, name, false);
+    };
+
+    this->proxy_diag_get = [this](const server_http_req & req) {
+        std::string name = req.get_param("model");
+        bool autoload = is_autoload(params, req);
+
+        auto error_res = std::make_unique<server_http_res>();
+        if (name.empty()) {
+            const auto single = router_single_running_model(models);
+            if (!single.has_value()) {
+                if (req.path == "/v1/status") {
+                    std::vector<std::string> running_names;
+                    for (const auto & meta : models.get_all_meta()) {
+                        if (meta.is_running()) {
+                            running_names.push_back(meta.name);
+                        }
+                    }
+                    auto res = std::make_unique<server_http_res>();
+                    res_ok(res, server_context::monitor_unloaded_status_json(running_names));
+                    return res;
+                }
+                if (req.path == "/api/state/stream") {
+                    auto res = std::make_unique<server_http_res>();
+                    res->status = 200;
+                    res->content_type = "text/event-stream; charset=utf-8";
+                    res->headers["Cache-Control"] = "no-cache";
+                    res->headers["Connection"]    = "keep-alive";
+                    auto should_stop = req.should_stop;
+                    auto first = std::make_shared<bool>(true);
+                    res->next = [this, should_stop, first](std::string & out) -> bool {
+                        if (should_stop && should_stop()) {
+                            return false;
+                        }
+                        if (!*first) {
+                            for (int i = 0; i < 4; ++i) {
+                                if (should_stop && should_stop()) return false;
+                                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                            }
+                        }
+                        *first = false;
+                        // If a single model came online while streaming unloaded telemetry, end stream so client reconnects to it.
+                        if (router_single_running_model(models).has_value()) {
+                            return false;
+                        }
+                        std::vector<std::string> running_names;
+                        for (const auto & meta : models.get_all_meta()) {
+                            if (meta.is_running()) {
+                                running_names.push_back(meta.name);
+                            }
+                        }
+                        out = "event: state\ndata: " + safe_json_to_str(server_context::monitor_unloaded_status_json(running_names)) + "\n\n";
+                        return true;
+                    };
+                    return res;
+                }
+                if (req.path == "/v1/monitor/requests") {
+                    auto res = std::make_unique<server_http_res>();
+                    res_ok(res, json{
+                        {"total",    0},
+                        {"active",   0},
+                        {"errors",   0},
+                        {"requests", json::array()},
+                    });
+                    return res;
+                }
+                if (req.path == "/v1/monitor/logs") {
+                    uint64_t since = 0;
+                    const std::string s = req.get_param("since");
+                    if (!s.empty()) {
+                        try { since = std::stoull(s); } catch (...) {}
+                    }
+                    auto res = std::make_unique<server_http_res>();
+                    res_ok(res, monitor_store::global_log_ring().snapshot_json(since));
+                    return res;
+                }
+                res_err(error_res, format_error_response(
+                        "model name is missing from the request and cannot be inferred from the running "
+                        "instances (pass ?model=<name>)", ERROR_TYPE_INVALID_REQUEST));
+                return error_res;
+            }
+            name = *single;
+        }
+
+        if (!router_validate_model(name, models, autoload, error_res)) {
+            return error_res;
+        }
+
+        // Diagnostic/telemetry GETs (including long-lived /api/state/stream SSE) must not pin req_count
+        // or block --models-max LRU eviction when another model is requested.
+        return models.proxy_request(req, "GET", name, false, false, false);
+    };
+
+    this->proxy_diag_post = [this](const server_http_req & req) {
+        json body;
+        try {
+            body = json::parse(req.body);
+        } catch (const std::exception &) {
+            body = json::object();
+        }
+
+        std::string name = json_value(body, "model", std::string());
+        bool autoload = is_autoload(params, req);
+
+        auto error_res = std::make_unique<server_http_res>();
+        if (name.empty()) {
+            const auto single = router_single_running_model(models);
+            if (!single.has_value()) {
+                res_err(error_res, format_error_response(
+                        "model name is missing from the request and cannot be inferred from the running "
+                        "instances (add \"model\" to the body)", ERROR_TYPE_INVALID_REQUEST));
+                return error_res;
+            }
+            name = *single;
+        }
+
+        if (!router_validate_model(name, models, autoload, error_res)) {
+            return error_res;
+        }
+
+        return models.proxy_request(req, "POST", name, false);
     };
 
     this->proxy_ws = [this](const server_http_req & req, server_http_context::ws_conn & conn) {

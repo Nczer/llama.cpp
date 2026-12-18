@@ -1881,3 +1881,7 @@ json server_task_result_apply_lora::to_json() {
 json server_task_result_mmproj_ensure::to_json() {
     return json {{ "loaded", loaded }};
 }
+
+json server_task_result_status::to_json() {
+    return payload;
+}

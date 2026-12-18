@@ -12,6 +12,8 @@
 #include "server-schema.h"
 #include "server-slot-sched.h"
 #include "server-stream.h"
+#include "server-monitor.hpp"
+#include "server-monitor-store.hpp"
 
 #include "build-info.h"
 #include "common.h"
@@ -1148,8 +1150,71 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
 // server_context_impl (private implementation)
 //
 
+static void serialize_sys_telemetry_json(
+        const server_sys_telemetry & sys,
+        json & gpus_json,
+        json & cpu_json,
+        json & ram_json,
+        json & disk_json) {
+    gpus_json = json::array();
+    for (const auto & g : sys.gpus) {
+        json thr_arr = json::array();
+        for (const auto & r : g.throttle_reasons) {
+            thr_arr.push_back(r);
+        }
+        gpus_json.push_back(json {
+            {"index",            g.index},
+            {"name",             g.name},
+            {"vram_total_bytes", g.vram_total_b},
+            {"vram_used_bytes",  g.vram_used_b},
+            {"vram_free_bytes",  g.vram_free_b},
+            {"gpu_util_pct",     g.gpu_util_pct},
+            {"mem_util_pct",     g.mem_util_pct},
+            {"temp_c",           g.temp_c},
+            {"power_w",          g.power_w},
+            {"power_limit_w",    g.power_limit_w},
+            {"sm_clock_mhz",     g.sm_clock_mhz},
+            {"mem_clock_mhz",    g.mem_clock_mhz},
+            {"pcie_gen",         g.pcie_gen},
+            {"pcie_gen_max",     g.pcie_gen_max},
+            {"pcie_width",       g.pcie_width},
+            {"pcie_width_max",   g.pcie_width_max},
+            {"pcie_rx_mb_s",     g.pcie_rx_mb_s},
+            {"pcie_tx_mb_s",     g.pcie_tx_mb_s},
+            {"throttle_reasons", std::move(thr_arr)},
+            {"driver_version",   g.driver_version},
+            {"cuda_version",     g.cuda_version},
+        });
+    }
+    json cores_arr = json::array();
+    for (double pct : sys.cpu_core_pct) {
+        cores_arr.push_back(pct);
+    }
+    cpu_json = json {
+        {"util_pct",  sys.cpu_util_pct},
+        {"threads",   sys.cpu_threads},
+        {"cores_pct", std::move(cores_arr)},
+    };
+    ram_json = json {
+        {"total_bytes",       sys.ram_total_b},
+        {"used_bytes",        sys.ram_used_b},
+        {"available_bytes",   sys.ram_available_b},
+        {"free_bytes",        sys.ram_free_b},
+        {"cached_bytes",      sys.ram_cached_b},
+        {"process_rss_bytes", sys.ram_process_rss_b},
+        {"other_bytes",       sys.ram_other_b},
+        {"swap_total_bytes",  sys.swap_total_b},
+        {"swap_used_bytes",   sys.swap_used_b},
+    };
+    disk_json = json {
+        {"read_mb_s",  sys.disk_read_mb_s},
+        {"write_mb_s", sys.disk_write_mb_s},
+    };
+}
+
 struct server_context_impl {
     friend struct server_context;
+    friend struct server_routes;
 
 public:
     // only use these pointers outside of this class:
@@ -1378,6 +1443,27 @@ private:
     }
 
     server_metrics metrics;
+
+    struct monitor_req_record {
+        int      id               = 0;
+        int64_t  time_s           = 0;
+        std::string finish;
+        uint64_t prompt_tokens    = 0;
+        uint64_t reused           = 0;
+        uint64_t prompt_processed = 0;
+        uint64_t output_tokens    = 0;
+        double   prompt_ms        = 0.0;
+        double   decode_ms        = 0.0;
+        double   prefill_tps      = 0.0;
+        double   decode_tps       = 0.0;
+        double   duration_s       = 0.0;
+        uint64_t draft_tokens     = 0;
+        uint64_t draft_accepted   = 0;
+    };
+    int64_t t_server_start_epoch_s = (int64_t) std::time(nullptr);
+    uint64_t monitor_requests_total = 0;
+    std::deque<monitor_req_record> monitor_recent_requests;
+    monitor_store::state_stream_hub state_hub;
 
     // queued prompt stats - llama_decode() is async, so the timing is only valid after a sync
     // note: kept out of server_metrics, which is copied as-is into the task result
@@ -2890,6 +2976,44 @@ private:
 
         res->generation_params = slot.task->params; // copy the parameters
 
+        // Record completed request for /monitor recent requests table
+        {
+            monitor_req_record rec;
+            rec.id               = slot.task->id;
+            rec.time_s           = (int64_t) std::time(nullptr);
+            switch (slot.stop) {
+                case STOP_TYPE_EOS:
+                case STOP_TYPE_WORD:
+                    rec.finish = "stop";
+                    break;
+                case STOP_TYPE_LIMIT_TOKEN:
+                case STOP_TYPE_LIMIT_CONTEXT:
+                case STOP_TYPE_LIMIT_INDENTATION:
+                case STOP_TYPE_LIMIT_TIME:
+                    rec.finish = "length";
+                    break;
+                default:
+                    rec.finish = "cancel";
+                    break;
+            }
+            rec.prompt_tokens    = (uint64_t) slot.task->n_tokens();
+            rec.reused           = slot.stats.n_prompt_cached;
+            rec.prompt_processed = slot.stats.n_prompt_processed;
+            rec.output_tokens    = slot.stats.n_gen;
+            rec.prompt_ms        = slot.stats.t_prompt_ms();
+            rec.decode_ms        = slot.stats.t_gen_ms();
+            rec.prefill_tps      = slot.stats.n_prompt_tps();
+            rec.decode_tps       = slot.stats.n_gen_tps();
+            rec.duration_s       = slot.stats.t_start > 0 ? slot.stats.t_elapsed_us() / 1e6 : 0.0;
+            rec.draft_tokens     = slot.stats.n_draft_tokens;
+            rec.draft_accepted   = slot.stats.n_draft_accepted;
+            monitor_requests_total++;
+            monitor_recent_requests.push_front(std::move(rec));
+            if (monitor_recent_requests.size() > 64) {
+                monitor_recent_requests.pop_back();
+            }
+        }
+
         queue_results.send(std::move(res));
     }
 
@@ -3863,6 +3987,301 @@ private:
                     auto res = std::make_unique<server_task_result_mmproj_ensure>();
                     res->id     = task.id;
                     res->loaded = ensure_mmproj_loaded();
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_STATUS:
+                {
+                    auto res = std::make_unique<server_task_result_status>();
+                    res->id = task.id;
+
+                    const auto sys = server_monitor::collect_sys_telemetry();
+
+                    int32_t slots_processing = 0;
+                    const server_slot * active_slot = nullptr;
+                    for (const auto & slot : slots) {
+                        if (slot.is_processing()) {
+                            slots_processing++;
+                            if (!active_slot) {
+                                active_slot = &slot;
+                            }
+                        }
+                    }
+                    if (slots_processing == 0) {
+                        maybe_unload_idle_mmproj();
+                    }
+
+                    const int32_t n_ctx_slot = !slots.empty() ? slots[0].n_ctx : (int32_t) params_base.n_ctx;
+                    const size_t n_queued = queue_tasks.queue_tasks_deferred_size();
+
+                    std::string live_state = "idle";
+                    uint64_t live_prompt_total  = 0;
+                    uint64_t live_prompt_cached = 0;
+                    uint64_t live_prompt_read   = 0;
+                    uint64_t live_generated     = 0;
+                    int32_t  live_max_tokens    = 0;
+                    double   live_decode_tps    = 0.0;
+                    double   live_prefill_tps   = 0.0;
+
+                    if (active_slot) {
+                        if (active_slot->state == SLOT_STATE_GENERATING) {
+                            live_state = "generating";
+                        } else if (active_slot->state == SLOT_STATE_PROCESSING_PROMPT ||
+                                   active_slot->state == SLOT_STATE_STARTED ||
+                                   active_slot->state == SLOT_STATE_DONE_PROMPT) {
+                            live_state = "reading";
+                        } else if (active_slot->state == SLOT_STATE_WAIT_OTHER) {
+                            live_state = "queued";
+                        }
+                        if (active_slot->task) {
+                            live_prompt_total = (uint64_t) active_slot->task->n_tokens();
+                        }
+                        live_prompt_cached = active_slot->stats.n_prompt_cached;
+                        live_prompt_read   = active_slot->stats.n_prompt_processed;
+                        live_generated     = active_slot->stats.n_gen;
+                        live_max_tokens    = active_slot->n_predict_max > 0 ? active_slot->n_predict_max : 0;
+                        live_decode_tps    = active_slot->stats.n_gen_tps();
+                        if (active_slot->stats.t_prompt_last > 0) {
+                            live_prefill_tps = active_slot->stats.n_prompt_tps();
+                        } else if (active_slot->stats.t_start > 0 && live_prompt_read > 0) {
+                            const double el_s = active_slot->stats.t_elapsed_us() / 1e6;
+                            if (el_s > 0.0) {
+                                live_prefill_tps = (double) live_prompt_read / el_s;
+                            }
+                        }
+                    } else if (!monitor_recent_requests.empty()) {
+                        const auto & last = monitor_recent_requests.front();
+                        live_prompt_total  = last.prompt_tokens;
+                        live_prompt_cached = last.reused;
+                        live_prompt_read   = last.prompt_processed;
+                        live_generated     = last.output_tokens;
+                        live_decode_tps    = last.decode_tps;
+                        live_prefill_tps   = last.prefill_tps;
+                    }
+
+                    json gpus_json, cpu_json, ram_json, disk_json;
+                    serialize_sys_telemetry_json(sys, gpus_json, cpu_json, ram_json, disk_json);
+
+                    json slot_details_json = json::array();
+                    std::unordered_set<const void *> seen_ckpts;
+                    size_t live_ckpt_count = 0;
+                    size_t live_ckpt_bytes = 0;
+                    uint64_t live_kv_cells = 0;
+                    for (const auto & slot : slots) {
+                        const bool active = slot.is_processing();
+                        const std::string s_state =
+                            !active ? "idle" :
+                            (slot.state == SLOT_STATE_GENERATING ? "generating" :
+                             (slot.state == SLOT_STATE_WAIT_OTHER ? "queued" : "reading"));
+                        const uint64_t s_prompt_total  = active && slot.task ? (uint64_t) slot.task->n_tokens() : 0;
+                        const uint64_t s_prompt_cached = active ? slot.stats.n_prompt_cached : 0;
+                        const uint64_t s_prompt_read   = active ? slot.stats.n_prompt_processed : 0;
+                        const uint64_t s_generated     = active ? slot.stats.n_gen : 0;
+                        const double   s_decode_tps    = active ? slot.stats.n_gen_tps() : 0.0;
+                        double         s_prefill_tps   = active ? slot.stats.n_prompt_tps() : 0.0;
+                        if (active && slot.stats.t_prompt_last == 0 && slot.stats.t_start > 0 && s_prompt_read > 0) {
+                            const double el_s = slot.stats.t_elapsed_us() / 1e6;
+                            if (el_s > 0.0) s_prefill_tps = (double) s_prompt_read / el_s;
+                        }
+
+                        size_t slot_ckpt_bytes = 0;
+                        json slot_ckpt_pos = json::array();
+                        for (const auto & ckpt : slot.prompt.checkpoints) {
+                            if (!ckpt) continue;
+                            const size_t sz = ckpt->size();
+                            slot_ckpt_bytes += sz;
+                            slot_ckpt_pos.push_back(ckpt->pos_max);
+                            if (seen_ckpts.insert(ckpt.get()).second) {
+                                live_ckpt_count++;
+                                live_ckpt_bytes += sz;
+                            }
+                        }
+                        live_kv_cells += (uint64_t) slot.prompt.n_tokens();
+
+                        slot_details_json.push_back(json {
+                            {"id",                slot.id},
+                            {"state",             s_state},
+                            {"phase",             s_state},
+                            {"n_ctx",             slot.n_ctx},
+                            {"kv_tokens",         slot.prompt.n_tokens()},
+                            {"checkpoints_count", slot.prompt.checkpoints.size()},
+                            {"checkpoints_bytes", slot_ckpt_bytes},
+                            {"checkpoints_pos",   std::move(slot_ckpt_pos)},
+                            {"prompt_total",      s_prompt_total},
+                            {"prompt_cached",     s_prompt_cached},
+                            {"prompt_read",       s_prompt_read},
+                            {"generated",         s_generated},
+                            {"max_tokens",        active && slot.n_predict_max > 0 ? slot.n_predict_max : 0},
+                            {"decode_tps",        s_decode_tps},
+                            {"prefill_tps",       s_prefill_tps},
+                            {"draft_tokens",      active ? slot.stats.n_draft_tokens : 0ULL},
+                            {"draft_accepted",    active ? slot.stats.n_draft_accepted : 0ULL},
+                        });
+                    }
+
+                    const auto vc = vision_cache.get_stats();
+                    const size_t pc_states = prompt_cache ? prompt_cache->states.size() : 0;
+                    const size_t pc_bytes  = prompt_cache ? prompt_cache->size() : 0;
+                    const size_t pc_tokens = prompt_cache ? prompt_cache->n_tokens() : 0;
+                    size_t pc_dedup_bytes  = live_ckpt_bytes;
+                    size_t pc_ckpt_count   = 0;
+                    json ram_states_json = json::array();
+                    if (prompt_cache) {
+                        for (const auto & st : prompt_cache->states) {
+                            pc_dedup_bytes += st.data.size();
+                            size_t st_ckpt_bytes = 0;
+                            for (const auto & ckpt : st.prompt.checkpoints) {
+                                if (!ckpt) continue;
+                                const size_t sz = ckpt->size();
+                                st_ckpt_bytes += sz;
+                                if (seen_ckpts.insert(ckpt.get()).second) {
+                                    pc_dedup_bytes += sz;
+                                    pc_ckpt_count++;
+                                }
+                            }
+                            ram_states_json.push_back(json {
+                                {"tokens",      st.prompt.n_tokens()},
+                                {"checkpoints", st.prompt.checkpoints.size()},
+                                {"data_bytes",  st.data.size()},
+                                {"ckpt_bytes",  st_ckpt_bytes},
+                                {"bytes",       st.size()},
+                            });
+                        }
+                    }
+                    const int32_t n_ctx_total = ctx_tgt ? (int32_t) llama_n_ctx(ctx_tgt) : (int32_t) params_base.n_ctx;
+
+                    const double dec_tps = metrics.predict_bucket.time > 0
+                        ? metrics.predict_bucket.n_per_second()
+                        : metrics.predict.n_per_second();
+                    const double prf_tps = metrics.prompt_bucket.time > 0
+                        ? metrics.prompt_bucket.n_per_second()
+                        : metrics.prompt.n_per_second();
+
+                    json reqs_json = json::array();
+                    for (const auto & r : monitor_recent_requests) {
+                        reqs_json.push_back(json {
+                            {"id",               r.id},
+                            {"time_s",           r.time_s},
+                            {"finish",           r.finish},
+                            {"prompt_tokens",    r.prompt_tokens},
+                            {"reused",           r.reused},
+                            {"prompt_processed", r.prompt_processed},
+                            {"output_tokens",    r.output_tokens},
+                            {"prompt_ms",        r.prompt_ms},
+                            {"decode_ms",        r.decode_ms},
+                            {"prefill_tps",      r.prefill_tps},
+                            {"decode_tps",       r.decode_tps},
+                            {"duration_s",       r.duration_s},
+                            {"draft_tokens",     r.draft_tokens},
+                            {"draft_accepted",   r.draft_accepted},
+                            {"hit_rate",         nullptr},
+                        });
+                    }
+
+                    const std::string model_label = !params_base.model_alias.empty()
+                        ? *params_base.model_alias.begin()
+                        : params_base.model.get_name();
+
+                    res->payload = json {
+                        {"status", "ok"},
+                        {"model", {
+                            {"name",       model_label},
+                            {"n_ctx",      n_ctx_slot},
+                            {"n_batch",    params_base.n_batch},
+                            {"n_ubatch",   params_base.n_ubatch},
+                            {"spec_max",   params_base.speculative.draft.n_max},
+                        }},
+                        {"live", {
+                            {"state",         live_state},
+                            {"phase",         live_state},
+                            {"queued",        n_queued},
+                            {"n_ctx",         n_ctx_slot},
+                            {"prompt_total",  live_prompt_total},
+                            {"prompt_cached", live_prompt_cached},
+                            {"prompt_read",   live_prompt_read},
+                            {"generated",     live_generated},
+                            {"max_tokens",    live_max_tokens},
+                            {"decode_tps",    live_decode_tps},
+                            {"prefill_tps",   live_prefill_tps},
+                        }},
+                        {"totals", {
+                            {"since_s",          t_server_start_epoch_s},
+                            {"requests",         monitor_requests_total},
+                            {"prompt_tokens",    metrics.prompt.count + metrics.n_prompt_cached},
+                            {"prompt_processed", metrics.prompt.count},
+                            {"reused_tokens",    metrics.n_prompt_cached},
+                            {"output_tokens",    metrics.predict.count},
+                            {"prompt_ms",        metrics.prompt.time / 1000.0},
+                            {"decode_ms",        metrics.predict.time / 1000.0},
+                            {"decode_avg_tps",   metrics.predict.n_per_second()},
+                            {"prefill_avg_tps",  metrics.prompt.n_per_second()},
+                            {"draft_tokens",     metrics.n_draft_tokens},
+                            {"draft_accepted",   metrics.n_draft_accepted},
+                        }},
+                        {"cpu",  std::move(cpu_json)},
+                        {"ram",  std::move(ram_json)},
+                        {"disk", std::move(disk_json)},
+                        {"gpus", std::move(gpus_json)},
+                        {"sleep", {
+                            {"sleeping",        false},
+                            {"manual_sleep",    false},
+                            {"kv_states_saved", pc_states},
+                            {"kv_cache_mib",    pc_bytes / (1024.0 * 1024.0)},
+                        }},
+                        {"kv_cache", {
+                            {"unified",            params_base.kv_unified},
+                            {"cache_idle_slots",   params_base.cache_idle_slots},
+                            {"pool_cells_used",    live_kv_cells},
+                            {"pool_cells_total",   n_ctx_total},
+                            {"ram_limit_mib",      params_base.cache_ram_mib},
+                            {"ram_states",         pc_states},
+                            {"ram_tokens",         pc_tokens},
+                            {"ram_bytes",          pc_bytes},
+                            {"live_ckpt_count",    live_ckpt_count},
+                            {"live_ckpt_bytes",    live_ckpt_bytes},
+                            {"ram_ckpt_count",     pc_ckpt_count},
+                            {"total_kv_ram_bytes", pc_dedup_bytes},
+                            {"ckpt_max",           params_base.n_ctx_checkpoints},
+                            {"ckpt_min_step",      params_base.checkpoint_min_step},
+                            {"states",             std::move(ram_states_json)},
+                        }},
+                        {"vision_cache", {
+                            {"embd_entries",   vc.embd_entries},
+                            {"layout_entries", vc.layout_entries},
+                            {"bytes",          vc.bytes},
+                            {"hits_layout",    vc.hits_layout},
+                            {"hits_embd",      vc.hits_embd},
+                            {"misses",         vc.misses},
+                            {"pruned",         vc.pruned},
+                        }},
+                        {"vram", {
+                            {"active",  false},
+                            {"elastic", false},
+                        }},
+                        {"mmproj", {
+                            {"configured",     !mmproj_path_saved.empty() || mctx != nullptr},
+                            {"on_demand",      params_base.mmproj_on_demand},
+                            {"loaded",         mctx != nullptr},
+                            {"on_gpu",         mmproj_loaded_on_gpu},
+                            {"vram_held_mib",  0},
+                            {"idle_timeout_s", params_base.mmproj_idle_timeout},
+                        }},
+                        {"tps", {
+                            {"decode",         dec_tps},
+                            {"prompt",         prf_tps},
+                            {"decode_tokens",  metrics.predict.count},
+                            {"prompt_tokens",  metrics.prompt.count},
+                            {"draft_tokens",   metrics.n_draft_tokens},
+                            {"draft_accepted", metrics.n_draft_accepted},
+                        }},
+                        {"slots", {
+                            {"processing", slots_processing},
+                            {"total",      (int32_t) slots.size()},
+                        }},
+                        {"slot_details", std::move(slot_details_json)},
+                        {"requests",     reqs_json},
+                        {"experts_map",  nullptr},
+                        {"engram_map",   nullptr},
+                    };
                     queue_results.send(std::move(res));
                 } break;
         }
@@ -5748,8 +6167,40 @@ void server_context::start_loop() {
 }
 
 void server_context::terminate() {
+    impl->state_hub.shutdown();
     impl->queue_tasks.terminate();
     impl->queue_results.terminate();
+}
+
+const char * server_context::monitor_html() {
+    return server_monitor::SERVER_MONITOR_HTML;
+}
+
+json server_context::monitor_unloaded_status_json(const std::vector<std::string> & running_models) {
+    const auto sys = server_monitor::collect_sys_telemetry();
+    json gpus_json, cpu_json, ram_json, disk_json;
+    serialize_sys_telemetry_json(sys, gpus_json, cpu_json, ram_json, disk_json);
+    json running_json = json::array();
+    for (const auto & n : running_models) {
+        running_json.push_back(n);
+    }
+    return json {
+        {"status", running_models.empty() ? "unloaded" : "multi"},
+        {"router", true},
+        {"running_models", running_json},
+        {"live", {
+            {"state", running_models.empty() ? "unloaded" : "idle"},
+        }},
+        {"cpu",  std::move(cpu_json)},
+        {"ram",  std::move(ram_json)},
+        {"disk", std::move(disk_json)},
+        {"gpus", std::move(gpus_json)},
+        {"vram", {{"active", false}, {"elastic", false}}},
+        {"mmproj", {{"configured", false}, {"loaded", false}}},
+        {"slots", {{"processing", 0}, {"total", 0}}},
+        {"slot_details", json::array()},
+        {"requests", json::array()},
+    };
 }
 
 llama_context * server_context::get_llama_context() const {
@@ -7289,6 +7740,135 @@ void server_routes::init_routes() {
 
         GGML_ASSERT(dynamic_cast<server_task_result_apply_lora*>(result.get()) != nullptr);
         res->ok(result->to_json());
+        return res;
+    };
+
+    this->get_status = [this](const server_http_req & req) -> server_http_res_ptr {
+        if (queue_tasks.is_sleeping()) {
+            auto res = std::make_unique<server_http_res>();
+            json st = server_context::monitor_unloaded_status_json({});
+            const std::string model_label = !params.model_alias.empty()
+                ? *params.model_alias.begin()
+                : params.model.get_name();
+            const auto vc = ctx_server.vision_cache.get_stats();
+            st["status"] = "sleeping";
+            st["sleeping"] = true;
+            st["model"] = json {
+                {"name",       model_label},
+                {"n_ctx",      (int32_t) params.n_ctx},
+                {"n_batch",    params.n_batch},
+                {"n_ubatch",   params.n_ubatch},
+                {"spec_max",   params.speculative.draft.n_max},
+            };
+            st["live"]["state"] = "sleeping";
+            st["vision_cache"] = json {
+                {"embd_entries",   vc.embd_entries},
+                {"layout_entries", vc.layout_entries},
+                {"bytes",          vc.bytes},
+                {"hits_layout",    vc.hits_layout},
+                {"hits_embd",      vc.hits_embd},
+                {"misses",         vc.misses},
+                {"pruned",         vc.pruned},
+            };
+            res->status = 200;
+            res->data = safe_json_to_str(st);
+            return res;
+        }
+        auto res = create_response(/* bypass_sleep */ true);
+        auto & rd = res->rd;
+        {
+            server_task task(SERVER_TASK_TYPE_STATUS);
+            task.id = rd.get_new_id();
+            rd.post_task(std::move(task), true);
+        }
+        auto result = rd.next(req.should_stop);
+        if (!result) {
+            return res;
+        }
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+        res->ok(result->to_json());
+        return res;
+    };
+
+    ctx_server.state_hub.set_fetcher([this]() -> std::string {
+        const std::function<bool()> never_stop = []() { return false; };
+        server_http_req dummy_req { {}, {}, "/v1/status", "", "", {}, never_stop };
+        auto r = this->get_status(dummy_req);
+        return (r && r->status == 200) ? r->data : std::string();
+    });
+
+    this->get_state_stream = [this](const server_http_req & req) {
+        auto res = std::make_unique<server_http_res>();
+        auto sub = ctx_server.state_hub.subscribe();
+        if (!sub) {
+            res->status = 503;
+            res->data = safe_json_to_str(json{{"error", "too many state stream subscribers"}});
+            return res;
+        }
+        res->status = 200;
+        res->content_type = "text/event-stream; charset=utf-8";
+        res->headers["Cache-Control"] = "no-cache";
+        res->headers["Connection"]    = "keep-alive";
+        auto last_seq = std::make_shared<uint64_t>(0);
+        auto should_stop = req.should_stop;
+        res->next = [this, sub, last_seq, should_stop](std::string & out) -> bool {
+            std::string payload;
+            if (!ctx_server.state_hub.wait_next(*last_seq, payload, should_stop)) {
+                return false;
+            }
+            if (payload.empty()) {
+                out = ": ping\n\n";
+            } else {
+                out = "event: state\ndata: " + payload + "\n\n";
+            }
+            return true;
+        };
+        return res;
+    };
+
+    this->get_monitor = [](const server_http_req &) {
+        auto res = std::make_unique<server_http_res>();
+        res->status = 200;
+        res->content_type = "text/html; charset=utf-8";
+        res->data = server_monitor::SERVER_MONITOR_HTML;
+        return res;
+    };
+
+    this->get_monitor_requests = [](const server_http_req & req) {
+        auto res = std::make_unique<server_http_res>();
+        res->status = 200;
+        res->content_type = "application/json; charset=utf-8";
+        const std::string id_str = req.get_param("id");
+        const std::string tid_str = req.get_param("task_id");
+        if (!id_str.empty() || !tid_str.empty()) {
+            uint64_t id = 0;
+            int task_id = -1;
+            if (!id_str.empty()) {
+                try { id = std::stoull(id_str); } catch (...) {}
+            }
+            if (!tid_str.empty()) {
+                try { task_id = std::stoi(tid_str); } catch (...) {}
+            }
+            res->data = safe_json_to_str(monitor_store::global_transcripts().detail_json(id, task_id));
+        } else {
+            res->data = safe_json_to_str(monitor_store::global_transcripts().list_json());
+        }
+        return res;
+    };
+
+    this->get_monitor_logs = [](const server_http_req & req) {
+        auto res = std::make_unique<server_http_res>();
+        res->status = 200;
+        res->content_type = "application/json; charset=utf-8";
+        uint64_t since = 0;
+        const std::string s = req.get_param("since");
+        if (!s.empty()) {
+            try { since = std::stoull(s); } catch (...) {}
+        }
+        res->data = safe_json_to_str(monitor_store::global_log_ring().snapshot_json(since));
         return res;
     };
 }

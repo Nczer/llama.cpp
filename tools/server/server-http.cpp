@@ -399,6 +399,9 @@ bool server_http_context::init_listener(const common_params & params) {
             if (req.path == "/models/sse") {
                 return true; // reports the download and loading progress
             }
+            if (req.path == "/v1/status" || req.path == "/api/state/stream" || req.path == "/monitor") {
+                return true; // monitor page + state feeds: served from the load-progress snapshot while loading
+            }
             // no endpoints are allowed to be accessed when the server is not ready
             // this is to prevent any data races or inconsistent states
             res.status = 503;
