@@ -61,6 +61,11 @@ struct llama_context {
     void synchronize();
 
     const llama_model   & get_model()   const;
+
+    void    invalidate_graphs();
+    int32_t moe_cache_vram_resize(int32_t device_idx, int64_t reserve_mib);
+    bool    moe_cache_vram_get_status(llama_moe_cache_vram_status & status) const;
+    bool    moe_cache_sample_map(llama_moe_cache_expert_map & out_map, int32_t max_cells) const;
     const llama_cparams & get_cparams() const;
 
     bool uses_kv_rows() const { return kv_rows_active; }

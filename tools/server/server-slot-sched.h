@@ -226,6 +226,8 @@ struct server_slot_info {
 
     int32_t n_ctx = 0;
 
+    std::string session_id;
+
     // the slot runs a task whose prompt a new task can copy, see select_donor()
     bool can_donate = false;
 

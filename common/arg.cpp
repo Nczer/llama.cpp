@@ -2645,7 +2645,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MMPROJ_IDLE_TIMEOUT"));
     add_opt(common_arg(
         {"--mmproj-vram-reserve"}, "MIB",
-        "accepted for launch-script compatibility (default: 0)",
+        "VRAM (MiB) to target free for on-demand mmproj GPU load (0 = auto-size from mtmd_get_memory_usage() + 512 MiB safety, default: 0)",
         [](common_params & params, int value) {
             if (value < 0) {
                 throw std::invalid_argument("invalid value");
@@ -2832,6 +2832,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.moe_cache_size = (size_t) value*1024*1024;
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_MIB"));
+    add_opt(common_arg(
+        {"--moe-cache-pin-reserve-mib"}, "N",
+        string_format("host RAM kept free in MiB when sizing the default MoE cache pin budget (default: %zu, 0 = no reserve; LLAMA_MOE_CACHE_PIN_MIB still overrides the absolute budget)", params.moe_cache_pin_reserve_mib),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.moe_cache_pin_reserve_mib = (size_t) value;
+        }
+    ).set_env("LLAMA_ARG_MOE_CACHE_PIN_RESERVE_MIB"));
     add_opt(common_arg(
         {"--moe-cache-cpu-share"}, "F",
         string_format("share of the MoE cache misses that the CPU computes from the host experts instead of uploading them to the GPU once the cache is full, from 0 to 1 (default: %.2f)", (double) params.moe_cache_cpu_share),

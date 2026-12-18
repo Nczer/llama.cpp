@@ -324,6 +324,9 @@ struct server_slot {
     // used to determine the slot that has been used the longest
     int64_t t_last_used = -1;
 
+    // optional coding-agent / client session affinity tag
+    std::string session_id;
+
     // generation props
     int32_t n_ctx   = 0;  // context size per slot
     int32_t n_keep  = 0;
@@ -1329,6 +1332,9 @@ private:
     std::string          mmproj_path_saved;
     mtmd_context_params  mparams_saved         = mtmd_context_params_default();
     bool                 mmproj_loaded_on_gpu  = false;
+    size_t               mmproj_gpu_mem_bytes  = 0;
+    std::atomic<int64_t> active_vram_reserve_mib {0};
+    std::atomic<int64_t> mmproj_vram_held_mib    {0};
     std::atomic<int64_t> t_mmproj_last_used_us {0};
     std::atomic<int32_t> mmproj_in_flight      {0};
     std::mutex           mtx_mmproj;
@@ -1373,19 +1379,91 @@ private:
         const std::string media_marker = get_media_marker();
         mtmd_context_params load_params = mparams_saved;
         load_params.media_marker = media_marker.c_str();
-        // mparams_saved holds load_progress_mmproj from load_model(), a stack local that is gone
-        // by the time the first multimodal request arrives; supply a local for this call
-        load_progress_data load_progress_mmproj(this, "mmproj_model");
-        load_progress_mmproj.stages = {"text_model", "mmproj_model"};
-        load_params.progress_callback           = load_progress_callback;
-        load_params.progress_callback_user_data = &load_progress_mmproj;
+        // Do not forward on-demand mmproj load progress to callback_state: SERVER_STATE_LOADING makes the
+        // router mark an already loaded model as loading again, and no SERVER_STATE_READY follows this path.
+        // Also drops the dangling load_progress_mmproj stack pointer stored in mparams_saved by load_model().
+        load_params.progress_callback           = nullptr;
+        load_params.progress_callback_user_data = nullptr;
 
-        mctx = mtmd_init_from_file(mmproj_path_saved.c_str(), model_tgt, load_params);
-        mmproj_loaded_on_gpu = (mctx != nullptr) && want_gpu;
+        auto resize_moe_cache = [&](int64_t total_reserve_mib) -> int32_t {
+            const int32_t rc = llama_moe_cache_vram_resize(ctx_tgt, -1, total_reserve_mib);
+            if (ctx_dft != nullptr) {
+                llama_context_invalidate_graphs(ctx_dft);
+            }
+            return rc;
+        };
 
-        // Automatic CPU fallback if GPU mmproj failed to load (e.g. tight VRAM)
+        auto round_up_64 = [](int64_t v) -> int64_t {
+            return v > 0 ? ((v + 63) / 64) * 64 : 0;
+        };
+
+        bool allow_gpu = want_gpu;
+        int64_t held_mib = 0;
+
+        if (want_gpu && ctx_tgt != nullptr) {
+            // Determine target free VRAM required for safe GPU mmproj load:
+            // explicit --mmproj-vram-reserve > 0, else measured mtmd_get_memory_usage() + 512 MiB safety
+            const int64_t measured_mib = (int64_t) ((mmproj_gpu_mem_bytes + (1024ULL * 1024ULL - 1)) / (1024ULL * 1024ULL));
+            int64_t target_free_mib = 0;
+            if (params_base.mmproj_vram_reserve > 0) {
+                target_free_mib = params_base.mmproj_vram_reserve;
+            } else if (measured_mib > 0) {
+                target_free_mib = round_up_64(measured_mib + 512);
+            } else {
+                std::error_code ec;
+                const auto fsz = std::filesystem::file_size(mmproj_path_saved, ec);
+                if (!ec && fsz > 0) {
+                    target_free_mib = round_up_64((int64_t) (fsz / (1024ULL * 1024ULL)) + 1024);
+                }
+            }
+
+            llama_moe_cache_vram_status st_before = {};
+            if (target_free_mib > 0 && llama_moe_cache_vram_get_status(ctx_tgt, &st_before) && st_before.active) {
+                const int64_t cur_free_mib = (int64_t) (st_before.vram_free_bytes / (1024ULL * 1024ULL));
+                if (cur_free_mib < target_free_mib) {
+                    const int64_t delta_mib = round_up_64(target_free_mib - cur_free_mib);
+                    const int64_t user_res  = active_vram_reserve_mib.load(std::memory_order_acquire);
+                    SRV_INF("[mmproj-on-demand] GPU free %" PRId64 " MiB < target %" PRId64 " MiB (measured mmproj %" PRId64 " MiB + 512 MiB safety); shrinking MoE cache by %" PRId64 " MiB\n",
+                            cur_free_mib, target_free_mib, measured_mib, delta_mib);
+                    if (resize_moe_cache(user_res + delta_mib) == 0) {
+                        held_mib = delta_mib;
+                        mmproj_vram_held_mib.store(held_mib, std::memory_order_release);
+                    }
+                }
+
+                // Guarantee sufficient free VRAM BEFORE calling mtmd_init_from_file() on GPU,
+                // because mtmd calls ggml_abort() on cudaMalloc OOM instead of returning nullptr.
+                llama_moe_cache_vram_status st_after = {};
+                if (llama_moe_cache_vram_get_status(ctx_tgt, &st_after)) {
+                    const int64_t post_free_mib = (int64_t) (st_after.vram_free_bytes / (1024ULL * 1024ULL));
+                    const int64_t min_required  = measured_mib > 0 ? (measured_mib + 256) : target_free_mib;
+                    if (post_free_mib < min_required) {
+                        SRV_WRN("[mmproj-on-demand] post-shrink VRAM free (%" PRId64 " MiB) < minimum required (%" PRId64 " MiB); restoring MoE cache and falling back to CPU mmproj\n",
+                                post_free_mib, min_required);
+                        if (held_mib > 0) {
+                            mmproj_vram_held_mib.store(0, std::memory_order_release);
+                            resize_moe_cache(active_vram_reserve_mib.load(std::memory_order_acquire));
+                            held_mib = 0;
+                        }
+                        allow_gpu = false;
+                    }
+                }
+            }
+        }
+
+        if (allow_gpu) {
+            mctx = mtmd_init_from_file(mmproj_path_saved.c_str(), model_tgt, load_params);
+            mmproj_loaded_on_gpu = (mctx != nullptr);
+        }
+
+        // Automatic CPU fallback if GPU mmproj was skipped or failed to load
         if (mctx == nullptr && want_gpu) {
-            SRV_WRN("%s", "[mmproj-on-demand] GPU mmproj load failed, falling back to CPU mmproj\n");
+            if (held_mib > 0 && ctx_tgt != nullptr) {
+                mmproj_vram_held_mib.store(0, std::memory_order_release);
+                resize_moe_cache(active_vram_reserve_mib.load(std::memory_order_acquire));
+                held_mib = 0;
+            }
+            SRV_WRN("%s", "[mmproj-on-demand] loading mmproj on CPU\n");
             mtmd_context_params cpu_params = load_params;
             cpu_params.use_gpu = false;
             cpu_params.device  = nullptr;
@@ -1427,6 +1505,16 @@ private:
             slot.mctx = nullptr;
         }
         mmproj_loaded_on_gpu = false;
+        const int64_t prev_held = mmproj_vram_held_mib.exchange(0, std::memory_order_acq_rel);
+        if (prev_held > 0 && ctx_tgt != nullptr) {
+            const int64_t user_res = active_vram_reserve_mib.load(std::memory_order_acquire);
+            SRV_INF("[mmproj-on-demand] restoring MoE cache after idle mmproj unload (released %" PRId64 " MiB hold -> user reserve %" PRId64 " MiB)\n",
+                    prev_held, user_res);
+            llama_moe_cache_vram_resize(ctx_tgt, -1, user_res);
+            if (ctx_dft != nullptr) {
+                llama_context_invalidate_graphs(ctx_dft);
+            }
+        }
     }
 
     void prune_vision_cache() {
@@ -1486,6 +1574,8 @@ private:
     std::set<std::string> model_tags;    // informational tags
 
     bool sleeping = false;
+    std::atomic<size_t> sleep_kv_states {0};
+    std::atomic<size_t> sleep_kv_bytes  {0};
 
     int64_t t_last_load_progress_ms = 0;
 
@@ -1520,7 +1610,11 @@ private:
 
         mtmd_free(mctx);
         mctx = nullptr;
+        for (auto & slot : slots) {
+            slot.mctx = nullptr;
+        }
         mmproj_loaded_on_gpu = false;
+        mmproj_vram_held_mib.store(0, std::memory_order_release);
     }
 
     void handle_sleeping_state(bool new_state) {
@@ -1530,13 +1624,43 @@ private:
                 callback_state(SERVER_STATE_SLEEPING, {});
                 // note: for sleeping == false, event is emitted by load_model()
             }
-            SRV_INF("%s", "server is entering sleeping state\n");
+            SRV_INF("%s", "server is entering sleeping state (saving KV to RAM, discarding model)\n");
+            size_t saved_slots = 0;
+            if (prompt_cache && params_base.cache_ram_mib != 0) {
+                for (auto & slot : slots) {
+                    if (slot.prompt.n_tokens() > 0 && slot.prompt_save(*prompt_cache)) {
+                        saved_slots++;
+                    }
+                    slot.prompt.clear();
+                }
+                prompt_cache->update();
+                sleep_kv_states.store(prompt_cache->states.size(), std::memory_order_release);
+                sleep_kv_bytes.store(prompt_cache->size(), std::memory_order_release);
+                SRV_INF("sleep: preserved %zu slot(s) in RAM KV cache (%zu total states, %.1f MiB)\n",
+                        saved_slots, prompt_cache->states.size(), prompt_cache->size() / (1024.0 * 1024.0));
+            } else {
+                for (auto & slot : slots) {
+                    slot.prompt.clear();
+                }
+                sleep_kv_states.store(0, std::memory_order_release);
+                sleep_kv_bytes.store(0, std::memory_order_release);
+            }
+            prune_vision_cache();
             destroy();
         } else {
-            SRV_INF("%s", "server is exiting sleeping state\n");
+            SRV_INF("%s", "server is exiting sleeping state (reloading model, keeping saved RAM KV)\n");
             if (!load_model(params_base)) {
                 GGML_ABORT("failed to reload model after sleeping");
             }
+            // load_model() builds a fresh context with reserve_mib = 0; drop any pre-sleep user reserve
+            // so ensure_mmproj_loaded() does not add it on top of the new context's delta.
+            active_vram_reserve_mib.store(0, std::memory_order_release);
+            mmproj_vram_held_mib.store(0, std::memory_order_release);
+            sleep_kv_states.store(prompt_cache ? prompt_cache->states.size() : 0, std::memory_order_release);
+            sleep_kv_bytes.store(prompt_cache ? prompt_cache->size() : 0, std::memory_order_release);
+            SRV_INF("wake: RAM KV cache active (%zu states, %.1f MiB)\n",
+                    sleep_kv_states.load(std::memory_order_acquire),
+                    sleep_kv_bytes.load(std::memory_order_acquire) / (1024.0 * 1024.0));
         }
         sleeping = new_state;
     }
@@ -1642,9 +1766,24 @@ private:
             mmproj_usage_t_us = ggml_time_us() - t_start;
         }
 
-        // optionally fit mmproj memory usage
+        if (has_mmproj && !mmproj_usage.backend_mem_usage.empty()) {
+            size_t gpu_bytes = 0;
+            size_t all_bytes = 0;
+            for (const auto & [dev, sz] : mmproj_usage.backend_mem_usage) {
+                all_bytes += sz;
+                if (dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    gpu_bytes += sz;
+                }
+            }
+            mmproj_gpu_mem_bytes = std::max(gpu_bytes, all_bytes);
+            SRV_INF("[mtmd] measured mmproj memory usage: %.2f MiB GPU (%.2f MiB total)\n",
+                    gpu_bytes / (1024.0 * 1024.0), all_bytes / (1024.0 * 1024.0));
+        }
+
+        // optionally fit mmproj memory usage (skip permanent fit reservation when mmproj is loaded on-demand,
+        // so the MoE cache uses full VRAM while mmproj is unloaded and shrinks dynamically on image arrival)
         // on resume params_base already holds the margin from the first load
-        if (has_mmproj && params_base.fit_params && !is_resume) {
+        if (has_mmproj && params_base.fit_params && !is_resume && !params_base.mmproj_on_demand) {
             const auto & mmproj_mem = mmproj_usage.backend_mem_usage;
             const int64_t t_elapsed = mmproj_usage_t_us;
             if (!mmproj_mem.empty()) {
@@ -2047,9 +2186,11 @@ private:
             }
             SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
 
-            prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
+            if (!is_resume || !prompt_cache) {
+                prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
+            }
 
-            if (!params_base.cache_disk_path.empty()) {
+            if (!params_base.cache_disk_path.empty() && !prompt_cache->disk) {
                 const size_t limit_size = 1024ull*1024ull*(params_base.cache_disk_max_size_mib < 0 ? 0 : params_base.cache_disk_max_size_mib);
 
                 SRV_WRN("%s", "--cache-disk is experimental, its behavior and file format can change in the future\n");
@@ -2255,7 +2396,7 @@ private:
     std::vector<server_slot_info> get_slot_infos() const {
         std::vector<server_slot_info> res;
         for (const server_slot & slot : slots) {
-            res.push_back({ slot.id, slot.task.get(), slot.is_processing(), slot.t_last_used, &slot.prompt, slot.n_ctx });
+            res.push_back({ slot.id, slot.task.get(), slot.is_processing(), slot.t_last_used, &slot.prompt, slot.n_ctx, slot.session_id });
         }
         return res;
     }
@@ -2386,14 +2527,25 @@ private:
             slot.prompt_clear();
 
             // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
-            // the cache entry is kept on failure, so free those slots and retry once
-            if (params_base.kv_unified && params_base.cache_idle_slots) {
-                cache_idle_slots(slot.id);
+            // the cache entry is kept on failure, so free those slots and retry
+            if (params_base.kv_unified) {
+                if (params_base.cache_idle_slots) {
+                    cache_idle_slots(slot.id);
 
-                SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
+                    SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
 
-                if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
-                    slot.prompt_clear();
+                    if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+                        slot.prompt_clear();
+                    }
+                } else {
+                    while (try_clear_idle_slots(slot.id)) {
+                        SLT_INF(slot, "%s", "retrying prompt restore after saving/clearing idle LRU slot\n");
+
+                        if (slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+                            break;
+                        }
+                        slot.prompt_clear();
+                    }
                 }
             }
         }
@@ -2404,35 +2556,164 @@ private:
     }
 
     // return true if at least one slot has been cleared
-    // TODO: improve logic
-    //       - smarter decision which slot to clear (LRU or longest prompt?)
-    //       - move slot to level 2 cache instead of removing?
-    //       - instead of purging, try to store and resume later?
-    bool try_clear_idle_slots() {
-        bool res = false;
-
+    bool try_clear_idle_slots(int32_t id_slot_keep = -1) {
         if (!params_base.kv_unified) {
-            return res;
+            return false;
         }
 
+        // pick the least-recently-used idle slot that still holds KV tokens
+        server_slot * victim = nullptr;
         for (auto & slot : slots) {
-            if (slot.is_processing()) {
+            if (slot.id == id_slot_keep || slot.is_processing() || slot.prompt.n_tokens() == 0) {
                 continue;
             }
 
-            if (slot.prompt.n_tokens() > 0) {
-                SRV_WRN("purging slot %d with %zu tokens\n", slot.id, slot.prompt.tokens.size());
-
-                slot.prompt_clear();
-
-                res = true;
-
-                // clear slots one by one
-                break;
+            if (victim == nullptr || slot.t_last_used < victim->t_last_used) {
+                victim = &slot;
             }
         }
 
-        return res;
+        if (victim == nullptr) {
+            return false;
+        }
+
+        if (prompt_cache && params_base.cache_ram_mib != 0) {
+            SRV_INF("saving idle LRU slot %d (%zu tokens) to prompt cache before clearing unified KV\n",
+                    victim->id, victim->prompt.tokens.size());
+            if (victim->prompt_save(*prompt_cache)) {
+                prompt_cache->update();
+            }
+        } else {
+            SRV_WRN("purging idle LRU slot %d with %zu tokens\n",
+                    victim->id, victim->prompt.tokens.size());
+        }
+
+        victim->prompt_clear();
+
+        return true;
+    }
+
+    // in unified KV mode, reuse a longer common prefix already live in another slot via zero-copy seq_cp
+    bool try_share_prefix_from_other_slot(server_slot & slot, const server_tokens & input_tokens) {
+        if (!params_base.kv_unified || slots.size() < 2 || !slot.task) {
+            return false;
+        }
+        if (slot.task->is_parent() || slot.task->n_tokens_shared > 0 ||
+            slot.alora_invocation_start > 0 || slot.task->params.n_cache_reuse > 0 ||
+            slot.task->type != SERVER_TASK_TYPE_COMPLETION || input_tokens.has_mtmd) {
+            return false;
+        }
+
+        const bool is_hybrid_or_recr = llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt);
+
+        int32_t self_n_past = 0;
+        {
+            const int32_t self_common = slot.prompt.tokens.get_common_prefix(input_tokens);
+            if (self_common > 0 && self_common <= slot.prompt.n_tokens()) {
+                const auto self_pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+                if (self_pos_min != -1) {
+                    const bool self_has_new = self_common < slot.task->n_tokens();
+                    self_n_past = slot.prompt.get_reuse(self_common, self_has_new, n_swa_reuse, self_pos_min).n_past;
+                }
+            }
+        }
+
+        const int32_t min_share_tokens = 64;
+        server_slot * best_other = nullptr;
+        server_prompt_reuse best_reuse = {};
+
+        for (auto & other : slots) {
+            if (other.id == slot.id || other.state == SLOT_STATE_WAIT_OTHER ||
+                other.prompt.n_tokens() < min_share_tokens || other.prompt.tokens.has_mtmd) {
+                continue;
+            }
+            if (!are_lora_equal(other.prompt.lora, slot.lora)) {
+                continue;
+            }
+
+            const int32_t common = other.prompt.tokens.get_common_prefix(input_tokens);
+            if (common < min_share_tokens || common <= self_n_past || common <= best_reuse.n_past) {
+                continue;
+            }
+
+            const auto other_pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), other.id);
+            const auto other_pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), other.id);
+            if (other_pos_min == -1 || other_pos_max < 0) {
+                continue;
+            }
+
+            const int32_t other_decoded = (int32_t) other.prompt.tokens.size_up_to_pos(other_pos_max + 1);
+            const int32_t max_share = std::min({ common, other_decoded, slot.task->n_tokens() - 1 });
+            if (max_share < min_share_tokens || max_share <= self_n_past || max_share <= best_reuse.n_past) {
+                continue;
+            }
+
+            const llama_pos query_pos_min = is_hybrid_or_recr ? (other_pos_max + 2) : other_pos_min;
+            auto reuse = other.prompt.get_reuse(max_share, /*has_new_tokens=*/true, n_swa_reuse, query_pos_min);
+            if (reuse.n_past < min_share_tokens || reuse.n_past <= self_n_past || reuse.n_past <= best_reuse.n_past) {
+                continue;
+            }
+            if (reuse.pos_next <= 0 || other_pos_max < reuse.pos_next - 1) {
+                continue;
+            }
+
+            if (is_hybrid_or_recr && !reuse.ckpt) {
+                continue;
+            }
+
+            if (ctx_dft != nullptr) {
+                const auto dft_pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_dft), other.id);
+                const auto dft_pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), other.id);
+                if (dft_pos_min == -1 || dft_pos_max < reuse.pos_next - 2) {
+                    continue;
+                }
+                if (!reuse.ckpt && (dft_pos_min != 0 || other_decoded != reuse.n_past)) {
+                    continue;
+                }
+            }
+
+            best_other = &other;
+            best_reuse = reuse;
+        }
+
+        if (best_other == nullptr) {
+            return false;
+        }
+
+        if (slot.prompt.n_tokens() > 0 && prompt_cache && params_base.cache_ram_mib != 0) {
+            if (slot.prompt_save(*prompt_cache)) {
+                prompt_cache->update();
+            }
+        }
+
+        slot.mem.seq_rm(slot.id, -1, -1);
+        slot.mem.seq_cp(best_other->id, slot.id, -1, -1);
+
+        if (best_reuse.ckpt) {
+            const auto & cur = *best_reuse.ckpt;
+            if (!cur.load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
+                !cur.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+                SLT_WRN(slot, "failed to restore shared checkpoint from slot %d, falling back\n", best_other->id);
+                slot.mem.seq_rm(slot.id, -1, -1);
+                return false;
+            }
+            common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
+        } else if (spec != nullptr) {
+            std::vector<uint8_t> spec_state;
+            common_speculative_get_state(spec.get(), best_other->id, spec_state);
+            common_speculative_set_state(spec.get(), slot.id, spec_state);
+        }
+
+        slot.mem.seq_rm(slot.id, best_reuse.pos_next, -1);
+        slot.prompt = best_other->prompt.clone();
+        slot.prompt.tokens.keep_first(best_reuse.n_past);
+        slot.shares_cells        = true;
+        best_other->shares_cells = true;
+
+        SLT_INF(slot, "sharing %d cached prefix tokens from slot %d via unified KV seq_cp (pos [0, %d), ckpt=%s)\n",
+                best_reuse.n_past, best_other->id, best_reuse.pos_next, best_reuse.ckpt ? "yes" : "no");
+
+        return true;
     }
 
     std::vector<common_adapter_lora_info> construct_lora_list(const std::map<int, float> & config) const {
@@ -2517,6 +2798,9 @@ private:
         }
 
         slot.prompt.lora = slot.lora;
+        if (!task.session_id.empty()) {
+            slot.session_id = task.session_id;
+        }
 
         slot.prompt.n_system = -1;
         slot.prompt.last_user_pos = task.params.message_spans.last_user_message_pos();
@@ -3902,6 +4186,7 @@ private:
                         slot->prompt.tokens = std::move(restored);
                     } catch (const std::exception & err) {
                         slot->prompt_clear();
+                        slot->session_id.clear();
                         send_error(task, std::string("Unable to restore slot: ") + err.what(), ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
@@ -3942,6 +4227,7 @@ private:
                     const size_t n_erased = slot->prompt.tokens.size();
 
                     slot->prompt_clear();
+                    slot->session_id.clear();
 
                     auto res = std::make_unique<server_task_result_slot_erase>();
                     res->id       = task.id;
@@ -3993,6 +4279,54 @@ private:
                     auto res = std::make_unique<server_task_result_mmproj_ensure>();
                     res->id     = task.id;
                     res->loaded = ensure_mmproj_loaded();
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_VRAM_STATUS:
+                {
+                    auto res = std::make_unique<server_task_result_vram_status>();
+                    res->id = task.id;
+                    if (ctx_tgt != nullptr) {
+                        llama_moe_cache_vram_get_status(ctx_tgt, &res->status);
+                    }
+                    res->user_reserve_mib = active_vram_reserve_mib.load(std::memory_order_acquire);
+                    res->mmproj_hold_mib  = mmproj_vram_held_mib.load(std::memory_order_acquire);
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_VRAM_RESIZE:
+                {
+                    bool any_busy = false;
+                    for (const auto & slot : slots) {
+                        if (slot.is_processing()) {
+                            any_busy = true;
+                            break;
+                        }
+                    }
+                    if (any_busy) {
+                        queue_tasks.defer(std::move(task));
+                        break;
+                    }
+                    if (ctx_tgt == nullptr) {
+                        send_error(task, "model context is not loaded", ERROR_TYPE_UNAVAILABLE);
+                        break;
+                    }
+                    const int64_t req_user_res = task.vram_reserve_mib < 0 ? 0 : task.vram_reserve_mib;
+                    const int64_t mm_hold      = mmproj_vram_held_mib.load(std::memory_order_acquire);
+                    const int64_t eff_res      = req_user_res + mm_hold;
+                    const int32_t rc = llama_moe_cache_vram_resize(ctx_tgt, task.vram_device_idx, eff_res);
+                    if (ctx_dft != nullptr) {
+                        llama_context_invalidate_graphs(ctx_dft);
+                    }
+                    if (rc < 0) {
+                        send_error(task, rc == -2 ? "VRAM resize allocation failed (rolled back to previous cache size)" : "MoE cache is not active or invalid device index",
+                                   rc == -2 ? ERROR_TYPE_SERVER : ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+                    active_vram_reserve_mib.store(req_user_res, std::memory_order_release);
+                    auto res = std::make_unique<server_task_result_vram_status>();
+                    res->id = task.id;
+                    llama_moe_cache_vram_get_status(ctx_tgt, &res->status);
+                    res->user_reserve_mib = req_user_res;
+                    res->mmproj_hold_mib  = mm_hold;
                     queue_results.send(std::move(res));
                 } break;
             case SERVER_TASK_TYPE_STATUS:
@@ -4105,6 +4439,7 @@ private:
 
                         slot_details_json.push_back(json {
                             {"id",                slot.id},
+                            {"session_id",        slot.session_id},
                             {"state",             s_state},
                             {"phase",             s_state},
                             {"n_ctx",             slot.n_ctx},
@@ -4259,16 +4594,63 @@ private:
                             {"misses",         vc.misses},
                             {"pruned",         vc.pruned},
                         }},
-                        {"vram", {
-                            {"active",  false},
-                            {"elastic", false},
-                        }},
+                        {"vram", [&]() -> json {
+                            llama_moe_cache_vram_status vst = {};
+                            const bool vok = ctx_tgt != nullptr && llama_moe_cache_vram_get_status(ctx_tgt, &vst) && vst.active;
+                            const uint64_t tot = vst.cache_hits + vst.cache_misses;
+                            const double hr = tot > 0 ? (double) vst.cache_hits / (double) tot : 0.0;
+                            return json {
+                                {"active",                vok},
+                                {"elastic",               vok},
+                                {"reserve_mib",           vst.reserve_mib},
+                                {"user_reserve_mib",      active_vram_reserve_mib.load(std::memory_order_acquire)},
+                                {"mmproj_hold_mib",       mmproj_vram_held_mib.load(std::memory_order_acquire)},
+                                {"expert_cache_mib",      (int64_t) (vst.expert_cache_bytes      / (1024ULL * 1024ULL))},
+                                {"expert_cache_full_mib", (int64_t) (vst.expert_cache_full_bytes / (1024ULL * 1024ULL))},
+                                {"expert_slots",          vst.expert_slots},
+                                {"expert_slots_full",     vst.expert_slots_full},
+                                {"vram_free_mib",         (int64_t) (vst.vram_free_bytes  / (1024ULL * 1024ULL))},
+                                {"vram_total_mib",        (int64_t) (vst.vram_total_bytes / (1024ULL * 1024ULL))},
+                                {"borrow_active",         vst.borrow_active},
+                                {"borrow_mib",            (int64_t) (vst.borrow_bytes / (1024ULL * 1024ULL))},
+                                {"borrow_slots",          vst.borrow_slots},
+                                {"cache_hits",            vst.cache_hits},
+                                {"cache_misses",          vst.cache_misses},
+                                {"cache_cpu",             vst.cache_cpu},
+                                {"hit_rate",              hr},
+                            };
+                        }()},
+                        {"experts_map", [&]() -> json {
+                            llama_moe_cache_expert_map em = {};
+                            if (ctx_tgt == nullptr || !llama_moe_cache_sample_map(ctx_tgt, &em, 240) || em.n_cells <= 0) {
+                                return nullptr;
+                            }
+                            json tiers = json::array();
+                            json heats = json::array();
+                            json misses = json::array();
+                            for (int32_t i = 0; i < em.n_cells; ++i) {
+                                tiers.push_back((int) em.tier[i]);
+                                heats.push_back((int) em.heat[i]);
+                                misses.push_back((int) em.miss[i]);
+                            }
+                            return json {
+                                {"total",          em.n_total},
+                                {"vram",           em.n_vram},
+                                {"ram",            em.n_ram},
+                                {"disk",           em.n_disk},
+                                {"pinned_mib",     (int64_t) (em.pinned_bytes     / (1024ULL * 1024ULL))},
+                                {"total_blob_mib", (int64_t) (em.total_blob_bytes / (1024ULL * 1024ULL))},
+                                {"tier",           std::move(tiers)},
+                                {"heat",           std::move(heats)},
+                                {"miss",           std::move(misses)},
+                            };
+                        }()},
                         {"mmproj", {
                             {"configured",     !mmproj_path_saved.empty() || mctx != nullptr},
                             {"on_demand",      params_base.mmproj_on_demand},
                             {"loaded",         mctx != nullptr},
                             {"on_gpu",         mmproj_loaded_on_gpu},
-                            {"vram_held_mib",  0},
+                            {"vram_held_mib",  mmproj_vram_held_mib.load(std::memory_order_acquire)},
                             {"idle_timeout_s", params_base.mmproj_idle_timeout},
                         }},
                         {"tps", {
@@ -4285,7 +4667,6 @@ private:
                         }},
                         {"slot_details", std::move(slot_details_json)},
                         {"requests",     reqs_json},
-                        {"experts_map",  nullptr},
                         {"engram_map",   nullptr},
                     };
                     queue_results.send(std::move(res));
@@ -5001,6 +5382,9 @@ private:
 
                             // an encoder-decoder model processes the prompt again, so its media chunks go to the encoder again
                             if (slot.task->params.cache_prompt && !slot.task->is_stateless() && !is_enc_dec) {
+                                // in unified KV mode, check if another live slot already holds a longer reusable prefix
+                                try_share_prefix_from_other_slot(slot, input_tokens);
+
                                 // reuse any previously computed tokens that are common with the new prompt
                                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
 
@@ -6283,10 +6667,11 @@ struct server_res_generator : server_res_spipe {
     server_queue * queue_awake = nullptr; // set while this response keeps the server awake
     server_res_generator(server_queue & queue_tasks, server_response & queue_results, int sleep_idle_seconds, bool bypass_sleep = false)
             : rd(queue_tasks, queue_results, HTTP_POLLING_SECONDS) {
-        // fast path in case sleeping is disabled
-        bypass_sleep |= sleep_idle_seconds < 0;
+        (void) sleep_idle_seconds;
         if (!bypass_sleep) {
-            queue_tasks.wait_until_no_sleep();
+            if (!queue_tasks.try_wait_until_no_sleep()) {
+                throw server_sleeping_error("server is sleeping (call POST /wake to resume)");
+            }
             queue_awake = &queue_tasks;
         }
     }
@@ -6434,6 +6819,38 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             task.apply_chat_session(chat_session);
 
             task.id_slot = json_value(data, "id_slot", -1);
+            if (!req.headers.empty()) {
+                static const char * k_session_headers[] = {
+                    "x-claude-code-session-id",
+                    "x-opencode-session-id",
+                    "x-llm-flow-id",
+                    "x-session-id",
+                    "x-session-affinity",
+                    "x-grok-conv-id",
+                };
+                for (const char * want : k_session_headers) {
+                    for (const auto & [hk, hv] : req.headers) {
+                        if (hv.empty()) {
+                            continue;
+                        }
+                        std::string lk = hk;
+                        std::transform(lk.begin(), lk.end(), lk.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+                        if (lk == want) {
+                            std::string trimmed = hv;
+                            while (!trimmed.empty() && std::isspace((unsigned char) trimmed.front())) trimmed.erase(trimmed.begin());
+                            while (!trimmed.empty() && std::isspace((unsigned char) trimmed.back()))  trimmed.pop_back();
+                            if (!trimmed.empty()) {
+                                if (trimmed.size() > 128) trimmed.resize(128);
+                                task.session_id = std::move(trimmed);
+                                break;
+                            }
+                        }
+                    }
+                    if (!task.session_id.empty()) {
+                        break;
+                    }
+                }
+            }
             sse_ping_interval = task.params.sse_ping_interval;
 
             // OAI-compat
@@ -7749,6 +8166,84 @@ void server_routes::init_routes() {
         return res;
     };
 
+    this->get_vram = [this](const server_http_req & req) {
+        auto res = create_response(/* bypass_sleep */ true);
+        auto & rd = res->rd;
+        {
+            server_task task(SERVER_TASK_TYPE_VRAM_STATUS);
+            task.id = rd.get_new_id();
+            rd.post_task(std::move(task), true);
+        }
+        auto result = rd.next(req.should_stop);
+        if (!result) {
+            return res;
+        }
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+        res->ok(result->to_json());
+        return res;
+    };
+
+    this->post_vram = [this](const server_http_req & req) {
+        auto res = create_response();
+        json body;
+        try {
+            body = json::parse(req.body);
+        } catch (const std::exception &) {
+            res->error(format_error_response("Request body must be valid JSON", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        if (!body.is_object() || !body.contains("reserve_mib")) {
+            res->error(format_error_response("Missing required field: reserve_mib", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+
+        int64_t reserve_mib = 0;
+        const auto & rv = body.at("reserve_mib");
+        if (rv.is_null()) {
+            reserve_mib = -1;
+        } else if (rv.is_number_integer() && rv.get<int64_t>() >= 0) {
+            reserve_mib = rv.get<int64_t>();
+        } else {
+            res->error(format_error_response("reserve_mib must be a non-negative integer or null", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+
+        int32_t device_idx = -1;
+        if (body.contains("device") && !body.at("device").is_null()) {
+            if (rv.is_null()) {
+                res->error(format_error_response("device requires an explicit numeric reserve_mib", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            if (!body.at("device").is_number_integer() || body.at("device").get<int32_t>() < 0) {
+                res->error(format_error_response("device must be a non-negative integer", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            device_idx = body.at("device").get<int32_t>();
+        }
+
+        auto & rd = res->rd;
+        {
+            server_task task(SERVER_TASK_TYPE_VRAM_RESIZE);
+            task.id               = rd.get_new_id();
+            task.vram_reserve_mib = reserve_mib;
+            task.vram_device_idx  = device_idx;
+            rd.post_task(std::move(task));
+        }
+        auto result = rd.next(req.should_stop);
+        if (!result) {
+            return res;
+        }
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+        res->ok(result->to_json());
+        return res;
+    };
+
     this->get_status = [this](const server_http_req & req) -> server_http_res_ptr {
         if (queue_tasks.is_sleeping()) {
             auto res = std::make_unique<server_http_res>();
@@ -7759,6 +8254,7 @@ void server_routes::init_routes() {
             const auto vc = ctx_server.vision_cache.get_stats();
             st["status"] = "sleeping";
             st["sleeping"] = true;
+            st["manual_sleep"] = queue_tasks.is_manual_sleep();
             st["model"] = json {
                 {"name",       model_label},
                 {"n_ctx",      (int32_t) params.n_ctx},
@@ -7767,6 +8263,12 @@ void server_routes::init_routes() {
                 {"spec_max",   params.speculative.draft.n_max},
             };
             st["live"]["state"] = "sleeping";
+            st["sleep"] = json {
+                {"sleeping",        true},
+                {"manual_sleep",    queue_tasks.is_manual_sleep()},
+                {"kv_states_saved", ctx_server.sleep_kv_states.load(std::memory_order_acquire)},
+                {"kv_cache_mib",    ctx_server.sleep_kv_bytes.load(std::memory_order_acquire) / (1024.0 * 1024.0)},
+            };
             st["vision_cache"] = json {
                 {"embd_entries",   vc.embd_entries},
                 {"layout_entries", vc.layout_entries},
@@ -7862,6 +8364,59 @@ void server_routes::init_routes() {
         } else {
             res->data = safe_json_to_str(monitor_store::global_transcripts().list_json());
         }
+        return res;
+    };
+
+    this->post_sleep = [this](const server_http_req & req) {
+        auto res = std::make_unique<server_http_res>();
+        bool allow_auto_wake = false;
+        if (!req.body.empty()) {
+            try {
+                const json body = json::parse(req.body);
+                allow_auto_wake = json_value(body, "auto_wake", false);
+            } catch (const std::exception &) {
+                // ignore empty / non-JSON body
+            }
+        }
+        if (!queue_tasks.request_sleep(allow_auto_wake)) {
+            res->status = 409;
+            res->data = safe_json_to_str(json{
+                {"status", "busy"},
+                {"error",  "cannot sleep while requests are in flight"},
+            });
+            return res;
+        }
+        const auto vc = ctx_server.vision_cache.get_stats();
+        res->status = 200;
+        res->data = safe_json_to_str(json{
+            {"status",          "sleeping"},
+            {"auto_wake",       allow_auto_wake},
+            {"kv_states_saved", ctx_server.sleep_kv_states.load(std::memory_order_acquire)},
+            {"kv_cache_mib",    ctx_server.sleep_kv_bytes.load(std::memory_order_acquire) / (1024.0 * 1024.0)},
+            {"vision_entries",  vc.embd_entries},
+        });
+        return res;
+    };
+
+    this->post_wake = [this](const server_http_req &) {
+        auto res = std::make_unique<server_http_res>();
+        const int64_t t0 = ggml_time_ms();
+        if (!queue_tasks.request_wake()) {
+            res->status = 500;
+            res->data = safe_json_to_str(json{
+                {"status", "error"},
+                {"error",  "failed to wake server"},
+            });
+            return res;
+        }
+        const double wake_ms = (double) (ggml_time_ms() - t0);
+        res->status = 200;
+        res->data = safe_json_to_str(json{
+            {"status",          "ready"},
+            {"wake_ms",         wake_ms},
+            {"kv_states_saved", ctx_server.sleep_kv_states.load(std::memory_order_acquire)},
+            {"kv_cache_mib",    ctx_server.sleep_kv_bytes.load(std::memory_order_acquire) / (1024.0 * 1024.0)},
+        });
         return res;
     };
 

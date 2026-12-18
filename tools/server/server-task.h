@@ -33,6 +33,8 @@ enum server_task_type {
     SERVER_TASK_TYPE_SET_LORA,
     SERVER_TASK_TYPE_TTS,
     SERVER_TASK_TYPE_MMPROJ_ENSURE,
+    SERVER_TASK_TYPE_VRAM_STATUS,
+    SERVER_TASK_TYPE_VRAM_RESIZE,
     SERVER_TASK_TYPE_STATUS,
 };
 
@@ -181,6 +183,9 @@ struct server_task {
     int id_target = -1;
     int id_slot   = -1;
 
+    // optional coding-agent / client session affinity tag (from X-Session-Id etc.)
+    std::string session_id;
+
     // used by parallel sampling (multiple completions from same prompt)
     int id_parent  = -1;
     // temporary store of child tasks for scheduling
@@ -253,7 +258,11 @@ struct server_task {
     decision decision;
 
     // used by SERVER_TASK_TYPE_SET_LORA
-    std::map<int, float> set_lora; // mapping adapter ID -> scale
+    std::map<int, float> set_lora;
+
+    // used by SERVER_TASK_TYPE_VRAM_RESIZE
+    int64_t vram_reserve_mib = 0;
+    int32_t vram_device_idx  = -1; // mapping adapter ID -> scale
 
     // used by SERVER_TASK_TYPE_TTS
     mtmd_helper::gen_audio::inp tts_inp;
@@ -704,6 +713,14 @@ struct server_task_result_apply_lora : server_task_result {
 struct server_task_result_mmproj_ensure : server_task_result {
     bool loaded = false;
     virtual json to_json() override;
+};
+
+struct server_task_result_vram_status : server_task_result {
+    llama_moe_cache_vram_status status = {};
+    int64_t user_reserve_mib = 0;
+    int64_t mmproj_hold_mib  = 0;
+
+    json to_json() override;
 };
 
 struct server_task_result_status : server_task_result {

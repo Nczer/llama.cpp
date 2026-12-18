@@ -1882,6 +1882,53 @@ json server_task_result_mmproj_ensure::to_json() {
     return json {{ "loaded", loaded }};
 }
 
+json server_task_result_vram_status::to_json() {
+    json devs = json::array();
+    for (int32_t i = 0; i < status.n_devices; ++i) {
+        const auto & d = status.devices[i];
+        devs.push_back(json {
+            {"device",                d.device_idx},
+            {"name",                  d.device_name},
+            {"expert_cache_mib",      (int64_t) (d.expert_cache_bytes      / (1024ULL * 1024ULL))},
+            {"expert_cache_full_mib", (int64_t) (d.expert_cache_full_bytes / (1024ULL * 1024ULL))},
+            {"expert_slots",          d.expert_slots},
+            {"expert_slots_full",     d.expert_slots_full},
+            {"reserve_mib",           d.reserve_mib},
+            {"vram_free_mib",         (int64_t) (d.vram_free_bytes  / (1024ULL * 1024ULL))},
+            {"vram_total_mib",        (int64_t) (d.vram_total_bytes / (1024ULL * 1024ULL))},
+            {"borrow_active",         d.borrow_active},
+            {"borrow_mib",            (int64_t) (d.borrow_bytes / (1024ULL * 1024ULL))},
+            {"borrow_slots",          d.borrow_slots},
+        });
+    }
+    const uint64_t total_lookups = status.cache_hits + status.cache_misses;
+    const double hit_rate = total_lookups > 0 ? (double) status.cache_hits / (double) total_lookups : 0.0;
+    return json {
+        {"active",                status.active},
+        {"elastic",               status.active},
+        {"reserve_mib",           status.reserve_mib},
+        {"user_reserve_mib",      user_reserve_mib},
+        {"mmproj_hold_mib",       mmproj_hold_mib},
+        {"expert_cache_mib",      (int64_t) (status.expert_cache_bytes      / (1024ULL * 1024ULL))},
+        {"expert_cache_full_mib", (int64_t) (status.expert_cache_full_bytes / (1024ULL * 1024ULL))},
+        {"expert_slots",          status.expert_slots},
+        {"expert_slots_full",     status.expert_slots_full},
+        {"vram_free_mib",         (int64_t) (status.vram_free_bytes  / (1024ULL * 1024ULL))},
+        {"vram_total_mib",        (int64_t) (status.vram_total_bytes / (1024ULL * 1024ULL))},
+        {"borrow_active",         status.borrow_active},
+        {"borrow_mib",            (int64_t) (status.borrow_bytes / (1024ULL * 1024ULL))},
+        {"borrow_slots",          status.borrow_slots},
+        {"cache_hits",            status.cache_hits},
+        {"cache_misses",          status.cache_misses},
+        {"cache_cpu",             status.cache_cpu},
+        {"hit_rate",              hit_rate},
+        {"expert_cache_bytes",    status.expert_cache_bytes},
+        {"vram_free_bytes",       status.vram_free_bytes},
+        {"vram_total_bytes",      status.vram_total_bytes},
+        {"devices",               std::move(devs)},
+    };
+}
+
 json server_task_result_status::to_json() {
     return payload;
 }

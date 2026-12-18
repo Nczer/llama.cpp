@@ -409,6 +409,7 @@ extern "C" {
 
         size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
         float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
+        size_t moe_cache_pin_reserve_mib; // host RAM kept free in MiB when sizing the default MoE cache pin budget (0 = no reserve, default 6144) [EXPERIMENTAL]
 
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted
@@ -849,6 +850,60 @@ extern "C" {
     // Returns the largest position present in the memory for the specified sequence
     // Note that all positions in the range [pos_min, pos_max] are guaranteed to be present in the memory
     // Return -1 if the sequence is empty
+    // Dynamic MoE cache VRAM resize & telemetry
+    struct llama_moe_cache_vram_device_info {
+        int32_t  device_idx;
+        char     device_name[64];
+        uint64_t expert_cache_bytes;      // permanent MoE cache + dev state (excludes compute-buffer borrow)
+        uint64_t expert_cache_full_bytes; // permanent full capacity at reserve_mib == 0
+        int32_t  expert_slots;            // permanent slots only
+        int32_t  expert_slots_full;       // permanent full slots only
+        int64_t  reserve_mib;
+        uint64_t vram_free_bytes;
+        uint64_t vram_total_bytes;
+        bool     borrow_active;
+        uint64_t borrow_bytes;
+        int32_t  borrow_slots;
+    };
+
+    struct llama_moe_cache_vram_status {
+        bool     active;
+        int32_t  n_devices;
+        struct llama_moe_cache_vram_device_info devices[16];
+        uint64_t expert_cache_bytes;      // permanent only
+        uint64_t expert_cache_full_bytes; // permanent only
+        int32_t  expert_slots;            // permanent only
+        int32_t  expert_slots_full;       // permanent only
+        int64_t  reserve_mib;
+        uint64_t vram_free_bytes;
+        uint64_t vram_total_bytes;
+        bool     borrow_active;
+        uint64_t borrow_bytes;
+        int32_t  borrow_slots;
+        uint64_t cache_hits;
+        uint64_t cache_misses;
+        uint64_t cache_cpu;
+    };
+
+    #define LLAMA_MOE_CACHE_MAP_MAX_CELLS 640
+    struct llama_moe_cache_expert_map {
+        int32_t  n_cells;
+        int32_t  n_total;
+        int32_t  n_vram;
+        int32_t  n_ram;
+        int32_t  n_disk;
+        uint64_t pinned_bytes;
+        uint64_t total_blob_bytes;
+        uint8_t  tier[LLAMA_MOE_CACHE_MAP_MAX_CELLS]; // 0 = VRAM, 1 = pinned RAM, 2 = unpinned mmap
+        uint8_t  heat[LLAMA_MOE_CACHE_MAP_MAX_CELLS]; // 0..15 decayed CRF heat
+        uint8_t  miss[LLAMA_MOE_CACHE_MAP_MAX_CELLS]; // 1 if recently missed (last 2 tokens & not in VRAM)
+    };
+
+    LLAMA_API int32_t llama_moe_cache_vram_resize(struct llama_context * ctx, int32_t device_idx, int64_t reserve_mib);
+    LLAMA_API bool    llama_moe_cache_vram_get_status(struct llama_context * ctx, struct llama_moe_cache_vram_status * status);
+    LLAMA_API bool    llama_moe_cache_sample_map(struct llama_context * ctx, struct llama_moe_cache_expert_map * out_map, int32_t max_cells);
+    LLAMA_API void    llama_context_invalidate_graphs(struct llama_context * ctx);
+
     LLAMA_API llama_pos llama_memory_seq_pos_max(
             llama_memory_t mem,
               llama_seq_id seq_id);

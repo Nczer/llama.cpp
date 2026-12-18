@@ -402,6 +402,7 @@ llama_context::llama_context(
 
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+    cparams.moe_cache_pin_reserve_mib = params.moe_cache_pin_reserve_mib;
 
     // resolved after flash attention, see resolve_fused_ops()
     {
@@ -644,7 +645,7 @@ llama_context::llama_context(
         }
 
         if (cparams.moe_cache_size > 0) {
-            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
+            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share, cparams.moe_cache_pin_reserve_mib);
         } else if (llama_moe_cache::required(model)) {
             throw std::runtime_error("the experts that are not in host memory need a MoE cache (moe_cache_size > 0)");
         }
@@ -1202,6 +1203,39 @@ void llama_context::synchronize() {
 
 const llama_model & llama_context::get_model() const {
     return model;
+}
+
+void llama_context::invalidate_graphs() {
+    for (auto & res : gf_res_prev) {
+        if (res) {
+            res->reset();
+        }
+    }
+    gf_res_prev_active = nullptr;
+}
+
+int32_t llama_context::moe_cache_vram_resize(int32_t device_idx, int64_t reserve_mib) {
+    if (!moe_cache) {
+        return -1;
+    }
+    invalidate_graphs();
+    return moe_cache->vram_resize(device_idx, reserve_mib);
+}
+
+bool llama_context::moe_cache_vram_get_status(llama_moe_cache_vram_status & status) const {
+    if (!moe_cache) {
+        memset(&status, 0, sizeof(status));
+        return false;
+    }
+    return moe_cache->vram_get_status(status);
+}
+
+bool llama_context::moe_cache_sample_map(llama_moe_cache_expert_map & out_map, int32_t max_cells) const {
+    if (!moe_cache) {
+        memset(&out_map, 0, sizeof(out_map));
+        return false;
+    }
+    return moe_cache->sample_map(out_map, max_cells);
 }
 
 const llama_cparams & llama_context::get_cparams() const {
@@ -4915,6 +4949,7 @@ llama_context_params llama_context_default_params() {
         /*.type_v                      =*/ GGML_TYPE_F16,
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
+        /*.moe_cache_pin_reserve_mib   =*/ 6144,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,
@@ -5442,6 +5477,33 @@ llama_pos llama_memory_seq_pos_min(
     }
 
     return mem->seq_pos_min(seq_id);
+}
+
+int32_t llama_moe_cache_vram_resize(struct llama_context * ctx, int32_t device_idx, int64_t reserve_mib) {
+    if (!ctx) {
+        return -1;
+    }
+    return ctx->moe_cache_vram_resize(device_idx, reserve_mib);
+}
+
+bool llama_moe_cache_vram_get_status(struct llama_context * ctx, struct llama_moe_cache_vram_status * status) {
+    if (!ctx || !status) {
+        return false;
+    }
+    return ctx->moe_cache_vram_get_status(*status);
+}
+
+bool llama_moe_cache_sample_map(struct llama_context * ctx, struct llama_moe_cache_expert_map * out_map, int32_t max_cells) {
+    if (!ctx || !out_map) {
+        return false;
+    }
+    return ctx->moe_cache_sample_map(*out_map, max_cells);
+}
+
+void llama_context_invalidate_graphs(struct llama_context * ctx) {
+    if (ctx) {
+        ctx->invalidate_graphs();
+    }
 }
 
 llama_pos llama_memory_seq_pos_max(

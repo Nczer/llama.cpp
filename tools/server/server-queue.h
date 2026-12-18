@@ -17,7 +17,9 @@ private:
     int id = 0;
     bool running  = true; // set to false by terminate(), also before start_loop()
     bool sleeping = false;
-    bool req_stop_sleeping = false;
+    bool req_start_sleeping = false;
+    bool req_stop_sleeping  = false;
+    bool manual_sleep       = false;
     int64_t time_last_task = 0;
     int n_inflight = 0; // requests that keep the server awake, see wait_until_no_sleep()
 
@@ -71,12 +73,26 @@ public:
     // the server then stays awake until the caller calls release_inflight()
     void wait_until_no_sleep();
 
+    // like wait_until_no_sleep(), but returns false without waking if in manual_sleep mode
+    bool try_wait_until_no_sleep();
+
+    // explicitly enter sleep (returns false if busy or terminated; blocks until sleeping callbacks finish)
+    bool request_sleep(bool allow_auto_wake = false);
+
+    // explicitly exit sleep (blocks until wake callbacks finish)
+    bool request_wake();
+
     // let the server sleep again once the caller no longer uses the server state
     void release_inflight();
 
     bool is_sleeping() {
         std::unique_lock<std::mutex> lock(mutex_tasks);
         return sleeping;
+    }
+
+    bool is_manual_sleep() {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        return sleeping && manual_sleep;
     }
 
     // end the start_loop routine
