@@ -4303,6 +4303,24 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
+static void ggml_backend_cuda_ashlar_copy_2d_async(
+        ggml_backend_t backend,
+        ggml_tensor * dst, size_t dst_off, size_t dst_pitch,
+        const ggml_tensor * src, size_t src_off, size_t src_pitch,
+        size_t width, size_t count, bool is_d2d) {
+    if (width == 0 || count == 0 || dst == nullptr || src == nullptr || dst->data == nullptr || src->data == nullptr) {
+        return;
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+    CUDA_CHECK(cudaMemcpy2DAsync(
+        (uint8_t *) dst->data + dst_off, dst_pitch,
+        (const uint8_t *) src->data + src_off, src_pitch,
+        width, count,
+        is_d2d ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice,
+        cuda_ctx->stream()));
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
@@ -4327,6 +4345,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
+    }
+    if (strcmp(name, "ggml_backend_ashlar_copy_2d_async") == 0) {
+        return (void *)ggml_backend_cuda_ashlar_copy_2d_async;
     }
     return nullptr;
 }

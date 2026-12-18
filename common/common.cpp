@@ -1557,10 +1557,20 @@ void common_moe_cache_fit(common_params & params) {
         igpu = igpu || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU;
     }
     const int64_t ram_avail = (int64_t) llama_get_memory_available();
+    bool has_ashlar_blobs = false;
+    if (!paths.empty()) {
+        std::error_code ec;
+        has_ashlar_blobs = std::filesystem::exists(
+            std::filesystem::path(paths[0]).parent_path() / "model.experts.blobs", ec);
+    }
     const int64_t ram_need  = host_model + (int64_t) (m.mem.back().context + m.mem.back().compute);
     std::string line_load = string_format("%s, kept as given", llama_load_mode_name(params.load_mode));
     if (!keep.load_mode) {
-        if (cuda && !params.no_host && ram_avail > 0 && ram_need + 4096*MiB <= ram_avail) {
+        if (has_ashlar_blobs) {
+            // Ashlar 1-DMA blob banks require mmap; LLAMA_LOAD_MODE_AUTO keeps mmap and pins blobs in place via cudaHostRegister
+            params.load_mode = LLAMA_LOAD_MODE_AUTO;
+            line_load = "auto (Ashlar model.experts.blobs detected — keeping mmap + in-place pinning for 1-DMA blob banks)";
+        } else if (cuda && !params.no_host && ram_avail > 0 && ram_need + 4096*MiB <= ram_avail) {
             // without direct I/O the file stays in the page cache and the next load is fast, if the RAM holds it next to the pinned copy
             params.load_mode = 2*ram_need + 4096*MiB <= ram_avail ? LLAMA_LOAD_MODE_NONE : LLAMA_LOAD_MODE_DIRECT_IO;
             line_load = string_format("%s (%" PRId64 " MiB of host weights in pinned memory, %" PRId64 " MiB of RAM available)",
@@ -1570,9 +1580,13 @@ void common_moe_cache_fit(common_params & params) {
                 !cuda ? "pinned host experts only help the CUDA backend" :
                 params.no_host ? "--no-host" : "the host weights + 4096 MiB do not fit in the available RAM");
         }
+    } else if (has_ashlar_blobs && (params.load_mode == LLAMA_LOAD_MODE_DIRECT_IO || params.load_mode == LLAMA_LOAD_MODE_NONE || params.load_mode == LLAMA_LOAD_MODE_MLOCK)) {
+        LOG_WRN("%s: Ashlar model.experts.blobs present, but --load-mode %s disables mmap and de-interleaves blobs (1-DMA disabled); use --load-mode auto\n",
+            __func__, llama_load_mode_name(params.load_mode));
     }
     const bool pinned = cuda && !params.no_host && (params.load_mode == LLAMA_LOAD_MODE_NONE ||
-        params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_DIRECT_IO);
+        params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_DIRECT_IO ||
+        (has_ashlar_blobs && params.load_mode == LLAMA_LOAD_MODE_AUTO));
 
     // CPU share: not chosen here, it stays 0. Whether the CPU helps with the misses depends on the machine (its RAM against the
     // link to the device, what the calls of the host cost) and is not measured here: scripts/moe-cache-tune.py measures it

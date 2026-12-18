@@ -448,9 +448,17 @@ private:
 
     // state of sched_copy_experts, reset before each graph compute
     struct copy_experts_info {
+        using ashlar_copy_2d_fn = void (*)(
+            ggml_backend_t,
+            ggml_tensor *, size_t, size_t,
+            const ggml_tensor *, size_t, size_t,
+            size_t, size_t, bool);
+
         const ggml_tensor *  ids = nullptr;
         std::vector<int32_t> ids_data;
         std::vector<bool>    used;
+        ggml_backend_t       copy_2d_backend = nullptr;
+        ashlar_copy_2d_fn    copy_2d_fn      = nullptr;
 
         void reset() {
             ids = nullptr;
