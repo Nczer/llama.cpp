@@ -645,6 +645,9 @@ struct common_params {
     // multimodal models (see tools/mtmd)
     struct common_params_model mmproj;
     bool mmproj_use_gpu = true;                 // use GPU for multimodal model
+    bool    mmproj_on_demand    = false;        // lazy-load mmproj on first media request and unload when idle
+    int32_t mmproj_idle_timeout = 120;          // seconds of inactivity before unloading on-demand mmproj (0 = never)
+    int32_t mmproj_vram_reserve = 0;            // reserved for CLI compatibility
     ggml_backend_dev_t mmproj_device = nullptr; // GPU device to use for multimodal model
     bool no_mmproj = false;                     // explicitly disable multimodal model
     std::vector<std::string> image;             // path to image file(s) ; TODO: change the name to "media"

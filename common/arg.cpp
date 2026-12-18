@@ -2627,6 +2627,33 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples(mmproj_examples).set_env("LLAMA_ARG_MMPROJ_OFFLOAD"));
     add_opt(common_arg(
+        {"--mmproj-on-demand"},
+        "lazy-load mmproj on the first multimodal request and unload after idle timeout (default: disabled)",
+        [](common_params & params) {
+            params.mmproj_on_demand = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MMPROJ_ON_DEMAND"));
+    add_opt(common_arg(
+        {"--mmproj-idle-timeout"}, "SECONDS",
+        string_format("idle seconds without multimodal requests before unloading on-demand mmproj (default: %d, 0 = never unload)", params.mmproj_idle_timeout),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.mmproj_idle_timeout = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MMPROJ_IDLE_TIMEOUT"));
+    add_opt(common_arg(
+        {"--mmproj-vram-reserve"}, "MIB",
+        "accepted for launch-script compatibility (default: 0)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.mmproj_vram_reserve = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MMPROJ_VRAM_RESERVE"));
+    add_opt(common_arg(
         // note: "-mmdev" must sort after "--rpc" in the preset map, else RPC devices are not registered yet
         {"-mmdev", "--mmproj-device"}, "DEVICE",
         "device to use for multimodal projector (none = don't offload, default: follows --device)\n"

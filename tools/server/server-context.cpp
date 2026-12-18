@@ -1054,13 +1054,71 @@ static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch
     return try_decode();
 }
 
+// decode an mtmd chunk directly from cached vision embeddings (works even when slot.mctx == nullptr)
+static int decode_cached_mtmd_chunk(
+        const server_slot & slot,
+        const mtmd_input_chunk * chunk,
+        const server_vision_embd_entry & cached,
+        size_t & n_tokens_out) {
+    const auto chunk_type = mtmd_input_chunk_get_type(chunk);
+    if (chunk_type == MTMD_INPUT_CHUNK_TYPE_TEXT) {
+        return -1;
+    }
+    const size_t n_tokens = mtmd_input_chunk_get_n_tokens(chunk);
+    const size_t n_embd   = (size_t) llama_model_n_embd_inp(llama_get_model(slot.ctx_tgt));
+    if (n_tokens == 0 || cached.n_tokens != n_tokens || cached.n_embd != n_embd || cached.embd.size() < n_tokens * n_embd) {
+        return -1;
+    }
+    const llama_pos pos_0 = slot.prompt.tokens.pos_next();
+    const auto * image    = mtmd_input_chunk_get_tokens_image(chunk);
+    const int32_t n_batch = std::max<int32_t>(1, llama_n_batch(slot.ctx_tgt));
+
+    if (cached.use_non_causal) {
+        llama_set_causal_attn(slot.ctx_tgt, false);
+    }
+    struct non_causal_guard {
+        llama_context * ctx;
+        bool active;
+        ~non_causal_guard() {
+            if (active) {
+                llama_set_causal_attn(ctx, true);
+            }
+        }
+    } nc_guard { slot.ctx_tgt, cached.use_non_causal };
+
+    for (size_t off = 0; off < n_tokens; off += (size_t) n_batch) {
+        const size_t cur_n = std::min<size_t>((size_t) n_batch, n_tokens - off);
+        common_batch b(slot.ctx_tgt);
+        for (size_t i = 0; i < cur_n; ++i) {
+            const size_t idx = off + i;
+            const llama_pos p = pos_0 + (llama_pos) idx;
+            llama_pos pos[GGML_MROPE_SECTIONS] = { p, p, p, p };
+            if (cached.use_mrope && chunk_type == MTMD_INPUT_CHUNK_TYPE_IMAGE && image) {
+                const mtmd_decoder_pos rel = mtmd_image_tokens_get_decoder_pos(image, pos_0, idx);
+                pos[0] = rel.t;
+                pos[1] = rel.y;
+                pos[2] = rel.x;
+                pos[3] = rel.z;
+            }
+            b.add_embd({ cached.embd.data() + idx * n_embd, 1, n_embd }, pos, slot.id, false);
+        }
+        if (llama_process(slot.ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, b.get()) != 0) {
+            return -1;
+        }
+        if (slot.spec && !common_speculative_process(slot.spec, b)) {
+            return -1;
+        }
+    }
+    n_tokens_out = n_tokens;
+    return 0;
+}
+
 // add an encoded mtmd chunk to the batch of the text tokens, instead of decoding it on its own like process_mtmd_chunk()
 // embd is the output of the encoder for this chunk
 // returns false if the batch is full
-static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * chunk, const float * embd, server_batch & batch) {
+static bool add_mtmd_chunk_ext(const server_slot & slot, const mtmd_input_chunk * chunk, const float * embd, bool is_mrope, server_batch & batch) {
     // positions are the ones of mtmd_helper_decode_image_chunk()
     const auto * image    = mtmd_input_chunk_get_tokens_image(chunk);
-    const bool   is_mrope = mtmd_decode_use_mrope(slot.mctx);
     const size_t n_tokens = mtmd_input_chunk_get_n_tokens(chunk);
     const size_t n_embd   = batch.n_embd;
     const llama_pos pos_0 = slot.prompt.tokens.pos_next();
@@ -1080,6 +1138,10 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
         }
     }
     return true;
+}
+
+static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * chunk, const float * embd, server_batch & batch) {
+    return add_mtmd_chunk_ext(slot, chunk, embd, mtmd_decode_use_mrope(slot.mctx), batch);
 }
 
 //
@@ -1196,6 +1258,124 @@ private:
     int n_empty_consecutive = 0;
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
+    server_vision_cache vision_cache;
+
+    // On-demand mmproj state
+    std::string          mmproj_path_saved;
+    mtmd_context_params  mparams_saved         = mtmd_context_params_default();
+    bool                 mmproj_loaded_on_gpu  = false;
+    std::atomic<int64_t> t_mmproj_last_used_us {0};
+    std::atomic<int32_t> mmproj_in_flight      {0};
+    std::mutex           mtx_mmproj;
+
+    struct mmproj_flight_guard {
+        std::atomic<int32_t> & ctr;
+        std::atomic<int64_t> & ts;
+        mmproj_flight_guard(std::atomic<int32_t> & c, std::atomic<int64_t> & t) : ctr(c), ts(t) {
+            ctr.fetch_add(1, std::memory_order_acq_rel);
+        }
+        ~mmproj_flight_guard() {
+            ts.store(ggml_time_us(), std::memory_order_release);
+            ctr.fetch_sub(1, std::memory_order_acq_rel);
+        }
+    };
+
+    static bool json_prompt_has_media(const json & prompt) {
+        if (prompt.is_object()) {
+            if (prompt.contains("multimodal_data") && prompt["multimodal_data"].is_array() && !prompt["multimodal_data"].empty()) {
+                return true;
+            }
+        } else if (prompt.is_array()) {
+            for (const auto & item : prompt) {
+                if (item.is_object() && item.contains("multimodal_data") && item["multimodal_data"].is_array() && !item["multimodal_data"].empty()) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    bool ensure_mmproj_loaded() {
+        std::lock_guard<std::mutex> lock(mtx_mmproj);
+        if (mctx != nullptr) {
+            t_mmproj_last_used_us = ggml_time_us();
+            return true;
+        }
+        if (mmproj_path_saved.empty() || model_tgt == nullptr) {
+            return false;
+        }
+        const bool want_gpu = mparams_saved.use_gpu;
+        const std::string media_marker = get_media_marker();
+        mtmd_context_params load_params = mparams_saved;
+        load_params.media_marker = media_marker.c_str();
+
+        mctx = mtmd_init_from_file(mmproj_path_saved.c_str(), model_tgt, load_params);
+        mmproj_loaded_on_gpu = (mctx != nullptr) && want_gpu;
+
+        // Automatic CPU fallback if GPU mmproj failed to load (e.g. tight VRAM)
+        if (mctx == nullptr && want_gpu) {
+            SRV_WRN("%s", "[mmproj-on-demand] GPU mmproj load failed, falling back to CPU mmproj\n");
+            mtmd_context_params cpu_params = load_params;
+            cpu_params.use_gpu = false;
+            cpu_params.device  = nullptr;
+            mctx = mtmd_init_from_file(mmproj_path_saved.c_str(), model_tgt, cpu_params);
+            mmproj_loaded_on_gpu = false;
+        }
+
+        if (mctx != nullptr) {
+            for (auto & slot : slots) {
+                slot.mctx = mctx;
+            }
+            t_mmproj_last_used_us = ggml_time_us();
+            SRV_INF("[mmproj-on-demand] loaded '%s' on %s\n",
+                    mmproj_path_saved.c_str(), mmproj_loaded_on_gpu ? "GPU" : "CPU");
+            return true;
+        }
+        return false;
+    }
+
+    void maybe_unload_idle_mmproj() {
+        if (!params_base.mmproj_on_demand || params_base.mmproj_idle_timeout <= 0) {
+            return;
+        }
+        if (mmproj_in_flight.load(std::memory_order_acquire) > 0) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mtx_mmproj);
+        if (mctx == nullptr || mmproj_in_flight.load(std::memory_order_acquire) > 0) {
+            return;
+        }
+        const int64_t idle_us = ggml_time_us() - t_mmproj_last_used_us.load(std::memory_order_acquire);
+        if (idle_us < (int64_t) params_base.mmproj_idle_timeout * 1000000LL) {
+            return;
+        }
+        SRV_INF("[mmproj-on-demand] unloading idle mmproj after %.1f s\n", idle_us / 1e6);
+        mtmd_free(mctx);
+        mctx = nullptr;
+        for (auto & slot : slots) {
+            slot.mctx = nullptr;
+        }
+        mmproj_loaded_on_gpu = false;
+    }
+
+    void prune_vision_cache() {
+        std::unordered_set<std::string> live_ids;
+        for (const auto & slot : slots) {
+            slot.prompt.tokens.collect_media_ids(live_ids);
+            if (slot.task) {
+                slot.task->tokens.collect_media_ids(live_ids);
+            }
+        }
+        if (prompt_cache) {
+            for (const auto & st : prompt_cache->states) {
+                st.prompt.tokens.collect_media_ids(live_ids);
+            }
+        }
+        const size_t n_pruned = vision_cache.prune(live_ids);
+        if (n_pruned > 0) {
+            SRV_DBG("[vision-cache] pruned %zu stale entries (live KV media IDs: %zu)\n", n_pruned, live_ids.size());
+        }
+    }
 
     server_metrics metrics;
 
@@ -1248,6 +1428,7 @@ private:
 
         mtmd_free(mctx);
         mctx = nullptr;
+        mmproj_loaded_on_gpu = false;
     }
 
     void handle_sleeping_state(bool new_state) {
@@ -1497,12 +1678,20 @@ private:
                 }
             }
 
-            mctx = mtmd_init_from_file(mmproj_path.c_str(), model_tgt, mparams);
-            if (mctx == nullptr) {
-                SRV_ERR("failed to load multimodal model, '%s'\n", mmproj_path.c_str());
-                return false;
+            mmproj_path_saved = mmproj_path;
+            mparams_saved     = mparams;
+            if (params_base.mmproj_on_demand) {
+                SRV_INF("[mmproj-on-demand] deferred loading '%s' until first multimodal request (idle timeout = %d s)\n",
+                        mmproj_path.c_str(), params_base.mmproj_idle_timeout);
+            } else {
+                mctx = mtmd_init_from_file(mmproj_path.c_str(), model_tgt, mparams);
+                if (mctx == nullptr) {
+                    SRV_ERR("failed to load multimodal model, '%s'\n", mmproj_path.c_str());
+                    return false;
+                }
+                mmproj_loaded_on_gpu = mparams.use_gpu;
+                SRV_INF("loaded multimodal model, '%s'\n", mmproj_path.c_str());
             }
-            SRV_INF("loaded multimodal model, '%s'\n", mmproj_path.c_str());
 
             init_opt.video_params.fps_target = params_base.video_fps;
             init_opt.video_params.timestamp_interval_ms = params_base.video_timestamp_interval_ms;
@@ -1521,6 +1710,11 @@ private:
         }
 
         mtmd_cap = mtmd_helper_get_capabilities(model_tgt, mctx);
+        if (has_mmproj && params_base.mmproj_on_demand && mctx == nullptr) {
+            const auto file_caps = mtmd_get_cap_from_file(mmproj_path.c_str());
+            mtmd_cap.vision = mtmd_cap.vision || file_caps.inp_vision;
+            mtmd_cap.audio  = mtmd_cap.audio  || file_caps.inp_audio;
+        }
         // the helper only knows about the built-in video decoder
         mtmd_cap.video = mtmd_cap.video || (mtmd_cap.vision && init_opt.video_params.decoder != nullptr);
 
@@ -3664,6 +3858,13 @@ private:
                     res->id = task.id;
                     queue_results.send(std::move(res));
                 } break;
+            case SERVER_TASK_TYPE_MMPROJ_ENSURE:
+                {
+                    auto res = std::make_unique<server_task_result_mmproj_ensure>();
+                    res->id     = task.id;
+                    res->loaded = ensure_mmproj_loaded();
+                    queue_results.send(std::move(res));
+                } break;
         }
 
         return true;
@@ -3832,6 +4033,8 @@ private:
             if (all_idle) {
                 SRV_TRC("%s", "all slots are idle\n");
 
+                maybe_unload_idle_mmproj();
+                prune_vision_cache();
                 metrics_flush_idle();
 
                 return; // skip further processing
@@ -4684,12 +4887,54 @@ private:
                         //       so the timing is queued and flushed on the next sync
                         metrics_pre_decode();
 
-                        // encode on the worker thread, so we can still handle metrics tasks
+                        const auto & cur_chunk = input_tokens.find_chunk(cur_token_idx);
+                        const char * cur_id_c  = cur_chunk ? mtmd_input_chunk_get_id(cur_chunk.get()) : nullptr;
+                        const std::string cur_cid = cur_id_c ? std::string(cur_id_c) : std::string();
+
                         size_t n_tokens_out = 0;
                         int32_t res = 0;
-                        queue_tasks.yield_to_queue([&]() {
-                            res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out);
-                        });
+                        server_vision_embd_entry cached_embd;
+                        const bool vision_hit = !cur_cid.empty() && vision_cache.lookup_embd(cur_cid, cached_embd);
+
+                        if (vision_hit) {
+                            queue_tasks.yield_to_queue([&]() {
+                                res = decode_cached_mtmd_chunk(slot, cur_chunk.get(), cached_embd, n_tokens_out);
+                            });
+                            if (res == 0) {
+                                SLT_DBG(slot, "[vision-cache] decoded cached embeddings for chunk '%s' (%zu tokens, mmproj=%s)\n",
+                                        cur_cid.substr(0, 12).c_str(), n_tokens_out, slot.mctx ? "loaded" : "unloaded");
+                            }
+                        }
+
+                        if (!vision_hit || res != 0) {
+                            // encode on the worker thread, so we can still handle metrics tasks
+                            if (params_base.mmproj_on_demand) {
+                                if (slot.mctx == nullptr) {
+                                    ensure_mmproj_loaded();
+                                }
+                                t_mmproj_last_used_us = ggml_time_us();
+                            }
+                            if (slot.mctx == nullptr) {
+                                res = -1;
+                            } else {
+                                queue_tasks.yield_to_queue([&]() {
+                                    res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out);
+                                });
+                                if (params_base.mmproj_on_demand) {
+                                    t_mmproj_last_used_us = ggml_time_us();
+                                }
+                                if (res == 0 && !cur_cid.empty() && slot.mbatch && slot.mctx) {
+                                    const float * enc_embd = mtmd_batch_get_output_embd(slot.mbatch.get(), cur_chunk.get());
+                                    if (enc_embd) {
+                                        const size_t n_embd_inp = (size_t) llama_model_n_embd_inp(llama_get_model(slot.ctx_tgt));
+                                        vision_cache.store_embd(
+                                            cur_cid, enc_embd, n_tokens_out, n_embd_inp,
+                                            mtmd_decode_use_mrope(slot.mctx),
+                                            mtmd_decode_use_non_causal(slot.mctx, cur_chunk.get()));
+                                    }
+                                }
+                            }
+                        }
 
                         if (res != 0) {
                             SLT_ERR(slot, "failed to process mtmd chunk, res = %d\n", res);
@@ -4704,9 +4949,11 @@ private:
 
                         // add the mtmd chunk to cache
                         {
-                            const auto & chunk = input_tokens.find_chunk(cur_token_idx);
                             // the chunk is already in the KV cache at this point, so we don't need to keep its data around
-                            slot.prompt.tokens.push_back_placeholder(chunk.get());
+                            slot.prompt.tokens.push_back_placeholder(cur_chunk.get());
+                            if (!cur_cid.empty()) {
+                                vision_cache.mark_attached(cur_cid);
+                            }
                         }
 
                         has_mtmd = true;
@@ -4890,19 +5137,44 @@ private:
             }
 
             const auto & chunk = input_tokens.find_chunk(cur_token_idx);
+            const char * cur_id_c = chunk ? mtmd_input_chunk_get_id(chunk.get()) : nullptr;
+            const std::string cur_cid = cur_id_c ? std::string(cur_id_c) : std::string();
 
-            float * embd = slot.mbatch ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get()) : nullptr;
+            server_vision_embd_entry cached_embd;
+            const bool vision_hit = !cur_cid.empty() && vision_cache.lookup_embd(cur_cid, cached_embd);
+
+            const float * embd = vision_hit ? cached_embd.embd.data()
+                : (slot.mbatch ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get()) : nullptr);
+            bool use_mrope = vision_hit ? cached_embd.use_mrope : (slot.mctx ? mtmd_decode_use_mrope(slot.mctx) : false);
             if (!embd) {
-                // encode on the worker thread, so we can still handle metrics tasks
-                int32_t res = 0;
-                queue_tasks.yield_to_queue([&]() {
-                    res = encode_mtmd_chunk(slot, slot.mbatch, cur_token_idx);
-                });
-                embd = res == 0 ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get()) : nullptr;
+                if (params_base.mmproj_on_demand) {
+                    if (slot.mctx == nullptr) {
+                        ensure_mmproj_loaded();
+                    }
+                    t_mmproj_last_used_us = ggml_time_us();
+                }
+                if (slot.mctx != nullptr) {
+                    // encode on the worker thread, so we can still handle metrics tasks
+                    int32_t res = 0;
+                    queue_tasks.yield_to_queue([&]() {
+                        res = encode_mtmd_chunk(slot, slot.mbatch, cur_token_idx);
+                    });
+                    if (params_base.mmproj_on_demand) {
+                        t_mmproj_last_used_us = ggml_time_us();
+                    }
+                    embd = res == 0 ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get()) : nullptr;
+                    use_mrope = mtmd_decode_use_mrope(slot.mctx);
+                    if (embd && !cur_cid.empty()) {
+                        const size_t n_embd_inp = (size_t) llama_model_n_embd_inp(llama_get_model(slot.ctx_tgt));
+                        vision_cache.store_embd(
+                            cur_cid, embd, mtmd_input_chunk_get_n_tokens(chunk.get()), n_embd_inp,
+                            use_mrope, mtmd_decode_use_non_causal(slot.mctx, chunk.get()));
+                    }
+                }
             }
 
             const int32_t n_batch_before = batch.size();
-            if (!embd || !add_mtmd_chunk(slot, chunk.get(), embd, batch)) {
+            if (!embd || !add_mtmd_chunk_ext(slot, chunk.get(), embd, use_mrope, batch)) {
                 SLT_ERR(slot, "%s", "failed to process mtmd chunk\n");
                 // the batch must not keep the entries of a released slot
                 batch.truncate(n_tokens_prev);
@@ -5631,12 +5903,52 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         // process prompt
         std::vector<server_tokens> inputs;
 
-        if (chat_session.has_template()) {
+        // Try vision layout cache first so multi-turn image resends skip mmproj reload when --mmproj-on-demand is active.
+        bool built_from_vision_cache = false;
+        if (!files.empty()) {
+            server_tokens cached_toks;
+            if (chat_session.has_template()) {
+                built_from_vision_cache = ctx_server.vision_cache.try_build_chat_prompt(
+                    ctx_server.vocab, chat_session, files, cached_toks);
+            } else if (res_type != TASK_RESPONSE_TYPE_NONE && prompt.is_string()) {
+                built_from_vision_cache = ctx_server.vision_cache.try_build_raw_prompt(
+                    ctx_server.vocab, prompt.get<std::string>(), get_media_marker(), files, cached_toks);
+            }
+            if (built_from_vision_cache) {
+                inputs.push_back(std::move(cached_toks));
+            }
+        }
+
+        const bool need_mmproj = !built_from_vision_cache && (!files.empty() || server_context_impl::json_prompt_has_media(prompt));
+        std::optional<server_context_impl::mmproj_flight_guard> mm_guard;
+        if (params.mmproj_on_demand && need_mmproj) {
+            mm_guard.emplace(ctx_server.mmproj_in_flight, ctx_server.t_mmproj_last_used_us);
+            server_response_reader mm_rd(queue_tasks, queue_results, HTTP_POLLING_SECONDS);
+            server_task mm_task(SERVER_TASK_TYPE_MMPROJ_ENSURE);
+            mm_task.id = mm_rd.get_new_id();
+            mm_rd.post_task(std::move(mm_task), true);
+            mm_rd.next(req.should_stop);
+        }
+
+        if (built_from_vision_cache) {
+            // already built into inputs[0] without reloading mmproj
+        } else if (res_type != TASK_RESPONSE_TYPE_NONE && !files.empty() && ctx_server.mctx == nullptr) {
+            res->error(format_error_response("failed to load multimodal projector for image/media input", ERROR_TYPE_SERVER));
+            return res;
+        } else if (chat_session.has_template()) {
             // OAI compatible chat path, the session holds the rendered prompt split into template and user input parts
-            inputs.push_back(tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, chat_session, files, params.chat_input_special, ctx_server.init_opt));
+            server_tokens toks = tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, chat_session, files, params.chat_input_special, ctx_server.init_opt);
+            if (ctx_server.mctx != nullptr && !files.empty()) {
+                ctx_server.vision_cache.record_chat_layouts(ctx_server.vocab, chat_session, files, toks);
+            }
+            inputs.push_back(std::move(toks));
         } else if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
             // OAI compatible path with MTMD and a raw prompt string. TODO It can be moved to the path below.
-            inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
+            server_tokens toks = process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt);
+            if (!files.empty()) {
+                ctx_server.vision_cache.record_raw_layouts(ctx_server.vocab, prompt.get<std::string>(), get_media_marker(), files, toks);
+            }
+            inputs.push_back(std::move(toks));
         } else {
             // Everything else, including multimodal completions.
             inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true, ctx_server.init_opt);
@@ -7584,6 +7896,15 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
             files,
             session);
 
+    std::optional<server_context_impl::mmproj_flight_guard> mm_guard;
+    if (params.mmproj_on_demand && !files.empty()) {
+        mm_guard.emplace(ctx_server.mmproj_in_flight, ctx_server.t_mmproj_last_used_us);
+        server_response_reader mm_rd(queue_tasks, queue_results, HTTP_POLLING_SECONDS);
+        server_task mm_task(SERVER_TASK_TYPE_MMPROJ_ENSURE);
+        mm_task.id = mm_rd.get_new_id();
+        mm_rd.post_task(std::move(mm_task), true);
+        mm_rd.next(req.should_stop);
+    }
     size_t n_tokens = tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, session, files, params.chat_input_special, ctx_server.init_opt, /* is_placeholder */ true).size();
 
     json response = {{"input_tokens", static_cast<int64_t>(n_tokens)}};
