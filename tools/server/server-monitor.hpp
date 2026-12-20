@@ -855,27 +855,42 @@ main {
 .scards { display: grid; gap: 24px 44px; grid-template-columns: minmax(0, 1fr); }
 .scards.n2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .scards.n3, .scards.n4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.scard { display: flex; flex-direction: column; min-width: 0; }
+.scard {
+  display: flex; flex-direction: column; min-width: 0;
+  padding-left: 12px; border-left: 2px solid var(--line-soft);
+  transition: border-color .2s ease;
+}
+.scard.is-gen { border-left-color: var(--accent); }
+.scard.is-pre { border-left-color: var(--info); }
 .scard-hd {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
   padding-bottom: 10px; border-bottom: 1px solid var(--line-soft);
   font: 400 12px/1.2 var(--lm-mono); color: var(--fg-3);
 }
+.scard.is-gen .scard-hd { border-bottom-color: color-mix(in srgb, var(--accent) 32%, var(--line-soft)); }
+.scard.is-pre .scard-hd { border-bottom-color: color-mix(in srgb, var(--info) 38%, var(--line-soft)); }
 .scard-hd b { font: 600 13.5px/1.2 var(--lm-font); color: var(--fg); }
 .phase-pill {
   display: inline-flex; align-items: center; gap: 5px;
   padding: 2px 8px; border-radius: 999px; font: 500 11px/1.2 var(--lm-mono);
   background: var(--surface-2); color: var(--fg-2);
 }
+.phase-pill .pdot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; animation: pulse-dot 1.4s ease-in-out infinite; }
 .phase-pill.thinking  { background: var(--warn-tint); color: var(--warn); }
 .phase-pill.answering { background: var(--accent-tint); color: var(--accent); }
 .phase-pill.tool      { background: var(--info-tint); color: var(--info); }
 .phase-pill.reading   { background: var(--info-tint); color: var(--info); }
 .phase-pill.idle      { color: var(--fg-3); }
 .sess-pill {
+  display: inline-flex; align-items: center; gap: 4px;
   padding: 2px 7px; border-radius: 4px; background: var(--surface-2);
   border: 1px solid var(--line-soft); font: 400 11px/1.2 var(--lm-mono); color: var(--fg-2);
-  max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.sess-pill.pinned {
+  background: var(--accent-tint);
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--line-soft));
+  color: var(--fg);
 }
 .scard-secs {
   display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr) minmax(0, 1.1fr);
@@ -890,6 +905,7 @@ main {
 .scard-sec h4 span { text-transform: none; letter-spacing: 0; font-weight: 400; }
 .scard-xl { font: 500 28px/1 var(--lm-mono); letter-spacing: -.03em; color: var(--fg); white-space: nowrap; }
 .scard-xl.hot { color: var(--accent); }
+.scard-xl.hot-pre { color: var(--info); }
 .scard-xl small { font: 400 12px/1 var(--lm-mono); color: var(--fg-3); margin-left: 5px; letter-spacing: 0; }
 .scard.idle .scard-xl { color: var(--fg-2); }
 
@@ -921,7 +937,26 @@ main {
   padding: 16px 0; border-top: 1px solid var(--line-soft); border-bottom: 1px solid var(--line-soft);
 }
 .kv-blk { display: flex; flex-direction: column; gap: 7px; min-width: 0; }
-.kv-states { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 2px; }
+.kv-states { display: flex; flex-direction: column; gap: 5px; margin-top: 4px; }
+.kv-state-row {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 4px 8px; border-radius: 5px; background: var(--surface);
+  border: 1px solid var(--line-soft); font: 400 11px/1.3 var(--lm-mono); color: var(--fg-2);
+}
+.kv-state-row b { color: var(--fg); font-weight: 500; }
+.kv-state-row .kv-st-id { color: var(--fg-3); min-width: 18px; }
+.kv-state-row .kv-st-aff {
+  padding: 1px 5px; border-radius: 3px; background: var(--accent-tint); color: var(--fg);
+  max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.kv-state-row .kv-st-slot {
+  padding: 1px 5px; border-radius: 3px; background: var(--surface-2); color: var(--fg-3);
+}
+.kv-state-row .kv-st-age { margin-left: auto; color: var(--fg-3); }
+.kv-slot-leg { display: flex; flex-wrap: wrap; gap: 6px 12px; margin-top: 2px; font: 400 11px/1.3 var(--lm-mono); color: var(--fg-3); }
+.kv-slot-leg span { display: inline-flex; align-items: center; gap: 5px; }
+.kv-slot-leg i { width: 7px; height: 7px; border-radius: 2px; display: inline-block; }
+.kv-slot-leg b { color: var(--fg-2); font-weight: 500; }
 .kv-chip {
   padding: 2px 7px; border-radius: 5px; background: var(--surface);
   border: 1px solid var(--line-soft); font: 400 11px/1.3 var(--lm-mono); color: var(--fg-2);
@@ -1310,6 +1345,7 @@ main {
           <thead>
             <tr>
               <th>Time</th>
+              <th>Slot</th>
               <th>Status</th>
               <th class="r">Prompt</th>
               <th class="r">Reused</th>
@@ -1321,7 +1357,7 @@ main {
               <th class="r">Duration</th>
             </tr>
           </thead>
-          <tbody id="req-body"><tr><td colspan="10" class="muted">No requests yet</td></tr></tbody>
+          <tbody id="req-body"><tr><td colspan="11" class="muted">No requests yet</td></tr></tbody>
         </table>
       </div>
     </div>
@@ -1641,16 +1677,19 @@ function renderExperts(d) {
       foot.innerHTML = `<span>All MoE in VRAM (${gb(gpuUsed)} GB)</span><span>Violet: Engram (brighter = RAM page cache, dim = NVMe)</span>`;
       mapEl.title = `Teal: GPU VRAM (${gb(gpuUsed)} GB). Violet: Engram table (${(eng.resident_mib / 1024).toFixed(1)} / ${(eng.total_mib / 1024).toFixed(1)} GiB warm in ${eng.on_gpu ? 'VRAM' : 'RAM page cache'}).`;
     } else {
-      leg.innerHTML = `<div><span><i style="--c:var(--t-vram)"></i>GPU VRAM</span><b>100%</b></div>`;
+      const mmSwapped = !!(d && d.mmproj && d.mmproj.dense_swapped);
+      leg.innerHTML = `<div><span><i style="--c:var(--t-vram)"></i>GPU VRAM</span><b>${mmSwapped ? 'Swapped' : '100%'}</b></div>`;
       const cls = Array(N).fill('t0 flat');
       paintHexMap(cls, cls.map(() => ''));
-      foot.innerHTML = `<span>All weights in VRAM (${gb(gpuUsed)} GB)</span><span>No host spill</span>`;
+      foot.innerHTML = mmSwapped
+        ? `<span>VRAM temporarily swapped for mmproj</span><span>Restores after encode</span>`
+        : `<span>All weights in VRAM (${gb(gpuUsed)} GB)</span><span>No host spill</span>`;
     }
   } else {
     leg.innerHTML = '';
     const cls = Array(N).fill('off');
     paintHexMap(cls, cls.map(() => ''));
-    foot.innerHTML = '<span>No MoE cache active</span>';
+    foot.innerHTML = '<span>Waiting for GPU telemetry</span>';
   }
 }
 
@@ -1661,13 +1700,27 @@ if (typeof ResizeObserver !== 'undefined') {
 // ---------- Per-Slot Cards (MTP / Speculative + Context + Phase + Session Affinity) ----------
 function phaseInfo(phase) {
   if (!phase || phase === 'idle') return ['idle', 'Idle'];
-  if (phase === 'reading') return ['reading', 'Reading'];
+  if (phase === 'reading') return ['reading', 'Prefill'];
+  if (phase === 'generating') return ['answering', 'Decode'];
   if (phase === 'queued') return ['thinking', 'Queued'];
   if (phase === 'thinking') return ['thinking', 'Thinking'];
-  if (phase === 'answering') return ['answering', 'Answering'];
+  if (phase === 'answering') return ['answering', 'Decode'];
   if (phase.startsWith('tool:')) return ['tool', 'Tool: ' + phase.slice(5)];
   if (phase === 'tool_call') return ['tool', 'Tool call'];
   return ['answering', phase];
+}
+
+function shortSess(id) {
+  if (!id) return '';
+  return id.length > 16 ? id.slice(0, 14) + '\u2026' : id;
+}
+
+function ageFmt(epochS) {
+  if (!epochS) return '';
+  const diff = Math.max(0, Math.floor(Date.now() / 1000 - epochS));
+  if (diff < 60) return `${diff}s ago`;
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+  return `${Math.floor(diff / 3600)}h ago`;
 }
 
 function renderSlots(d) {
@@ -1686,24 +1739,28 @@ function renderSlots(d) {
   }
 
   for (const s of details) {
-    if (!slotHist.has(s.id)) slotHist.set(s.id, { dec: [], win: [] });
+    if (!slotHist.has(s.id)) slotHist.set(s.id, { dec: [], pre: [], win: [] });
     const sh = slotHist.get(s.id);
     pushArr(sh.dec, s.state === 'generating' ? (s.decode_tps || 0) : 0, 80);
+    pushArr(sh.pre, s.state === 'reading' ? (s.prefill_tps || 0) : 0, 80);
     const ah = Array.isArray(s.accept_hist) && s.accept_hist.length ? s.accept_hist[s.accept_hist.length - 1] : 0;
     pushArr(sh.win, s.state === 'generating' ? ah : 0, 80);
   }
 
   wrap.innerHTML = details.map((s) => {
     const isBusy = s.state !== 'idle';
+    const isGen  = s.state === 'generating';
+    const isPre  = s.state === 'reading';
     const [pCls, pLabel] = phaseInfo(s.phase || s.state);
     const maxCtx = s.n_ctx || (d.model && d.model.n_ctx) || 0;
     const cached = s.prompt_cached || 0;
     const read   = s.prompt_read || 0;
     const gen    = s.generated || 0;
-    const used   = Math.min(maxCtx || (cached + read + gen), cached + read + gen);
-    const pctC   = maxCtx > 0 ? Math.min(100, (100 * cached) / maxCtx) : 0;
-    const pctR   = maxCtx > 0 ? Math.min(100 - pctC, (100 * read) / maxCtx) : 0;
-    const pctG   = maxCtx > 0 ? Math.min(100 - pctC - pctR, (100 * gen) / maxCtx) : 0;
+    const kvTok  = s.kv_tokens || 0;
+    const used   = isBusy ? Math.min(maxCtx || (cached + read + gen), cached + read + gen) : Math.min(maxCtx || kvTok, kvTok);
+    const pctC   = maxCtx > 0 ? Math.min(100, (100 * (isBusy ? cached : kvTok)) / maxCtx) : 0;
+    const pctR   = isBusy && maxCtx > 0 ? Math.min(100 - pctC, (100 * read) / maxCtx) : 0;
+    const pctG   = isBusy && maxCtx > 0 ? Math.min(100 - pctC - pctR, (100 * gen) / maxCtx) : 0;
     const pctTot = maxCtx > 0 ? Math.min(100, (100 * used) / maxCtx) : 0;
 
     const dTok = s.draft_tokens || 0;
@@ -1724,8 +1781,9 @@ function renderSlots(d) {
         }).join('')}</div>`
       : `<div class="muted small mono" style="padding:6px 0">${dTok > 0 ? 'Collecting steps…' : 'No speculative drafts yet'}</div>`;
 
-    const sh = slotHist.get(s.id) || { dec: [], win: [] };
+    const sh = slotHist.get(s.id) || { dec: [], pre: [], win: [] };
     const sp = buildPath(sh.dec, 240, 34, 0);
+    const spPre = buildPath(sh.pre || [], 240, 34, 0);
     const maxW = Math.max(4, ...(sh.win || [0]));
     const ticks = (sh.win || []).map((w, i) => {
       if (!w) return '';
@@ -1739,35 +1797,52 @@ function renderSlots(d) {
     const ckPos = Array.isArray(s.checkpoints_pos) ? s.checkpoints_pos : [];
     const ckTitle = ckPos.length ? `Checkpoint positions: ${ckPos.map((p) => fmt(p)).join(', ')}` : 'No checkpoints yet';
 
-    return `<article class="scard${isBusy ? '' : ' idle'}">
+    const cardCls = isGen ? ' is-gen' : (isPre ? ' is-pre' : ' idle');
+    const prePct = isPre && (s.prompt_total || 0) > 0
+      ? Math.min(100, (100 * (cached + read)) / s.prompt_total)
+      : null;
+
+    const speedHdr = isPre ? 'Prefill <span>live</span>' : (isGen ? 'Decode <span>live</span>' : 'Speed <span>last</span>');
+    const speedXl  = isPre
+      ? `<div class="scard-xl hot-pre">${s.prefill_tps > 0 ? fmt(s.prefill_tps) : '&ndash;'}<small>t/s</small></div>`
+      : `<div class="scard-xl${isGen ? ' hot' : ''}">${s.decode_tps > 0 ? fmt(s.decode_tps, 1) : '&ndash;'}<small>t/s</small></div>`;
+    const speedRows = isPre
+      ? `<div><dt>Progress</dt><dd><b>${fmt(cached + read)}</b> / ${fmt(s.prompt_total || 0)}${prePct != null ? ` (${prePct.toFixed(0)}%)` : ''}</dd></div>
+         <div><dt>Decode</dt><dd>&ndash;</dd></div>`
+      : `<div><dt>Prefill</dt><dd>${s.prefill_tps > 0 ? fmt(s.prefill_tps) + ' t/s' : '&ndash;'}</dd></div>
+         <div><dt>Output</dt><dd>${fmt(gen)}${s.max_tokens > 0 ? ' / ' + fmt(s.max_tokens) : ''}</dd></div>`;
+
+    return `<article class="scard${cardCls}">
       <div class="scard-hd">
         <b>Slot ${s.id}</b>
-        <span class="phase-pill ${pCls}">${esc(pLabel)}</span>
-        ${s.session_id ? `<span class="sess-pill" title="Session affinity: ${esc(s.session_id)}">session: ${esc(s.session_id)}</span>` : ''}
-        ${!isBusy && (s.kv_tokens || 0) > 0 ? '<span class="phase-pill answering" title="Idle slot keeps its KV in the pool — not evicted; next request for this session resumes instantly">kv held</span>' : ''}
-        ${!isBusy && (s.kv_tokens || 0) === 0 && (s.checkpoints_count || 0) === 0 && (s.prompt_total || 0) > 0 ? '<span class="phase-pill idle" title="KV evicted to the RAM prompt cache; restored on the next request">kv → ram</span>' : ''}
+        <span class="phase-pill ${pCls}">${isBusy ? '<i class="pdot"></i>' : ''}${esc(pLabel)}</span>
+        ${s.session_id ? `<span class="sess-pill pinned" title="Session KV affinity pinned to Slot ${s.id}: ${esc(s.session_id)}">affinity: ${esc(shortSess(s.session_id))}</span>` : ''}
+        ${!isBusy && kvTok > 0 ? '<span class="phase-pill answering" title="Idle slot keeps its KV in VRAM — next request for this session resumes instantly">kv held</span>' : ''}
+        ${!isBusy && kvTok === 0 && ckCnt === 0 && (s.prompt_total || 0) > 0 ? '<span class="phase-pill idle" title="KV evicted to the RAM prompt cache; restored on the next request">kv → ram</span>' : ''}
         <span class="grow"></span>
-        <span>KV ${fmt(s.kv_tokens || 0)} tok</span>
+        <span>KV ${fmt(kvTok)} tok</span>
       </div>
       <div class="scard-secs">
         <div class="scard-sec">
-          <h4>Speed <span>${isBusy ? 'live' : 'last'}</span></h4>
-          <div class="scard-xl${s.state === 'generating' ? ' hot' : ''}">${s.decode_tps > 0 ? fmt(s.decode_tps, 1) : '&ndash;'}<small>t/s</small></div>
+          <h4>${speedHdr}</h4>
+          ${speedXl}
           <dl class="kv-sm">
-            <div><dt>Prefill</dt><dd>${s.prefill_tps > 0 ? fmt(s.prefill_tps) + ' t/s' : '&ndash;'}</dd></div>
-            <div><dt>Output</dt><dd>${fmt(gen)}${s.max_tokens > 0 ? ' / ' + fmt(s.max_tokens) : ''}</dd></div>
+            ${speedRows}
           </dl>
         </div>
         <div class="scard-sec">
           <h4>Context <span>${fmt(pctTot, pctTot > 0 && pctTot < 1 ? 1 : 0)}%</span></h4>
-          <div class="sbar" title="Cached ${fmt(cached)} · New ${fmt(read)} · Gen ${fmt(gen)} / ${fmt(maxCtx)}">
-            <i style="width:${pctC.toFixed(2)}%;background:var(--ok)"></i>
+          <div class="sbar" title="${isBusy ? `Cached ${fmt(cached)} · New ${fmt(read)} · Gen ${fmt(gen)}` : `Held KV ${fmt(kvTok)}`} / ${fmt(maxCtx)}">
+            <i style="width:${pctC.toFixed(2)}%;background:${isBusy ? 'var(--ok)' : 'color-mix(in srgb, var(--ok) 55%, transparent)'}"></i>
             <i style="width:${pctR.toFixed(2)}%;background:var(--info)"></i>
             <i style="width:${pctG.toFixed(2)}%;background:var(--accent)"></i>
           </div>
           <dl class="kv-sm">
-            <div><dt>Cached</dt><dd><b>${fmt(cached)}</b></dd></div>
-            <div><dt>New / Gen</dt><dd>${fmt(read)} / ${fmt(gen)}</dd></div>
+            ${isBusy
+              ? `<div><dt>Cached</dt><dd><b>${fmt(cached)}</b></dd></div>
+                 <div><dt>New / Gen</dt><dd>${fmt(read)} / ${fmt(gen)}</dd></div>`
+              : `<div><dt>Held KV</dt><dd><b>${fmt(kvTok)}</b> tok</dd></div>
+                 <div><dt>Affinity</dt><dd>${s.session_id ? `<b>${esc(shortSess(s.session_id))}</b>` : 'unassigned'}</dd></div>`}
             <div title="${esc(ckTitle)}"><dt>Checkpoints</dt><dd><b>${ckCnt}</b>${ckBytes > 0 ? ` (${mb(ckBytes, 0)} MiB)` : ''}</dd></div>
           </dl>
         </div>
@@ -1781,10 +1856,11 @@ function renderSlots(d) {
         </div>
       </div>
       <div class="slot-strip">
-        <div class="slot-strip-hd"><span>60s decode + tokens/window ticks</span><span>${sp.top > 1 ? fmt(sp.top, 0) + ' t/s' : ''}</span></div>
+        <div class="slot-strip-hd"><span>60s decode (teal) + prefill (blue)</span><span>${sp.top > 1 ? fmt(sp.top, 0) + ' t/s' : (spPre.top > 1 ? fmt(spPre.top, 0) + ' pre' : '')}</span></div>
         <div class="slot-strip-ch">
           <svg viewBox="0 0 240 34" preserveAspectRatio="none">
             ${ticks}
+            ${spPre.top > 0 ? `<path d="${spPre.area}" fill="var(--info)" opacity=".10"/><path d="${spPre.line}" fill="none" stroke="var(--info)" stroke-width="1.2" opacity=".75" vector-effect="non-scaling-stroke"/>` : ''}
             <path d="${sp.area}" fill="var(--accent)" opacity=".11"/>
             <path d="${sp.line}" fill="none" stroke="var(--accent)" stroke-width="1.4" vector-effect="non-scaling-stroke"/>
           </svg>
@@ -1816,13 +1892,48 @@ function renderSlots(d) {
   const totKvRamMib = (kv.total_kv_ram_bytes || 0) / (1024 * 1024);
   const states = Array.isArray(kv.states) ? kv.states : [];
 
+  const slotPalette = ['var(--accent)', 'var(--info)', 'var(--warn)', 'var(--ok)'];
+  const slotSegsHtml = poolTot > 0
+    ? details.map((s, idx) => {
+        const w = Math.min(100, (100 * (s.kv_tokens || 0)) / poolTot);
+        if (w <= 0) return '';
+        const col = slotPalette[idx % slotPalette.length];
+        return `<i style="width:${w.toFixed(2)}%;background:${col}" title="Slot ${s.id}: ${fmt(s.kv_tokens || 0)} tok${s.session_id ? ' (' + esc(s.session_id) + ')' : ''}"></i>`;
+      }).join('')
+    : `<i style="width:${poolPct.toFixed(2)}%;background:var(--accent)"></i>`;
+
+  const slotLegHtml = details.map((s, idx) => {
+    const col = slotPalette[idx % slotPalette.length];
+    const tokStr = (s.kv_tokens || 0) > 0 ? (ctxfmt(s.kv_tokens) || fmt(s.kv_tokens)) : '0';
+    const affStr = s.session_id ? ` · ${esc(shortSess(s.session_id))}` : '';
+    return `<span title="Slot ${s.id}: ${fmt(s.kv_tokens || 0)} tok${s.session_id ? ' · affinity ' + esc(s.session_id) : ' · no session affinity'}"><i style="background:${col}"></i>S${s.id} <b>${tokStr}</b>${affStr}</span>`;
+  }).join('');
+
+  const statesHtml = states.length
+    ? `<div class="kv-states">${states.slice(0, 6).map((st, idx) => {
+        const aff = st.session_id
+          ? `<span class="kv-st-aff" title="Session affinity: ${esc(st.session_id)}">${esc(shortSess(st.session_id))}</span>`
+          : (st.slot_id >= 0 ? `<span class="kv-st-slot" title="Saved from Slot ${st.slot_id}">S${st.slot_id}</span>` : '');
+        const age = st.t_saved_s ? `<span class="kv-st-age">${ageFmt(st.t_saved_s)}</span>` : '';
+        return `<div class="kv-state-row" title="KV ${mb(st.data_bytes || 0, 1)} MiB + Checkpoints ${mb(st.ckpt_bytes || 0, 1)} MiB">
+          <span class="kv-st-id">#${idx + 1}</span>
+          <b>${ctxfmt(st.tokens) || fmt(st.tokens)}</b>
+          <span>${mb(st.bytes || 0, 0)} MiB</span>
+          <span>${st.checkpoints} ckpt</span>
+          ${aff}
+          ${age}
+        </div>`;
+      }).join('')}${states.length > 6 ? `<div class="muted small mono">+${states.length - 6} more in RAM</div>` : ''}</div>`
+    : `<div class="muted small mono">No evicted KV states in RAM</div>`;
+
   kvEl.innerHTML = `
     <div class="kv-blk">
       <div class="sec-hd" style="margin:0">
         <h3>KV Pool ${kv.unified ? '(-kvu)' : ''}</h3>
         <span>${fmt(poolUsed)} / ${poolTot ? ctxfmt(poolTot) : '–'} (${poolPct.toFixed(1)}%)</span>
       </div>
-      <div class="sbar" style="height:7px"><i style="width:${poolPct.toFixed(2)}%;background:var(--accent)"></i></div>
+      <div class="sbar" style="height:7px">${slotSegsHtml}</div>
+      ${slotLegHtml ? `<div class="kv-slot-leg">${slotLegHtml}</div>` : ''}
       <dl class="kv-sm">
         <div><dt>Mode</dt><dd>${kv.unified ? 'Unified' : 'Per-slot'}${kv.cache_idle_slots ? ' · cache-idle-slots' : ''}</dd></div>
         <div><dt>Total KV+Ckpt RAM</dt><dd><b>${totKvRamMib >= 1024 ? (totKvRamMib / 1024).toFixed(2) + ' GiB' : fmt(totKvRamMib, 1) + ' MiB'}</b></dd></div>
@@ -1837,9 +1948,7 @@ function renderSlots(d) {
       <dl class="kv-sm">
         <div><dt>Saved states</dt><dd><b>${fmt(kv.ram_states || 0)}</b> (${fmt(kv.ram_tokens || 0)} tok)</dd></div>
       </dl>
-      ${states.length ? `<div class="kv-states">${states.slice(0, 6).map((st, idx) =>
-        `<span class="kv-chip" title="KV ${mb(st.data_bytes || 0, 1)} MiB + Ckpts ${mb(st.ckpt_bytes || 0, 1)} MiB">#${idx + 1} <b>${ctxfmt(st.tokens) || fmt(st.tokens)}</b> · ${st.checkpoints} ckpt · ${mb(st.bytes || 0, 0)} MiB</span>`
-      ).join('')}</div>` : ''}
+      ${statesHtml}
     </div>
     <div class="kv-blk">
       <div class="sec-hd" style="margin:0">
@@ -2027,14 +2136,21 @@ function applyStatus(d) {
   if (model.mtp_window > 0) mSpecs.push(`MTP ${ctxfmt(model.mtp_window)}`);
   $('hdr-spec').textContent = mSpecs.join(' · ');
 
+  const slotDetails = Array.isArray(d.slot_details) ? d.slot_details : [];
+  const nGen = live.n_generating != null ? live.n_generating : slotDetails.filter((s) => s.state === 'generating').length;
+  const nPre = live.n_reading    != null ? live.n_reading    : slotDetails.filter((s) => s.state === 'reading').length;
+
   const hdrSt = $('hdr-state');
   hdrSt.dataset.s = state;
   const [, phTxt] = phaseInfo(live.phase || state);
   const loadStageLabel = (s) => s === 'text_model' ? 'weights' : s === 'spec_model' ? 'draft model' : s === 'mmproj_model' ? 'vision proj' : (s || 'model');
   const loadFmt = (sec) => sec < 60 ? `${Math.round(sec)}s` : `${Math.floor(sec / 60)}m${Math.round(sec % 60)}s`;
-  const stText = state === 'generating'
-    ? phTxt
-    : state === 'reading' ? 'Reading prompt'
+  const stText = (nGen > 0 && nPre > 0)
+    ? `${nGen} decode \u00b7 ${nPre} prefill`
+    : nGen > 1 ? `${nGen} decoding`
+    : nPre > 1 ? `${nPre} prefilling`
+    : state === 'generating' ? phTxt
+    : state === 'reading' ? 'Prefilling'
     : state === 'queued' ? `Queued (${live.queued})`
     : state === 'loading' ? (ld.progress != null && ld.progress >= 1
         ? `Preparing context${ld.elapsed_s != null ? ` \u00b7 ${loadFmt(ld.elapsed_s)}` : ''}`
@@ -2053,7 +2169,7 @@ function applyStatus(d) {
   } else {
     sBtn.hidden = false;
     if (!sleepBusy) {
-      sBtn.disabled = isLoading || state === 'generating' || state === 'reading';
+      sBtn.disabled = isLoading || nGen > 0 || nPre > 0 || state === 'generating' || state === 'reading';
       sBtn.querySelector('.btn-txt').textContent = isSleeping ? 'Wake' : 'Sleep';
       sBtn.querySelector('.btn-ico').textContent = isSleeping ? '\u2600' : '\u263E';
       sBtn.className = 'hdr-btn' + (isSleeping ? ' accent' : '');
@@ -2063,13 +2179,15 @@ function applyStatus(d) {
     }
   }
 
-  // Hero Col 1: Decode
-  const decVal = state === 'generating' && live.decode_tps > 0 ? live.decode_tps
+  // Hero Col 1: Decode (consolidated across all decoding slots)
+  const isDecoding = nGen > 0 || state === 'generating';
+  const decVal = isDecoding && live.decode_tps > 0 ? live.decode_tps
                : (totals.decode_avg_tps > 0 ? totals.decode_avg_tps : (last && last.decode_tps > 0 ? last.decode_tps : null));
   const decEl = $('dec-val');
-  decEl.className = 'hv big' + (state === 'generating' ? ' hot' : '');
+  decEl.className = 'hv big' + (isDecoding ? ' hot' : '');
   decEl.innerHTML = decVal == null ? '&ndash;' : `${fmt(decVal, 1)}<small>tok/s</small>`;
-  $('dec-phase').textContent = state === 'generating' ? phTxt : (totals.decode_avg_tps > 0 ? 'run avg' : '');
+  $('dec-phase').textContent = nGen > 1 ? `${nGen} slots \u00b7 total`
+    : (isDecoding ? 'live' : (totals.decode_avg_tps > 0 ? 'run avg' : ''));
 
   const decSubs = [];
   if (totals.decode_avg_tps > 0) decSubs.push(`avg <b>${fmt(totals.decode_avg_tps, 1)}</b>`);
@@ -2081,14 +2199,14 @@ function applyStatus(d) {
   if (sleep.kv_states_saved > 0) decSubs.push(`RAM KV <b>${fmt(sleep.kv_cache_mib, 0)} MiB</b>`);
   $('dec-sub').innerHTML = decSubs.length ? decSubs.join(' · ') : 'Waiting for first request';
 
-  pushArr(hist.dec, state === 'generating' ? (live.decode_tps || 0) : 0);
+  pushArr(hist.dec, isDecoding ? (live.decode_tps || 0) : 0);
   const pDec = buildPath(hist.dec, 240, 84, 0);
   $('dec-area').setAttribute('d', pDec.area);
   $('dec-line').setAttribute('d', pDec.line);
   $('dec-tk-top').textContent = pDec.top > 1 ? `${fmt(pDec.top, 0)}` : '';
 
   // Overlay active slot's recent accept-window ticks on hero decode chart
-  const activeSlot = (d.slot_details || []).find((s) => s.state === 'generating') || (d.slot_details || [])[0];
+  const activeSlot = slotDetails.find((s) => s.state === 'generating') || slotDetails[0];
   const ah = (activeSlot && Array.isArray(activeSlot.accept_hist)) ? activeSlot.accept_hist : [];
   if (ah.length) {
     const maxW = Math.max(4, ...ah);
@@ -2101,26 +2219,28 @@ function applyStatus(d) {
     $('dec-ticks').innerHTML = '';
   }
 
-  // Hero Col 2: Prefill & Memory
-  const prfVal = (state === 'reading' || state === 'generating') && live.prefill_tps > 0 ? live.prefill_tps
+  // Hero Col 2: Prefill & Memory (consolidated across all prefilling slots, independent of decode)
+  const isPrefilling = nPre > 0 || state === 'reading';
+  const prfVal = (isPrefilling || isDecoding) && live.prefill_tps > 0 ? live.prefill_tps
                : (totals.prefill_avg_tps > 0 ? totals.prefill_avg_tps : (last && last.prefill_tps > 0 ? last.prefill_tps : null));
   const preEl = $('pre-val');
-  preEl.className = 'hv mid' + (state === 'reading' ? ' hot' : '');
+  preEl.className = 'hv mid' + (isPrefilling ? ' hot' : '');
   preEl.innerHTML = prfVal == null ? '&ndash;' : `${fmt(prfVal)}<small>tok/s</small>`;
   const totVram = gpus.reduce((a, g) => a + (g.vram_total_bytes || 0), 0);
   const usedVram = gpus.reduce((a, g) => a + (g.vram_used_bytes || 0), 0);
-  $('pre-meta').textContent = totVram ? `VRAM ${gb(usedVram)} / ${gb(totVram, 0)} GB` : '';
+  const preTag = nPre > 1 ? `${nPre} slots \u00b7 total \u00b7 ` : (isPrefilling ? 'live \u00b7 ' : '');
+  $('pre-meta').textContent = preTag + (totVram ? `VRAM ${gb(usedVram)} / ${gb(totVram, 0)} GB` : '');
 
   const preSubs = [];
   if (totals.prompt_tokens > 0) {
     const reusedPct = (100 * (totals.reused_tokens || 0)) / totals.prompt_tokens;
     preSubs.push(`KV reuse <b>${reusedPct.toFixed(0)}%</b>`);
   }
-  if (vram.hit_rate != null) preSubs.push(`MoE hit <b>${(100 * vram.hit_rate).toFixed(1)}%</b>`);
+  if (vram.active && vram.hit_rate != null) preSubs.push(`MoE hit <b>${(100 * vram.hit_rate).toFixed(1)}%</b>`);
   if (vram.active) preSubs.push(`cache <b>${vram.expert_cache_mib >= 1024 ? (vram.expert_cache_mib / 1024).toFixed(1) + ' GiB' : fmt(vram.expert_cache_mib) + ' MiB'}</b>`);
   $('pre-sub').innerHTML = preSubs.length ? preSubs.join(' · ') : '&nbsp;';
 
-  pushArr(hist.pre, state === 'reading' ? (live.prefill_tps || 0) : 0);
+  pushArr(hist.pre, isPrefilling ? (live.prefill_tps || 0) : 0);
   const pPre = buildPath(hist.pre, 240, 84, 0);
   $('pre-area').setAttribute('d', pPre.area);
   $('pre-line').setAttribute('d', pPre.line);
@@ -2155,7 +2275,7 @@ function applyStatus(d) {
 
   // mmproj chip on tab bar; vision cache stats fold into its parens
   let mmTxt = mm.configured
-    ? 'mmproj: ' + (mm.loaded ? (mm.on_gpu ? 'GPU' : 'CPU') : 'unloaded (on-demand)')
+    ? 'mmproj: ' + (mm.loaded ? (mm.on_gpu ? (mm.vram_swap ? 'GPU (swap)' : 'GPU') : 'CPU') : (mm.vram_swap ? 'unloaded (swap)' : 'unloaded (on-demand)'))
     : '';
   const vHits  = (vc.hits_layout || 0) + (vc.hits_embd || 0);
   const mmBits = [];
@@ -2174,7 +2294,7 @@ function applyStatus(d) {
   const anySpec = reqs.some((x) => x.draft_tokens > 0);
   $('req-hit').hidden  = !anyHit;
   $('req-spec').hidden = !anySpec;
-  const colSpan = 8 + (anyHit ? 1 : 0) + (anySpec ? 1 : 0);
+  const colSpan = 9 + (anyHit ? 1 : 0) + (anySpec ? 1 : 0);
   if (!reqs.length) {
     $('req-body').innerHTML = `<tr><td colspan="${colSpan}" class="muted">No requests yet</td></tr>`;
   } else {
@@ -2183,10 +2303,13 @@ function applyStatus(d) {
     $('req-body').innerHTML = rows.map((x) => {
       const [cls, txt] = bMap[x.finish] || ['', x.finish || '–'];
       const t = x.time_s ? new Date(x.time_s * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '–';
+      const slotTxt = x.slot_id != null && x.slot_id >= 0 ? `S${x.slot_id}` : '–';
+      const slotTip = x.session_id ? `Slot ${x.slot_id} · affinity: ${esc(x.session_id)}` : (x.slot_id >= 0 ? `Slot ${x.slot_id}` : '');
       const hitStr  = x.hit_rate == null ? '–' : `${(x.hit_rate * 100).toFixed(1)}%`;
       const specStr = x.draft_tokens > 0 ? `${((100 * x.draft_accepted) / x.draft_tokens).toFixed(0)}%` : '–';
       return `<tr class="clickable" data-tid="${x.id || -1}" title="Inspect full transcript">
         <td>${esc(t)}</td>
+        <td title="${slotTip}"><span class="kv-chip">${esc(slotTxt)}</span></td>
         <td><span class="st-badge ${cls}">${esc(txt)}</span></td>
         <td class="r">${fmt(x.prompt_tokens)}</td>
         <td class="r">${fmt(x.reused)}</td>

@@ -339,6 +339,7 @@ struct server_vision_cache {
     uint64_t misses      = 0;
     uint64_t pruned      = 0;
 
+    bool has_embd(const std::string & chunk_id) const;
     bool lookup_embd(const std::string & chunk_id, server_vision_embd_entry & out);
     void store_embd(const std::string & chunk_id,
                     const float * data, size_t n_tokens, size_t n_embd,

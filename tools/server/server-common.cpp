@@ -1313,6 +1313,14 @@ static void record_layouts_from_vision_segs(
 
 } // anonymous namespace
 
+bool server_vision_cache::has_embd(const std::string & chunk_id) const {
+    if (chunk_id.empty()) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(mtx);
+    return embds.find(chunk_id) != embds.end();
+}
+
 bool server_vision_cache::lookup_embd(const std::string & chunk_id, server_vision_embd_entry & out) {
     if (chunk_id.empty()) {
         return false;

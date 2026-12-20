@@ -35,6 +35,7 @@
 #include <memory>
 #include <filesystem>
 #include <random>
+#include <shared_mutex>
 #include <utility>
 #include <fstream>
 
@@ -411,6 +412,10 @@ struct server_slot {
             prompt_cache.states.pop_back();
             return false;
         }
+
+        cur->session_id = session_id;
+        cur->slot_id    = id;
+        cur->t_saved_s  = (int64_t) std::time(nullptr);
 
         SLT_TRC(*this, "prompt cache save took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
 
@@ -1360,6 +1365,7 @@ private:
     std::atomic<int64_t> t_mmproj_last_used_us {0};
     std::atomic<int32_t> mmproj_in_flight      {0};
     std::mutex           mtx_mmproj;
+    std::shared_mutex    mtx_mmproj_use; // shared: HTTP tokenization using mctx; unique: freeing mctx
 
     struct mmproj_flight_guard {
         std::atomic<int32_t> & ctr;
@@ -1607,9 +1613,15 @@ private:
         return false;
     }
 
-    void unload_mmproj_and_restore_vram() {
+    void unload_mmproj_and_restore_vram(bool force = true) {
         std::lock_guard<std::mutex> lock(mtx_mmproj);
+        if (!force && !mmproj_dense_swapped && mmproj_in_flight.load(std::memory_order_acquire) > 0) {
+            // MoE / non-evicted swap: another HTTP thread is actively tokenizing with mmproj,
+            // and ctx_tgt can decode without restoring dense VRAM. Defer unload until it finishes.
+            return;
+        }
         if (mctx != nullptr) {
+            std::unique_lock<std::shared_mutex> use_lock(mtx_mmproj_use);
             for (auto & slot : slots) {
                 slot.mbatch.reset();
                 slot.mctx = nullptr;
@@ -1677,12 +1689,16 @@ private:
             return;
         }
         SRV_INF("[mmproj-on-demand] unloading idle mmproj after %.1f s\n", idle_us / 1e6);
-        mtmd_free(mctx);
-        mctx = nullptr;
-        for (auto & slot : slots) {
-            slot.mctx = nullptr;
+        {
+            std::unique_lock<std::shared_mutex> use_lock(mtx_mmproj_use);
+            for (auto & slot : slots) {
+                slot.mbatch.reset();
+                slot.mctx = nullptr;
+            }
+            mtmd_free(mctx);
+            mctx = nullptr;
+            mmproj_loaded_on_gpu = false;
         }
-        mmproj_loaded_on_gpu = false;
         const int64_t prev_held = mmproj_vram_held_mib.exchange(0, std::memory_order_acq_rel);
         if (prev_held > 0 && ctx_tgt != nullptr) {
             const int64_t user_res = active_vram_reserve_mib.load(std::memory_order_acquire);
@@ -1717,8 +1733,10 @@ private:
     server_metrics metrics;
 
     struct monitor_req_record {
-        int      id               = 0;
-        int64_t  time_s           = 0;
+        int         id               = 0;
+        int32_t     slot_id          = -1;
+        std::string session_id;
+        int64_t     time_s           = 0;
         std::string finish;
         uint64_t prompt_tokens    = 0;
         uint64_t reused           = 0;
@@ -1786,14 +1804,18 @@ private:
         ctx_tgt = nullptr;
         model_tgt = nullptr;
 
-        mtmd_free(mctx);
-        mctx = nullptr;
-        for (auto & slot : slots) {
-            slot.mbatch.reset();
-            slot.mctx = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mtx_mmproj);
+            std::unique_lock<std::shared_mutex> use_lock(mtx_mmproj_use);
+            mtmd_free(mctx);
+            mctx = nullptr;
+            for (auto & slot : slots) {
+                slot.mbatch.reset();
+                slot.mctx = nullptr;
+            }
+            mmproj_loaded_on_gpu = false;
+            mmproj_dense_swapped = false;
         }
-        mmproj_loaded_on_gpu = false;
-        mmproj_dense_swapped = false;
         mmproj_vram_held_mib.store(0, std::memory_order_release);
     }
 
@@ -2577,7 +2599,13 @@ private:
     std::vector<server_slot_info> get_slot_infos() const {
         std::vector<server_slot_info> res;
         for (const server_slot & slot : slots) {
-            server_slot_info info = { slot.id, slot.task.get(), slot.is_processing(), slot.t_last_used, &slot.prompt, slot.n_ctx };
+            server_slot_info info = {};
+            info.id            = slot.id;
+            info.task          = slot.task.get();
+            info.is_processing = slot.is_processing();
+            info.t_last_used   = slot.t_last_used;
+            info.prompt        = &slot.prompt;
+            info.n_ctx         = slot.n_ctx;
 
             info.session_id = slot.session_id;
             info.is_running = slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT || slot.state == SLOT_STATE_GENERATING;
@@ -3462,6 +3490,8 @@ private:
         {
             monitor_req_record rec;
             rec.id               = slot.task->id;
+            rec.slot_id          = slot.id;
+            rec.session_id       = slot.session_id;
             rec.time_s           = (int64_t) std::time(nullptr);
             switch (slot.stop) {
                 case STOP_TYPE_EOS:
@@ -4553,33 +4583,58 @@ private:
                     int32_t  live_max_tokens    = 0;
                     double   live_decode_tps    = 0.0;
                     double   live_prefill_tps   = 0.0;
+                    int32_t  n_generating       = 0;
+                    int32_t  n_reading          = 0;
+                    double   fallback_prefill   = 0.0;
 
-                    if (active_slot) {
-                        if (active_slot->state == SLOT_STATE_GENERATING) {
-                            live_state = "generating";
-                        } else if (active_slot->state == SLOT_STATE_PROCESSING_PROMPT ||
-                                   active_slot->state == SLOT_STATE_STARTED ||
-                                   active_slot->state == SLOT_STATE_DONE_PROMPT) {
-                            live_state = "reading";
-                        } else if (active_slot->state == SLOT_STATE_WAIT_OTHER) {
-                            live_state = "queued";
+                    for (const auto & slot : slots) {
+                        if (!slot.is_processing()) {
+                            continue;
                         }
-                        if (active_slot->task) {
-                            live_prompt_total = (uint64_t) active_slot->task->n_tokens();
+                        const bool is_gen = (slot.state == SLOT_STATE_GENERATING);
+                        const bool is_rd  = (slot.state == SLOT_STATE_PROCESSING_PROMPT ||
+                                             slot.state == SLOT_STATE_STARTED ||
+                                             slot.state == SLOT_STATE_DONE_PROMPT);
+                        if (slot.task) {
+                            live_prompt_total += (uint64_t) slot.task->n_tokens();
                         }
-                        live_prompt_cached = active_slot->stats.n_prompt_cached;
-                        live_prompt_read   = active_slot->stats.n_prompt_processed;
-                        live_generated     = active_slot->stats.n_gen;
-                        live_max_tokens    = active_slot->n_predict_max > 0 ? active_slot->n_predict_max : 0;
-                        live_decode_tps    = active_slot->stats.n_gen_tps();
-                        if (active_slot->stats.t_prompt_last > 0) {
-                            live_prefill_tps = active_slot->stats.n_prompt_tps();
-                        } else if (active_slot->stats.t_start > 0 && live_prompt_read > 0) {
-                            const double el_s = active_slot->stats.t_elapsed_us() / 1e6;
-                            if (el_s > 0.0) {
-                                live_prefill_tps = (double) live_prompt_read / el_s;
+                        live_prompt_cached += slot.stats.n_prompt_cached;
+                        live_prompt_read   += slot.stats.n_prompt_processed;
+                        live_generated     += slot.stats.n_gen;
+                        if (slot.n_predict_max > live_max_tokens) {
+                            live_max_tokens = slot.n_predict_max;
+                        }
+
+                        if (is_gen) {
+                            n_generating++;
+                            live_decode_tps += slot.stats.n_gen_tps();
+                            if (slot.stats.t_prompt_last > 0) {
+                                fallback_prefill = std::max(fallback_prefill, slot.stats.n_prompt_tps());
                             }
+                        } else if (is_rd) {
+                            n_reading++;
+                            double s_prf = 0.0;
+                            if (slot.stats.t_prompt_last > 0) {
+                                s_prf = slot.stats.n_prompt_tps();
+                            } else if (slot.stats.t_start > 0 && slot.stats.n_prompt_processed > 0) {
+                                const double el_s = slot.stats.t_elapsed_us() / 1e6;
+                                if (el_s > 0.0) {
+                                    s_prf = (double) slot.stats.n_prompt_processed / el_s;
+                                }
+                            }
+                            live_prefill_tps += s_prf;
                         }
+                    }
+
+                    if (n_generating > 0) {
+                        live_state = "generating";
+                        if (n_reading == 0 && fallback_prefill > 0.0) {
+                            live_prefill_tps = fallback_prefill;
+                        }
+                    } else if (n_reading > 0) {
+                        live_state = "reading";
+                    } else if (active_slot) {
+                        live_state = active_slot->state == SLOT_STATE_WAIT_OTHER ? "queued" : "reading";
                     } else if (!monitor_recent_requests.empty()) {
                         const auto & last = monitor_recent_requests.front();
                         live_prompt_total  = last.prompt_tokens;
@@ -4604,16 +4659,28 @@ private:
                             !active ? "idle" :
                             (slot.state == SLOT_STATE_GENERATING ? "generating" :
                              (slot.state == SLOT_STATE_WAIT_OTHER ? "queued" : "reading"));
+                        const monitor_req_record * last_slot_req = nullptr;
+                        if (!active) {
+                            for (const auto & r : monitor_recent_requests) {
+                                if (r.slot_id == slot.id) {
+                                    last_slot_req = &r;
+                                    break;
+                                }
+                            }
+                        }
+
                         const uint64_t s_prompt_total  = active && slot.task ? (uint64_t) slot.task->n_tokens() : 0;
                         const uint64_t s_prompt_cached = active ? slot.stats.n_prompt_cached : 0;
                         const uint64_t s_prompt_read   = active ? slot.stats.n_prompt_processed : 0;
-                        const uint64_t s_generated     = active ? slot.stats.n_gen : 0;
-                        const double   s_decode_tps    = active ? slot.stats.n_gen_tps() : 0.0;
-                        double         s_prefill_tps   = active ? slot.stats.n_prompt_tps() : 0.0;
+                        const uint64_t s_generated     = active ? slot.stats.n_gen : (last_slot_req ? last_slot_req->output_tokens : 0ULL);
+                        const double   s_decode_tps    = active ? slot.stats.n_gen_tps() : (last_slot_req ? last_slot_req->decode_tps : 0.0);
+                        double         s_prefill_tps   = active ? slot.stats.n_prompt_tps() : (last_slot_req ? last_slot_req->prefill_tps : 0.0);
                         if (active && slot.stats.t_prompt_last == 0 && slot.stats.t_start > 0 && s_prompt_read > 0) {
                             const double el_s = slot.stats.t_elapsed_us() / 1e6;
                             if (el_s > 0.0) s_prefill_tps = (double) s_prompt_read / el_s;
                         }
+                        const uint64_t s_draft_tokens   = active ? slot.stats.n_draft_tokens   : (last_slot_req ? last_slot_req->draft_tokens   : 0ULL);
+                        const uint64_t s_draft_accepted = active ? slot.stats.n_draft_accepted : (last_slot_req ? last_slot_req->draft_accepted : 0ULL);
 
                         size_t slot_ckpt_bytes = 0;
                         json slot_ckpt_pos = json::array();
@@ -4646,8 +4713,8 @@ private:
                             {"max_tokens",        active && slot.n_predict_max > 0 ? slot.n_predict_max : 0},
                             {"decode_tps",        s_decode_tps},
                             {"prefill_tps",       s_prefill_tps},
-                            {"draft_tokens",      active ? slot.stats.n_draft_tokens : 0ULL},
-                            {"draft_accepted",    active ? slot.stats.n_draft_accepted : 0ULL},
+                            {"draft_tokens",      s_draft_tokens},
+                            {"draft_accepted",    s_draft_accepted},
                         });
                     }
 
@@ -4677,6 +4744,9 @@ private:
                                 {"data_bytes",  st.data.size()},
                                 {"ckpt_bytes",  st_ckpt_bytes},
                                 {"bytes",       st.size()},
+                                {"session_id",  st.session_id},
+                                {"slot_id",     st.slot_id},
+                                {"t_saved_s",   st.t_saved_s},
                             });
                         }
                     }
@@ -4693,6 +4763,8 @@ private:
                     for (const auto & r : monitor_recent_requests) {
                         reqs_json.push_back(json {
                             {"id",               r.id},
+                            {"slot_id",          r.slot_id},
+                            {"session_id",       r.session_id},
                             {"time_s",           r.time_s},
                             {"finish",           r.finish},
                             {"prompt_tokens",    r.prompt_tokens},
@@ -4726,6 +4798,9 @@ private:
                         {"live", {
                             {"state",         live_state},
                             {"phase",         live_state},
+                            {"n_active",      slots_processing},
+                            {"n_generating",  n_generating},
+                            {"n_reading",     n_reading},
                             {"queued",        n_queued},
                             {"n_ctx",         n_ctx_slot},
                             {"prompt_total",  live_prompt_total},
@@ -5234,8 +5309,107 @@ private:
         });
     }
 
+    // In --mmproj-offload swap mode (or whenever dense VRAM is currently swapped out),
+    // batch-encode all pending uncached media chunks across all prompt-processing slots
+    // into vision_cache, then unload mmproj and restore VRAM ONCE before any speculative
+    // drafting (ctx_dft) or target decoding (ctx_tgt) runs in pre_decode()/decode().
+    void pre_encode_all_slots_mmproj_swap() {
+        if (!params_base.mmproj_vram_swap && !mmproj_dense_swapped) {
+            return;
+        }
+
+        for (auto & slot : slots) {
+            if (slot.state != SLOT_STATE_PROCESSING_PROMPT || !slot.task) {
+                continue;
+            }
+            if (slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
+                continue;
+            }
+            const auto & input_tokens = slot.task->tokens;
+            if (!input_tokens.has_mtmd) {
+                continue;
+            }
+
+            size_t idx = (size_t) slot.prompt.n_tokens();
+            const mtmd::input_chunk_ptr * ch_ptr = nullptr;
+            if (idx < input_tokens.size() && input_tokens[idx] == LLAMA_TOKEN_NULL) {
+                ch_ptr = &input_tokens.find_chunk(idx);
+            } else {
+                auto [next_ch, next_idx] = input_tokens.find_next_media_chunk(idx);
+                ch_ptr = next_ch;
+                idx    = next_idx;
+            }
+
+            while (ch_ptr != nullptr) {
+                const auto & chunk = *ch_ptr;
+                const char * cid_c = chunk ? mtmd_input_chunk_get_id(chunk.get()) : nullptr;
+                const std::string cid = cid_c ? std::string(cid_c) : std::string();
+
+                if (!cid.empty() && !vision_cache.has_embd(cid)) {
+                    if (slot.mctx == nullptr) {
+                        ensure_mmproj_loaded();
+                    }
+                    t_mmproj_last_used_us = ggml_time_us();
+
+                    if (slot.mctx == nullptr) {
+                        break;
+                    }
+
+                    int32_t res = 0;
+                    queue_tasks.yield_to_queue([&]() {
+                        res = encode_mtmd_chunk(slot, slot.mbatch, idx);
+                    });
+                    t_mmproj_last_used_us = ggml_time_us();
+
+                    if (res == 0 && slot.mbatch && slot.mctx) {
+                        const size_t n_embd_inp = (size_t) llama_model_n_embd_inp(llama_get_model(slot.ctx_tgt));
+                        const bool   use_mrope  = mtmd_decode_use_mrope(slot.mctx);
+                        size_t idx_scan = idx;
+                        while (true) {
+                            const auto & ch = input_tokens.find_chunk(idx_scan);
+                            if (ch) {
+                                const float * enc_embd = mtmd_batch_get_output_embd(slot.mbatch.get(), ch.get());
+                                if (!enc_embd) {
+                                    // Remaining chunks did not fit in this mtmd batch; outer loop will encode them next
+                                    break;
+                                }
+                                const size_t n_tok  = mtmd_input_chunk_get_n_tokens(ch.get());
+                                const bool   use_nc = mtmd_decode_use_non_causal(slot.mctx, ch.get());
+                                const char * scid_c = mtmd_input_chunk_get_id(ch.get());
+                                if (scid_c && scid_c[0] != '\0') {
+                                    vision_cache.store_embd(std::string(scid_c), enc_embd, n_tok, n_embd_inp, use_mrope, use_nc);
+                                }
+                            }
+                            auto [next_ch, next_idx] = input_tokens.find_next_media_chunk(idx_scan);
+                            if (next_ch == nullptr) {
+                                break;
+                            }
+                            idx_scan = next_idx;
+                        }
+                    } else {
+                        // Stop pre-encoding this slot on error; normal pre_decode path will surface the error
+                        break;
+                    }
+                }
+
+                auto [next_ch, next_idx] = input_tokens.find_next_media_chunk(idx);
+                ch_ptr = next_ch;
+                idx    = next_idx;
+            }
+        }
+
+        // Unconditionally restore dense VRAM before any speculative drafting (ctx_dft) or decoding (ctx_tgt).
+        // For MoE / non-evicted swap, unload immediately unless another HTTP thread is mid-tokenization.
+        if (mmproj_dense_swapped) {
+            unload_mmproj_and_restore_vram(/* force = */ true);
+        } else if (params_base.mmproj_vram_swap && mctx != nullptr) {
+            unload_mmproj_and_restore_vram(/* force = */ false);
+        }
+    }
+
     void pre_decode() {
         start_waiting_slots();
+        pre_encode_all_slots_mmproj_swap();
         // the recomputed tokens of a paused request are decoded by now, it goes on where it was
         iterate(slots, [&](server_slot & slot) {
             if (slot.state == SLOT_STATE_PREEMPTED && slot.prompt.n_tokens() == (int32_t) slot.preempt_tokens.size()) {
@@ -6004,7 +6178,7 @@ private:
                                         idx_scan = next_idx;
                                     }
                                 }
-                                unload_mmproj_and_restore_vram();
+                                unload_mmproj_and_restore_vram(/* force = */ mmproj_dense_swapped);
                                 if (res == 0 && got_local) {
                                     queue_tasks.yield_to_queue([&]() {
                                         res = decode_cached_mtmd_chunk(slot, cur_chunk.get(), local_embd, n_tokens_out);
@@ -6292,7 +6466,7 @@ private:
                                 idx_scan = next_idx;
                             }
                         }
-                        unload_mmproj_and_restore_vram();
+                        unload_mmproj_and_restore_vram(/* force = */ mmproj_dense_swapped);
                     } else {
                         embd = res == 0 ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get()) : nullptr;
                         use_mrope = mtmd_decode_use_mrope(slot.mctx);
@@ -7173,37 +7347,58 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
         const bool need_mmproj = !built_from_vision_cache && (!files.empty() || server_context_impl::json_prompt_has_media(prompt));
         std::optional<server_context_impl::mmproj_flight_guard> mm_guard;
+        std::shared_lock<std::shared_mutex> mm_use_lock(ctx_server.mtx_mmproj_use, std::defer_lock);
         if (params.mmproj_on_demand && need_mmproj) {
             mm_guard.emplace(ctx_server.mmproj_in_flight, ctx_server.t_mmproj_last_used_us);
-            server_response_reader mm_rd(queue_tasks, queue_results, HTTP_POLLING_SECONDS);
-            server_task mm_task(SERVER_TASK_TYPE_MMPROJ_ENSURE);
-            mm_task.id = mm_rd.get_new_id();
-            mm_rd.post_task(std::move(mm_task), true);
-            mm_rd.next(req.should_stop);
+            for (int attempt = 0; attempt < 8; ++attempt) {
+                server_response_reader mm_rd(queue_tasks, queue_results, HTTP_POLLING_SECONDS);
+                server_task mm_task(SERVER_TASK_TYPE_MMPROJ_ENSURE);
+                mm_task.id = mm_rd.get_new_id();
+                mm_rd.post_task(std::move(mm_task), true);
+                auto mm_res = mm_rd.next(req.should_stop);
+                mm_use_lock.lock();
+                if (ctx_server.mctx != nullptr || !mm_res || req.should_stop()) {
+                    break;
+                }
+                if (auto * ensure_res = dynamic_cast<server_task_result_mmproj_ensure *>(mm_res.get())) {
+                    if (!ensure_res->loaded) {
+                        break;
+                    }
+                }
+                mm_use_lock.unlock();
+            }
         }
+
+        // For text-only requests under --mmproj-on-demand, avoid reading ctx_server.mctx
+        // since it may be concurrently loaded/unloaded by multimodal requests on other slots.
+        mtmd_context * tok_mctx = (params.mmproj_on_demand && !need_mmproj) ? nullptr : ctx_server.mctx;
 
         if (built_from_vision_cache) {
             // already built into inputs[0] without reloading mmproj
-        } else if (res_type != TASK_RESPONSE_TYPE_NONE && !files.empty() && ctx_server.mctx == nullptr) {
+        } else if (res_type != TASK_RESPONSE_TYPE_NONE && !files.empty() && tok_mctx == nullptr) {
             res->error(format_error_response("failed to load multimodal projector for image/media input", ERROR_TYPE_SERVER));
             return res;
         } else if (chat_session.has_template()) {
             // OAI compatible chat path, the session holds the rendered prompt split into template and user input parts
-            server_tokens toks = tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, chat_session, files, params.chat_input_special, ctx_server.init_opt);
-            if (ctx_server.mctx != nullptr && !files.empty()) {
+            server_tokens toks = tokenize_chat_prompt(ctx_server.vocab, tok_mctx, chat_session, files, params.chat_input_special, ctx_server.init_opt);
+            if (tok_mctx != nullptr && !files.empty()) {
                 ctx_server.vision_cache.record_chat_layouts(ctx_server.vocab, chat_session, files, toks);
             }
             inputs.push_back(std::move(toks));
-        } else if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
+        } else if (res_type != TASK_RESPONSE_TYPE_NONE && tok_mctx != nullptr) {
             // OAI compatible path with MTMD and a raw prompt string. TODO It can be moved to the path below.
-            server_tokens toks = process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt);
+            server_tokens toks = process_mtmd_prompt(tok_mctx, prompt.get<std::string>(), files, ctx_server.init_opt);
             if (!files.empty()) {
                 ctx_server.vision_cache.record_raw_layouts(ctx_server.vocab, prompt.get<std::string>(), get_media_marker(), files, toks);
             }
             inputs.push_back(std::move(toks));
         } else {
             // Everything else, including multimodal completions.
-            inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true, ctx_server.init_opt);
+            inputs = tokenize_input_prompts(ctx_server.vocab, tok_mctx, prompt, true, true, ctx_server.init_opt);
+        }
+
+        if (mm_use_lock.owns_lock()) {
+            mm_use_lock.unlock();
         }
 
         // tasks.reserve(inputs.size()); // TODO: this is inaccurate due to child tasks
@@ -7868,7 +8063,7 @@ void server_routes::init_routes() {
         data["input_extra"] = input_extra; // default to empty array if it's not exist
 
         std::string prompt = json_value(data, "prompt", std::string());
-        std::vector<server_tokens> tokenized_prompts = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, false, true, ctx_server.init_opt);
+        std::vector<server_tokens> tokenized_prompts = tokenize_input_prompts(ctx_server.vocab, params.mmproj_on_demand ? nullptr : ctx_server.mctx, prompt, false, true, ctx_server.init_opt);
         SRV_DBG("creating infill tasks, n_prompts = %d\n", (int) tokenized_prompts.size());
         data["prompt"] = format_prompt_infill(
             ctx_server.vocab,
@@ -9455,15 +9650,32 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
             session);
 
     std::optional<server_context_impl::mmproj_flight_guard> mm_guard;
+    std::shared_lock<std::shared_mutex> mm_use_lock(ctx_server.mtx_mmproj_use, std::defer_lock);
     if (params.mmproj_on_demand && !files.empty()) {
         mm_guard.emplace(ctx_server.mmproj_in_flight, ctx_server.t_mmproj_last_used_us);
-        server_response_reader mm_rd(queue_tasks, queue_results, HTTP_POLLING_SECONDS);
-        server_task mm_task(SERVER_TASK_TYPE_MMPROJ_ENSURE);
-        mm_task.id = mm_rd.get_new_id();
-        mm_rd.post_task(std::move(mm_task), true);
-        mm_rd.next(req.should_stop);
+        for (int attempt = 0; attempt < 8; ++attempt) {
+            server_response_reader mm_rd(queue_tasks, queue_results, HTTP_POLLING_SECONDS);
+            server_task mm_task(SERVER_TASK_TYPE_MMPROJ_ENSURE);
+            mm_task.id = mm_rd.get_new_id();
+            mm_rd.post_task(std::move(mm_task), true);
+            auto mm_res = mm_rd.next(req.should_stop);
+            mm_use_lock.lock();
+            if (ctx_server.mctx != nullptr || !mm_res || req.should_stop()) {
+                break;
+            }
+            if (auto * ensure_res = dynamic_cast<server_task_result_mmproj_ensure *>(mm_res.get())) {
+                if (!ensure_res->loaded) {
+                    break;
+                }
+            }
+            mm_use_lock.unlock();
+        }
     }
-    size_t n_tokens = tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, session, files, params.chat_input_special, ctx_server.init_opt, /* is_placeholder */ true).size();
+    mtmd_context * tok_mctx = (params.mmproj_on_demand && files.empty()) ? nullptr : ctx_server.mctx;
+    size_t n_tokens = tokenize_chat_prompt(ctx_server.vocab, tok_mctx, session, files, params.chat_input_special, ctx_server.init_opt, /* is_placeholder */ true).size();
+    if (mm_use_lock.owns_lock()) {
+        mm_use_lock.unlock();
+    }
 
     json response = {{"input_tokens", static_cast<int64_t>(n_tokens)}};
     if (is_oai) {

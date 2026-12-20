@@ -1325,7 +1325,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
     auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
         int32_t group = 0;
-        if (!is_lazy && hparams.n_expert == 0 && tn.bid >= 0 && !ggml_backend_buft_is_host(buft)) {
+        if (!is_lazy && tn.bid >= 0 && !ggml_backend_buft_is_host(buft)) {
             constexpr int32_t layers_per_chunk = 4;
             group = 1 + (tn.bid / layers_per_chunk);
         }

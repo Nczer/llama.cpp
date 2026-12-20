@@ -80,6 +80,11 @@ struct server_prompt_cache_state {
     server_prompt prompt;
     server_prompt_data data;
 
+    // metadata for monitoring / session affinity visibility
+    std::string session_id;
+    int32_t     slot_id   = -1;
+    int64_t     t_saved_s = 0;
+
     size_t size() const {
         size_t res = data.size();
 
