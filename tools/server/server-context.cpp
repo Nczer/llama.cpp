@@ -1799,24 +1799,24 @@ private:
         ctx_dft   = nullptr;
         model_dft = nullptr;
 
-        llama_init.reset();
-
-        ctx_tgt = nullptr;
-        model_tgt = nullptr;
-
         {
             std::lock_guard<std::mutex> lock(mtx_mmproj);
             std::unique_lock<std::shared_mutex> use_lock(mtx_mmproj_use);
-            mtmd_free(mctx);
-            mctx = nullptr;
             for (auto & slot : slots) {
                 slot.mbatch.reset();
                 slot.mctx = nullptr;
             }
+            mtmd_free(mctx);
+            mctx = nullptr;
             mmproj_loaded_on_gpu = false;
             mmproj_dense_swapped = false;
         }
         mmproj_vram_held_mib.store(0, std::memory_order_release);
+
+        llama_init.reset();
+
+        ctx_tgt = nullptr;
+        model_tgt = nullptr;
     }
 
     void handle_sleeping_state(bool new_state) {
@@ -5318,6 +5318,8 @@ private:
             return;
         }
 
+        bool did_encode = false;
+
         for (auto & slot : slots) {
             if (slot.state != SLOT_STATE_PROCESSING_PROMPT || !slot.task) {
                 continue;
@@ -5359,6 +5361,7 @@ private:
                     queue_tasks.yield_to_queue([&]() {
                         res = encode_mtmd_chunk(slot, slot.mbatch, idx);
                     });
+                    did_encode = true;
                     t_mmproj_last_used_us = ggml_time_us();
 
                     if (res == 0 && slot.mbatch && slot.mctx) {
@@ -5399,10 +5402,13 @@ private:
         }
 
         // Unconditionally restore dense VRAM before any speculative drafting (ctx_dft) or decoding (ctx_tgt).
-        // For MoE / non-evicted swap, unload immediately unless another HTTP thread is mid-tokenization.
+        // For MoE / non-evicted swap, unload immediately after encoding (unless another HTTP thread is mid-tokenization).
+        // If nothing was encoded on this tick (e.g. an HTTP thread just finished tokenizing and the task hasn't
+        // entered a slot yet), leave mctx loaded for the 2s grace window in maybe_unload_idle_mmproj() to avoid
+        // unloading and immediately reloading mmproj on the next tick.
         if (mmproj_dense_swapped) {
             unload_mmproj_and_restore_vram(/* force = */ true);
-        } else if (params_base.mmproj_vram_swap && mctx != nullptr) {
+        } else if (did_encode && params_base.mmproj_vram_swap && mctx != nullptr) {
             unload_mmproj_and_restore_vram(/* force = */ false);
         }
     }
