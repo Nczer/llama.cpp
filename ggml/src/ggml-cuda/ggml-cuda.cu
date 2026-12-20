@@ -2523,7 +2523,12 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
 }
 
 static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
-    return cgraph->nodes[0];
+    // Include n_nodes so alternating graphs built in the same scheduler arena
+    // (e.g., DFlash2 context injection vs. DFlash2 draft pass) do not thrash
+    // each other's CUDA graph warmup and cached instances.
+    const uintptr_t ptr = (uintptr_t) cgraph->nodes[0];
+    const uintptr_t n   = (uintptr_t) (uint32_t) cgraph->n_nodes;
+    return (const void *) (ptr ^ (n * (uintptr_t) 0x9e3779b97f4a7c15ULL));
 }
 
 static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
