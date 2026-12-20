@@ -3,6 +3,7 @@
 #include "fusion.cuh"
 #include "graph.cuh"
 #include "binbcast.cuh"
+#include "dflash2.cuh"
 #include "dsv4-hc.cuh"
 #include "fp8.cuh"
 #include "gated_delta_net.cuh"
@@ -2012,6 +2013,12 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;
+    }
+
+    if (cgraph->nodes[i]->op == GGML_OP_CONT) {
+        if (int n = ggml_cuda_try_fuse_dflash2_conv(cuda_ctx, cgraph, i)) {
+            return n;
+        }
     }
 
     ggml_tensor * node = cgraph->nodes[i];

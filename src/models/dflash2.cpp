@@ -109,7 +109,7 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
                         weight_all->nb[1], weight_all->nb[2], weight_all->nb[3], tap * weight_all->nb[2])),
                 hidden_size, n_tokens);
 
-        ggml_tensor * term = ggml_mul(ctx0, weight, values);
+        ggml_tensor * term = ggml_mul(ctx0, values, weight);
         result = result ? ggml_add(ctx0, result, term) : term;
     }
     return result;
