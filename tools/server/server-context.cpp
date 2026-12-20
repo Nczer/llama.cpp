@@ -7000,6 +7000,13 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     }
                 }
             }
+            if (task.session_id.empty()) {
+                std::string pck = json_value(data, "prompt_cache_key", std::string());
+                if (!pck.empty()) {
+                    if (pck.size() > 128) pck.resize(128);
+                    task.session_id = std::move(pck);
+                }
+            }
             sse_ping_interval = task.params.sse_ping_interval;
 
             // OAI-compat

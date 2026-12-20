@@ -931,6 +931,10 @@ static std::vector<const server_slot_info *> get_free_slot_infos(const std::vect
         if ((a->prompt->n_tokens() == 0) != (b->prompt->n_tokens() == 0)) {
             return a->prompt->n_tokens() == 0;
         }
+        // Prefer evicting unowned slots before slots owned by an explicit session affinity tag
+        if (a->session_id.empty() != b->session_id.empty()) {
+            return a->session_id.empty();
+        }
         return a->t_last_used < b->t_last_used;
     });
 
@@ -1047,6 +1051,17 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
     if ((ret == nullptr || task.id_slot != -1) && slot_prompt_similarity != 0.0f) {
         float f_sim_best = 0;
 
+        // Untagged requests should not steal a session-owned slot via LCP when an unowned free slot exists
+        bool has_unowned_free = false;
+        if (task.id_slot == -1 && task.session_id.empty()) {
+            for (const auto & slot : slots) {
+                if (!slot.is_processing && slot.session_id.empty()) {
+                    has_unowned_free = true;
+                    break;
+                }
+            }
+        }
+
         for (const auto & slot : slots) {
             if (task.id_slot != -1 && slot.id != task.id_slot) {
                 continue;
@@ -1055,6 +1070,11 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
             // skip the slot if it is not available
             if (slot.is_processing) {
                 SLT_TRC(slot, " - skipping, is_processing = %d\n", slot.is_processing);
+                continue;
+            }
+
+            if (has_unowned_free && !slot.session_id.empty()) {
+                SLT_TRC(slot, " - skipping, owned by session '%s'\n", slot.session_id.c_str());
                 continue;
             }
 
