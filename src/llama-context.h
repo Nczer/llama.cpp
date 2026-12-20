@@ -229,6 +229,10 @@ struct llama_context {
     // whether this context allows sched_shared_parent, as the parent or as the child
     bool sched_shareable() const;
 
+    // temporarily release/restore compute scheduler buffers (incl. child contexts)
+    size_t release_sched();
+    bool   restore_sched();
+
     //
     // training
     //

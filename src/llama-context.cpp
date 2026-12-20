@@ -977,11 +977,11 @@ llama_context * llama_context::sched_shared_parent() const {
 
 void llama_context::sched_sync_family() {
     llama_context * root = sched_child ? ctx_parent : this;
-    if (root != this) {
+    if (root != this && root->sched) {
         ggml_backend_sched_synchronize(root->sched.get());
     }
     for (llama_context * child : root->ctx_children) {
-        if (child != this) {
+        if (child != this && child->sched) {
             ggml_backend_sched_synchronize(child->sched.get());
         }
     }
@@ -1240,6 +1240,58 @@ void llama_context::invalidate_graphs() {
         }
     }
     gf_res_prev_active = nullptr;
+}
+
+size_t llama_context::release_sched() {
+    // Models with an active MoE cache manage VRAM via moe_cache_vram_resize / borrow
+    if (moe_cache) {
+        return 0;
+    }
+
+    size_t freed_bytes = 0;
+
+    // Release child schedulers first (e.g. draft context sharing our compute buffers)
+    for (llama_context * child : ctx_children) {
+        if (child) {
+            freed_bytes += child->release_sched();
+        }
+    }
+
+    synchronize();
+    invalidate_graphs();
+
+    if (sched) {
+        if (!sched_child) {
+            for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+                if (!ggml_backend_buft_is_host(backend_buft[i])) {
+                    freed_bytes += ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]);
+                }
+            }
+        }
+        sched.reset();
+        sched_child        = false;
+        sched_params_cur   = {};
+        sched_need_reserve = true;
+    }
+
+    return freed_bytes;
+}
+
+bool llama_context::restore_sched() {
+    if (sched_need_reserve) {
+        try {
+            sched_reserve();
+        } catch (const std::exception & e) {
+            LLAMA_LOG_ERROR("%s: failed to restore compute scheduler: %s\n", __func__, e.what());
+            return false;
+        }
+    }
+    for (llama_context * child : ctx_children) {
+        if (child && !child->restore_sched()) {
+            return false;
+        }
+    }
+    return sched != nullptr;
 }
 
 int32_t llama_context::moe_cache_vram_resize(int32_t device_idx, int64_t reserve_mib) {
@@ -5534,6 +5586,20 @@ void llama_context_invalidate_graphs(struct llama_context * ctx) {
     if (ctx) {
         ctx->invalidate_graphs();
     }
+}
+
+size_t llama_context_release_sched(struct llama_context * ctx) {
+    if (!ctx) {
+        return 0;
+    }
+    return ctx->release_sched();
+}
+
+bool llama_context_restore_sched(struct llama_context * ctx) {
+    if (!ctx) {
+        return false;
+    }
+    return ctx->restore_sched();
 }
 
 llama_pos llama_memory_seq_pos_max(

@@ -2633,18 +2633,47 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_MTMD, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_DOWNLOAD}).set_env("LLAMA_ARG_MMPROJ_AUTO"));
     add_opt(common_arg(
-        {"--mmproj-offload"},
-        {"--no-mmproj-offload"},
-        string_format("whether to enable GPU offloading for multimodal projector (default: %s)", params.mmproj_use_gpu ? "enabled" : "disabled"),
-        [](common_params & params, bool value) {
-            params.mmproj_use_gpu = value;
+        {"--mmproj-offload"}, "[on|off|on-demand|swap]",
+        "GPU offloading mode for multimodal projector ('on', 'off', 'on-demand' to lazy-load & unload after idle timeout, or 'swap' to evict/shrink VRAM, encode, and immediately unload & restore; default: 'on')",
+        [](common_params & params, const std::string & value) {
+            if (is_truthy(value)) {
+                params.mmproj_use_gpu   = true;
+                params.mmproj_on_demand = false;
+                params.mmproj_vram_swap = false;
+            } else if (is_falsey(value)) {
+                params.mmproj_use_gpu   = false;
+                params.mmproj_on_demand = false;
+                params.mmproj_vram_swap = false;
+            } else if (value == "on-demand") {
+                params.mmproj_use_gpu   = true;
+                params.mmproj_on_demand = true;
+                params.mmproj_vram_swap = false;
+            } else if (value == "swap") {
+                params.mmproj_use_gpu   = true;
+                params.mmproj_on_demand = true;
+                params.mmproj_vram_swap = true;
+            } else {
+                throw std::runtime_error(
+                    string_format("error: unknown value for --mmproj-offload: '%s' (expected 'on', 'off', 'on-demand', or 'swap')\n", value.c_str()));
+            }
         }
     ).set_examples(mmproj_examples).set_env("LLAMA_ARG_MMPROJ_OFFLOAD"));
     add_opt(common_arg(
-        {"--mmproj-on-demand"},
-        "lazy-load mmproj on the first multimodal request and unload after idle timeout (default: disabled)",
+        {"--no-mmproj-offload"},
+        "disable GPU offloading for multimodal projector (equivalent to --mmproj-offload off)",
         [](common_params & params) {
+            params.mmproj_use_gpu   = false;
+            params.mmproj_on_demand = false;
+            params.mmproj_vram_swap = false;
+        }
+    ).set_examples(mmproj_examples));
+    add_opt(common_arg(
+        {"--mmproj-on-demand"},
+        "alias for --mmproj-offload on-demand (lazy-load mmproj on first multimodal request and unload after idle timeout)",
+        [](common_params & params) {
+            params.mmproj_use_gpu   = true;
             params.mmproj_on_demand = true;
+            params.mmproj_vram_swap = false;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MMPROJ_ON_DEMAND"));
     add_opt(common_arg(

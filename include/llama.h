@@ -906,6 +906,15 @@ extern "C" {
     LLAMA_API bool    llama_moe_cache_sample_map(struct llama_context * ctx, struct llama_moe_cache_expert_map * out_map, int32_t max_cells);
     LLAMA_API void    llama_context_invalidate_graphs(struct llama_context * ctx);
 
+    // Temporarily release/restore context compute scheduler buffers (and child schedulers) to free VRAM
+    LLAMA_API size_t  llama_context_release_sched(struct llama_context * ctx);
+    LLAMA_API bool    llama_context_restore_sched(struct llama_context * ctx);
+
+    // Temporarily evict/restore evictable GPU weight chunks of a model to free VRAM (e.g. for on-demand mmproj swap)
+    LLAMA_API size_t  llama_model_vram_evict(struct llama_model * model, size_t min_bytes);
+    LLAMA_API bool    llama_model_vram_restore(struct llama_model * model);
+    LLAMA_API size_t  llama_model_vram_evicted_bytes(const struct llama_model * model);
+
     LLAMA_API llama_pos llama_memory_seq_pos_max(
             llama_memory_t mem,
               llama_seq_id seq_id);

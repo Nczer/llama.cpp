@@ -647,6 +647,7 @@ struct common_params {
     struct common_params_model mmproj;
     bool mmproj_use_gpu = true;                 // use GPU for multimodal model
     bool    mmproj_on_demand    = false;        // lazy-load mmproj on first media request and unload when idle
+    bool    mmproj_vram_swap    = false;        // temporarily evict main/draft compute & tail weights to RAM while mmproj encodes
     int32_t mmproj_idle_timeout = 120;          // seconds of inactivity before unloading on-demand mmproj (0 = never)
     int32_t mmproj_vram_reserve = 0;            // reserved for CLI compatibility
     ggml_backend_dev_t mmproj_device = nullptr; // GPU device to use for multimodal model

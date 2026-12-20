@@ -1048,6 +1048,11 @@ struct llama_model {
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
+    // temporarily evict/restore evictable GPU weight chunks to free VRAM
+    size_t vram_evict(size_t min_bytes);
+    bool   vram_restore();
+    size_t vram_evicted_bytes() const;
+
     // part of the host memory in memory_breakdown that is read on demand from the mapped file, whatever the load mode
     size_t lazy_size() const;
 

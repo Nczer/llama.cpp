@@ -1492,6 +1492,25 @@ struct llama_model::impl {
     // contexts where the model tensors metadata is stored as well as the corresponding buffers:
     std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
 
+    // evictable GPU layer weight chunks (for temporary VRAM swap, e.g. --mmproj-offload swap)
+    struct evictable_chunk {
+        struct tensor_src {
+            ggml_tensor * tensor    = nullptr;
+            uint16_t      file_idx  = 0;
+            uint64_t      file_offs = 0;
+            size_t        n_bytes   = 0;
+        };
+
+        size_t                     ctxs_bufs_idx = 0;
+        ggml_backend_buffer_type_t buft          = nullptr;
+        size_t                     n_bytes       = 0;
+        int32_t                    group         = 0;
+        bool                       evicted       = false;
+        std::vector<tensor_src>    srcs;        // direct mmap sources (zero D2H on evict)
+        std::vector<uint8_t>       host_backup; // fallback host buffer when mmap is unavailable
+    };
+    std::vector<evictable_chunk> evictable_chunks;
+
     // bytes of the tensors that are read on demand from the mapped file
     size_t lazy_size = 0;
 
@@ -2160,8 +2179,52 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
         pimpl->ctxs_bufs.emplace_back(std::move(ctx_ptr), std::move(bufs));
 
+        if (!ml.no_alloc && ctx_key.group > 0) {
+            auto & stored_bufs = pimpl->ctxs_bufs.back().second;
+            if (stored_bufs.size() == 1 && stored_bufs[0] != nullptr && !ggml_backend_buffer_is_host(stored_bufs[0].get())) {
+                llama_model::impl::evictable_chunk chunk;
+                chunk.ctxs_bufs_idx = pimpl->ctxs_bufs.size() - 1;
+                chunk.buft          = buft;
+                chunk.n_bytes       = ggml_backend_buffer_get_size(stored_bufs[0].get());
+                chunk.group         = ctx_key.group;
+
+                if (ml.use_mmap) {
+                    bool all_mmap = true;
+                    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+                        if (t->view_src != nullptr) {
+                            all_mmap = false;
+                            break;
+                        }
+                        const auto * w = ml.get_weight(ggml_get_name(t));
+                        if (!w || w->ashlar_blob_bytes > 0 || w->idx >= ml.mappings.size() || ggml_nbytes(t) != ggml_nbytes(w->tensor)) {
+                            all_mmap = false;
+                            break;
+                        }
+                        chunk.srcs.push_back({ t, w->idx, w->offs, ggml_nbytes(t) });
+                    }
+                    if (all_mmap && !chunk.srcs.empty()) {
+                        for (const auto & s : chunk.srcs) {
+                            const auto * w = ml.get_weight(ggml_get_name(s.tensor));
+                            auto & mmap_used = ml.mmaps_used[s.file_idx];
+                            mmap_used.first  = std::min(mmap_used.first,  w->file_span_start());
+                            mmap_used.second = std::max(mmap_used.second, w->file_span_end());
+                        }
+                    } else {
+                        chunk.srcs.clear();
+                    }
+                }
+                pimpl->evictable_chunks.push_back(std::move(chunk));
+            }
+        }
+
         ctx_bufs.emplace_back(ctx, std::move(buf_ptrs));
     }
+
+    // order evictable chunks by group descending so tail layers are evicted first
+    std::sort(pimpl->evictable_chunks.begin(), pimpl->evictable_chunks.end(),
+        [](const llama_model::impl::evictable_chunk & a, const llama_model::impl::evictable_chunk & b) {
+            return a.group > b.group;
+        });
 
     if (llama_supports_gpu_offload()) {
         const int n_gpu = std::min(n_gpu_layers, n_layer_all);
@@ -2179,11 +2242,27 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         LLAMA_LOG_INFO("%s: offloaded %d/%d layers to GPU\n", __func__, std::min(n_gpu_layers, max_offloadable_layers), max_backend_supported_layers);
     }
 
-    // print memory requirements per buffer type
-    for (auto & [_, bufs] : pimpl->ctxs_bufs) {
-        for (auto & buf: bufs) {
+    // print memory requirements per buffer type (aggregated across layer chunks)
+    {
+        std::vector<std::pair<std::string, size_t>> buf_sizes;
+        for (auto & [_, bufs] : pimpl->ctxs_bufs) {
+            for (auto & buf : bufs) {
+                if (!buf) {
+                    continue;
+                }
+                const std::string name = ggml_backend_buffer_name(buf.get());
+                const size_t sz = ggml_backend_buffer_get_size(buf.get());
+                auto it = std::find_if(buf_sizes.begin(), buf_sizes.end(), [&](const auto & p) { return p.first == name; });
+                if (it == buf_sizes.end()) {
+                    buf_sizes.emplace_back(name, sz);
+                } else {
+                    it->second += sz;
+                }
+            }
+        }
+        for (const auto & [name, sz] : buf_sizes) {
             LLAMA_LOG_INFO("%s: %12s model buffer size = %8.2f MiB\n",
-                __func__, ggml_backend_buffer_name(buf.get()), ggml_backend_buffer_get_size(buf.get()) / 1024.0 / 1024.0);
+                __func__, name.c_str(), sz / 1024.0 / 1024.0);
         }
     }
 
@@ -2692,12 +2771,109 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() con
             ret[buft] += ggml_backend_alloc_ctx_tensors_from_buft_size(ctx.get(), buft);
         } else {
             for (const auto & buf : bufs) {
+                if (!buf) {
+                    continue;
+                }
                 // GGML_ASSERT(ggml_backend_buffer_get_base(buf.get()) != nullptr); // multi_buffer does not have a defined base
                 ret[ggml_backend_buffer_get_type(buf.get())] += ggml_backend_buffer_get_size(buf.get());
             }
         }
     }
     return ret;
+}
+
+size_t llama_model::vram_evict(size_t min_bytes) {
+    size_t freed_total = 0;
+    for (auto & chunk : pimpl->evictable_chunks) {
+        if (freed_total >= min_bytes) {
+            break;
+        }
+        if (chunk.evicted) {
+            continue;
+        }
+        auto & [ctx_ptr, bufs] = pimpl->ctxs_bufs[chunk.ctxs_bufs_idx];
+        if (bufs.empty() || !bufs[0]) {
+            continue;
+        }
+        ggml_context * ctx = ctx_ptr.get();
+
+        // If no direct mmap sources, back up tensor bytes to host RAM before freeing GPU buffer
+        const bool can_use_mmap = !chunk.srcs.empty() && !pimpl->mappings.empty();
+        if (!can_use_mmap) {
+            size_t total_tensor_bytes = 0;
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+                total_tensor_bytes += ggml_nbytes(t);
+            }
+            chunk.host_backup.resize(total_tensor_bytes);
+            size_t off = 0;
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+                const size_t nb = ggml_nbytes(t);
+                ggml_backend_tensor_get(t, chunk.host_backup.data() + off, 0, nb);
+                off += nb;
+            }
+        }
+
+        // Clear tensor buffer/data pointers so ggml_backend_alloc_ctx_tensors_from_buft can reallocate on restore
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            t->buffer = nullptr;
+            t->data   = nullptr;
+        }
+
+        const size_t sz = ggml_backend_buffer_get_size(bufs[0].get());
+        bufs[0].reset();
+        chunk.evicted = true;
+        freed_total += sz;
+    }
+    return freed_total;
+}
+
+bool llama_model::vram_restore() {
+    for (auto & chunk : pimpl->evictable_chunks) {
+        if (!chunk.evicted) {
+            continue;
+        }
+        auto & [ctx_ptr, bufs] = pimpl->ctxs_bufs[chunk.ctxs_bufs_idx];
+        ggml_context * ctx = ctx_ptr.get();
+
+        ggml_backend_buffer_t new_buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, chunk.buft);
+        if (!new_buf) {
+            LLAMA_LOG_ERROR("%s: failed to reallocate %zu bytes for evicted weight chunk (group %d)\n",
+                    __func__, chunk.n_bytes, chunk.group);
+            return false;
+        }
+        ggml_backend_buffer_set_usage(new_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        bufs[0].reset(new_buf);
+
+        const bool can_use_mmap = !chunk.srcs.empty() && !pimpl->mappings.empty();
+        if (can_use_mmap) {
+            for (const auto & s : chunk.srcs) {
+                const uint8_t * src = (const uint8_t *) pimpl->mappings[s.file_idx]->addr() + s.file_offs;
+                ggml_backend_tensor_set(s.tensor, src, 0, s.n_bytes);
+            }
+        } else {
+            size_t off = 0;
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+                const size_t nb = ggml_nbytes(t);
+                ggml_backend_tensor_set(t, chunk.host_backup.data() + off, 0, nb);
+                off += nb;
+            }
+            chunk.host_backup.clear();
+            chunk.host_backup.shrink_to_fit();
+        }
+
+        chunk.evicted = false;
+    }
+    return true;
+}
+
+size_t llama_model::vram_evicted_bytes() const {
+    size_t total = 0;
+    for (const auto & chunk : pimpl->evictable_chunks) {
+        if (chunk.evicted) {
+            total += chunk.n_bytes;
+        }
+    }
+    return total;
 }
 
 size_t llama_model::lazy_size() const {
@@ -4000,4 +4176,25 @@ std::vector<ggml_tensor *> llama_quant_get_tensors(const llama_model * model, co
     }
 
     return res;
+}
+
+size_t llama_model_vram_evict(struct llama_model * model, size_t min_bytes) {
+    if (!model) {
+        return 0;
+    }
+    return model->vram_evict(min_bytes);
+}
+
+bool llama_model_vram_restore(struct llama_model * model) {
+    if (!model) {
+        return true;
+    }
+    return model->vram_restore();
+}
+
+size_t llama_model_vram_evicted_bytes(const struct llama_model * model) {
+    if (!model) {
+        return 0;
+    }
+    return model->vram_evicted_bytes();
 }

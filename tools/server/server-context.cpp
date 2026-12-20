@@ -1353,6 +1353,7 @@ private:
     std::string          mmproj_path_saved;
     mtmd_context_params  mparams_saved         = mtmd_context_params_default();
     bool                 mmproj_loaded_on_gpu  = false;
+    bool                 mmproj_dense_swapped  = false;
     size_t               mmproj_gpu_mem_bytes  = 0;
     std::atomic<int64_t> active_vram_reserve_mib {0};
     std::atomic<int64_t> mmproj_vram_held_mib    {0};
@@ -1418,6 +1419,53 @@ private:
             return v > 0 ? ((v + 63) / 64) * 64 : 0;
         };
 
+        auto query_gpu_free_mib = [&]() -> int64_t {
+            ggml_backend_dev_t dev = mparams_saved.device;
+            if (dev == nullptr && model_tgt != nullptr) {
+                const int32_t n_dev = llama_model_n_devices(model_tgt);
+                for (int32_t i = 0; i < n_dev; ++i) {
+                    ggml_backend_dev_t d = llama_model_get_device(model_tgt, i);
+                    if (d != nullptr && ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                        dev = d;
+                        break;
+                    }
+                }
+            }
+            if (dev == nullptr) {
+                dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+            }
+            if (dev == nullptr) {
+                return -1;
+            }
+            size_t free_b = 0, total_b = 0;
+            ggml_backend_dev_memory(dev, &free_b, &total_b);
+            return (int64_t) (free_b / (1024ULL * 1024ULL));
+        };
+
+        auto restore_dense_vram_locked = [&]() {
+            if (!mmproj_dense_swapped) {
+                return;
+            }
+            const int64_t t0 = ggml_time_us();
+            if (model_tgt != nullptr) {
+                llama_model_vram_restore(model_tgt);
+            }
+            if (model_dft != nullptr) {
+                llama_model_vram_restore(model_dft);
+            }
+            if (ctx_tgt != nullptr) {
+                llama_context_invalidate_graphs(ctx_tgt);
+                llama_context_restore_sched(ctx_tgt);
+            }
+            if (ctx_dft != nullptr) {
+                llama_context_invalidate_graphs(ctx_dft);
+                llama_context_restore_sched(ctx_dft);
+            }
+            mmproj_dense_swapped = false;
+            SRV_INF("[mmproj-swap] restored model/sched VRAM in %.1f ms\n",
+                    (ggml_time_us() - t0) / 1000.0);
+        };
+
         bool allow_gpu = want_gpu;
         int64_t held_mib = 0;
 
@@ -1469,6 +1517,60 @@ private:
                         allow_gpu = false;
                     }
                 }
+            } else if (target_free_mib > 0 && params_base.mmproj_vram_swap) {
+                int64_t cur_free_mib = query_gpu_free_mib();
+                if (cur_free_mib >= 0 && cur_free_mib < target_free_mib) {
+                    const int64_t t0 = ggml_time_us();
+                    size_t freed_sched = 0;
+                    size_t freed_dft   = 0;
+                    size_t freed_tgt   = 0;
+
+                    // #1 + #4a: release target & draft compute schedulers (zero copy)
+                    freed_sched += llama_context_release_sched(ctx_tgt);
+                    if (ctx_dft != nullptr) {
+                        freed_sched += llama_context_release_sched(ctx_dft);
+                    }
+                    if (freed_sched > 0) {
+                        mmproj_dense_swapped = true;
+                        cur_free_mib = query_gpu_free_mib();
+                    }
+
+                    // #4b: evict external draft model weights if still short
+                    if (cur_free_mib >= 0 && cur_free_mib < target_free_mib && model_dft != nullptr) {
+                        const size_t need_bytes = (size_t) (target_free_mib - cur_free_mib) * 1024ULL * 1024ULL;
+                        freed_dft = llama_model_vram_evict(model_dft, need_bytes);
+                        if (freed_dft > 0) {
+                            mmproj_dense_swapped = true;
+                            cur_free_mib = query_gpu_free_mib();
+                        }
+                    }
+
+                    // #2: evict target model tail layer weights if still short
+                    if (cur_free_mib >= 0 && cur_free_mib < target_free_mib && model_tgt != nullptr) {
+                        const size_t need_bytes = (size_t) (target_free_mib - cur_free_mib) * 1024ULL * 1024ULL;
+                        freed_tgt = llama_model_vram_evict(model_tgt, need_bytes);
+                        if (freed_tgt > 0) {
+                            mmproj_dense_swapped = true;
+                            cur_free_mib = query_gpu_free_mib();
+                        }
+                    }
+
+                    SRV_INF("[mmproj-swap] evicted sched=%.1f MiB, dft=%.1f MiB, tgt=%.1f MiB in %.1f ms -> GPU free=%" PRId64 " MiB (target=%" PRId64 " MiB)\n",
+                            freed_sched / (1024.0 * 1024.0),
+                            freed_dft   / (1024.0 * 1024.0),
+                            freed_tgt   / (1024.0 * 1024.0),
+                            (ggml_time_us() - t0) / 1000.0,
+                            cur_free_mib, target_free_mib);
+                }
+
+                const int64_t post_free_mib = query_gpu_free_mib();
+                const int64_t min_required  = measured_mib > 0 ? (measured_mib + 256) : target_free_mib;
+                if (post_free_mib >= 0 && post_free_mib < min_required) {
+                    SRV_WRN("[mmproj-swap] post-evict VRAM free (%" PRId64 " MiB) < minimum required (%" PRId64 " MiB); restoring VRAM and falling back to CPU mmproj\n",
+                            post_free_mib, min_required);
+                    restore_dense_vram_locked();
+                    allow_gpu = false;
+                }
             }
         }
 
@@ -1484,6 +1586,7 @@ private:
                 resize_moe_cache(active_vram_reserve_mib.load(std::memory_order_acquire));
                 held_mib = 0;
             }
+            restore_dense_vram_locked();
             SRV_WRN("%s", "[mmproj-on-demand] loading mmproj on CPU\n");
             mtmd_context_params cpu_params = load_params;
             cpu_params.use_gpu = false;
@@ -1504,7 +1607,61 @@ private:
         return false;
     }
 
+    void unload_mmproj_and_restore_vram() {
+        std::lock_guard<std::mutex> lock(mtx_mmproj);
+        if (mctx != nullptr) {
+            for (auto & slot : slots) {
+                slot.mbatch.reset();
+                slot.mctx = nullptr;
+            }
+            mtmd_free(mctx);
+            mctx = nullptr;
+            mmproj_loaded_on_gpu = false;
+        }
+        const int64_t prev_held = mmproj_vram_held_mib.exchange(0, std::memory_order_acq_rel);
+        if (prev_held > 0 && ctx_tgt != nullptr) {
+            const int64_t user_res = active_vram_reserve_mib.load(std::memory_order_acquire);
+            SRV_INF("[mmproj-swap] restoring MoE cache after mmproj unload (released %" PRId64 " MiB hold -> user reserve %" PRId64 " MiB)\n",
+                    prev_held, user_res);
+            llama_moe_cache_vram_resize(ctx_tgt, -1, user_res);
+            if (ctx_dft != nullptr) {
+                llama_context_invalidate_graphs(ctx_dft);
+            }
+        }
+        if (mmproj_dense_swapped) {
+            const int64_t t0 = ggml_time_us();
+            if (model_tgt != nullptr) {
+                llama_model_vram_restore(model_tgt);
+            }
+            if (model_dft != nullptr) {
+                llama_model_vram_restore(model_dft);
+            }
+            if (ctx_tgt != nullptr) {
+                llama_context_invalidate_graphs(ctx_tgt);
+                llama_context_restore_sched(ctx_tgt);
+            }
+            if (ctx_dft != nullptr) {
+                llama_context_invalidate_graphs(ctx_dft);
+                llama_context_restore_sched(ctx_dft);
+            }
+            mmproj_dense_swapped = false;
+            SRV_INF("[mmproj-swap] unloaded mmproj and restored model/sched VRAM in %.1f ms\n",
+                    (ggml_time_us() - t0) / 1000.0);
+        }
+    }
+
     void maybe_unload_idle_mmproj() {
+        if (mmproj_dense_swapped || (params_base.mmproj_vram_swap && mctx != nullptr)) {
+            if (mmproj_in_flight.load(std::memory_order_acquire) == 0) {
+                // Grace window so a just-tokenized request can reach pre_decode() without unloading & reloading mmproj.
+                // Normal encode paths call unload_mmproj_and_restore_vram() immediately after encoding.
+                const int64_t idle_us = ggml_time_us() - t_mmproj_last_used_us.load(std::memory_order_acquire);
+                if (idle_us >= 2000000LL) {
+                    unload_mmproj_and_restore_vram();
+                }
+            }
+            return;
+        }
         if (!params_base.mmproj_on_demand || params_base.mmproj_idle_timeout <= 0) {
             return;
         }
@@ -1632,9 +1789,11 @@ private:
         mtmd_free(mctx);
         mctx = nullptr;
         for (auto & slot : slots) {
+            slot.mbatch.reset();
             slot.mctx = nullptr;
         }
         mmproj_loaded_on_gpu = false;
+        mmproj_dense_swapped = false;
         mmproj_vram_held_mib.store(0, std::memory_order_release);
     }
 
@@ -4681,6 +4840,8 @@ private:
                         {"mmproj", {
                             {"configured",     !mmproj_path_saved.empty() || mctx != nullptr},
                             {"on_demand",      params_base.mmproj_on_demand},
+                            {"vram_swap",      params_base.mmproj_vram_swap},
+                            {"dense_swapped",  mmproj_dense_swapped},
                             {"loaded",         mctx != nullptr},
                             {"on_gpu",         mmproj_loaded_on_gpu},
                             {"vram_held_mib",  mmproj_vram_held_mib.load(std::memory_order_acquire)},
@@ -4885,6 +5046,13 @@ private:
                 task.id = queue_tasks.get_new_id();
                 queue_tasks.post(std::move(task));
             }
+        }
+
+        // If dense VRAM is currently swapped out for an in-flight mmproj tokenization on an HTTP thread,
+        // wait briefly before running pre_decode/llama_decode on ctx_tgt.
+        if (mmproj_dense_swapped && mmproj_in_flight.load(std::memory_order_acquire) > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            return;
         }
 
         try {
@@ -5793,6 +5961,57 @@ private:
                             }
                             if (slot.mctx == nullptr) {
                                 res = -1;
+                            } else if (mmproj_dense_swapped || params_base.mmproj_vram_swap) {
+                                // Dense VRAM swap mode: encode all media chunks on GPU first, copy embeddings
+                                // to RAM (vision_cache + local entry), unload mmproj & restore VRAM, then decode.
+                                queue_tasks.yield_to_queue([&]() {
+                                    res = encode_mtmd_chunk(slot, slot.mbatch, cur_token_idx);
+                                });
+                                if (params_base.mmproj_on_demand) {
+                                    t_mmproj_last_used_us = ggml_time_us();
+                                }
+                                server_vision_embd_entry local_embd;
+                                bool got_local = false;
+                                if (res == 0 && slot.mbatch && slot.mctx) {
+                                    const size_t n_embd_inp = (size_t) llama_model_n_embd_inp(llama_get_model(slot.ctx_tgt));
+                                    const bool   use_mrope  = mtmd_decode_use_mrope(slot.mctx);
+                                    size_t idx_scan = cur_token_idx;
+                                    while (true) {
+                                        const auto & ch = input_tokens.find_chunk(idx_scan);
+                                        if (ch) {
+                                            const float * enc_embd = mtmd_batch_get_output_embd(slot.mbatch.get(), ch.get());
+                                            if (enc_embd) {
+                                                const size_t n_tok  = mtmd_input_chunk_get_n_tokens(ch.get());
+                                                const bool   use_nc = mtmd_decode_use_non_causal(slot.mctx, ch.get());
+                                                const char * cid_c  = mtmd_input_chunk_get_id(ch.get());
+                                                if (cid_c && cid_c[0] != '\0') {
+                                                    vision_cache.store_embd(std::string(cid_c), enc_embd, n_tok, n_embd_inp, use_mrope, use_nc);
+                                                }
+                                                if (ch.get() == cur_chunk.get()) {
+                                                    local_embd.embd.assign(enc_embd, enc_embd + n_tok * n_embd_inp);
+                                                    local_embd.n_tokens       = n_tok;
+                                                    local_embd.n_embd         = n_embd_inp;
+                                                    local_embd.use_mrope      = use_mrope;
+                                                    local_embd.use_non_causal = use_nc;
+                                                    got_local = true;
+                                                }
+                                            }
+                                        }
+                                        auto [next_ch, next_idx] = input_tokens.find_next_media_chunk(idx_scan);
+                                        if (next_ch == nullptr) {
+                                            break;
+                                        }
+                                        idx_scan = next_idx;
+                                    }
+                                }
+                                unload_mmproj_and_restore_vram();
+                                if (res == 0 && got_local) {
+                                    queue_tasks.yield_to_queue([&]() {
+                                        res = decode_cached_mtmd_chunk(slot, cur_chunk.get(), local_embd, n_tokens_out);
+                                    });
+                                } else if (res == 0) {
+                                    res = -1;
+                                }
                             } else {
                                 queue_tasks.yield_to_queue([&]() {
                                     res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out);
@@ -6020,6 +6239,7 @@ private:
             server_vision_embd_entry cached_embd;
             const bool vision_hit = !cur_cid.empty() && vision_cache.lookup_embd(cur_cid, cached_embd);
 
+            server_vision_embd_entry local_embd;
             const float * embd = vision_hit ? cached_embd.embd.data()
                 : (slot.mbatch ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get()) : nullptr);
             bool use_mrope = vision_hit ? cached_embd.use_mrope : (slot.mctx ? mtmd_decode_use_mrope(slot.mctx) : false);
@@ -6039,13 +6259,49 @@ private:
                     if (params_base.mmproj_on_demand) {
                         t_mmproj_last_used_us = ggml_time_us();
                     }
-                    embd = res == 0 ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get()) : nullptr;
-                    use_mrope = mtmd_decode_use_mrope(slot.mctx);
-                    if (embd && !cur_cid.empty()) {
-                        const size_t n_embd_inp = (size_t) llama_model_n_embd_inp(llama_get_model(slot.ctx_tgt));
-                        vision_cache.store_embd(
-                            cur_cid, embd, mtmd_input_chunk_get_n_tokens(chunk.get()), n_embd_inp,
-                            use_mrope, mtmd_decode_use_non_causal(slot.mctx, chunk.get()));
+                    if (mmproj_dense_swapped || params_base.mmproj_vram_swap) {
+                        if (res == 0 && slot.mbatch && slot.mctx) {
+                            const size_t n_embd_inp = (size_t) llama_model_n_embd_inp(llama_get_model(slot.ctx_tgt));
+                            use_mrope = mtmd_decode_use_mrope(slot.mctx);
+                            size_t idx_scan = cur_token_idx;
+                            while (true) {
+                                const auto & ch = input_tokens.find_chunk(idx_scan);
+                                if (ch) {
+                                    const float * enc_embd = mtmd_batch_get_output_embd(slot.mbatch.get(), ch.get());
+                                    if (enc_embd) {
+                                        const size_t n_tok  = mtmd_input_chunk_get_n_tokens(ch.get());
+                                        const bool   use_nc = mtmd_decode_use_non_causal(slot.mctx, ch.get());
+                                        const char * cid_c  = mtmd_input_chunk_get_id(ch.get());
+                                        if (cid_c && cid_c[0] != '\0') {
+                                            vision_cache.store_embd(std::string(cid_c), enc_embd, n_tok, n_embd_inp, use_mrope, use_nc);
+                                        }
+                                        if (ch.get() == chunk.get()) {
+                                            local_embd.embd.assign(enc_embd, enc_embd + n_tok * n_embd_inp);
+                                            local_embd.n_tokens       = n_tok;
+                                            local_embd.n_embd         = n_embd_inp;
+                                            local_embd.use_mrope      = use_mrope;
+                                            local_embd.use_non_causal = use_nc;
+                                            embd = local_embd.embd.data();
+                                        }
+                                    }
+                                }
+                                auto [next_ch, next_idx] = input_tokens.find_next_media_chunk(idx_scan);
+                                if (next_ch == nullptr) {
+                                    break;
+                                }
+                                idx_scan = next_idx;
+                            }
+                        }
+                        unload_mmproj_and_restore_vram();
+                    } else {
+                        embd = res == 0 ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get()) : nullptr;
+                        use_mrope = mtmd_decode_use_mrope(slot.mctx);
+                        if (embd && !cur_cid.empty()) {
+                            const size_t n_embd_inp = (size_t) llama_model_n_embd_inp(llama_get_model(slot.ctx_tgt));
+                            vision_cache.store_embd(
+                                cur_cid, embd, mtmd_input_chunk_get_n_tokens(chunk.get()), n_embd_inp,
+                                use_mrope, mtmd_decode_use_non_causal(slot.mctx, chunk.get()));
+                        }
                     }
                 }
             }
@@ -6172,6 +6428,11 @@ private:
         bool has_output = false;
         for (int i = off; i < off + batch.view.size(); ++i) {
             has_output |= batch.tokens[i].output;
+        }
+
+        // Safety net: ensure dense VRAM is restored before running llama_process on ctx_tgt
+        if (mmproj_dense_swapped) {
+            unload_mmproj_and_restore_vram();
         }
 
         // yield to the queue, so we can still handle metrics tasks while decoding
