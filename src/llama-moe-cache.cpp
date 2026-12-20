@@ -955,7 +955,7 @@ struct moe_cache_pins {
 
     // with -lm auto (unless --no-host), page-lock the mmap'd data of these weights in place for faster uploads, up to half of the RAM minus 4 GiB (divided among GPUs on Windows)
     // returns the bytes newly pinned by this call
-    size_t pin(const llama_model & model, ggml_backend_reg_t reg, const std::vector<const ggml_tensor *> & weights, const std::vector<llama_model::mapping> & mappings, size_t pin_reserve_mib) {
+    size_t pin(const llama_model & model, ggml_backend_reg_t reg, const std::vector<const ggml_tensor *> & weights, const std::vector<llama_model::mapping> & mappings, size_t pin_mib) {
         // -lm mmap and --no-host keep the weights pageable
         if (model.load_mode() != LLAMA_LOAD_MODE_AUTO || model.no_host() || mappings.empty()) {
             return 0;
@@ -1018,49 +1018,27 @@ struct moe_cache_pins {
             return 0;
         }
 
-        // pinned pages cannot be evicted, so keep the configured reserve of the available RAM free for the OS, the KV
-        // cache checkpoints and the page cache (v2 parity, cgroup-aware, unlike half of the total RAM)
+        // pinned pages cannot be evicted, so pin at most half of the RAM and leave 4 GiB free
+        // on Windows WDDM, CUDA maps every registered range into each initialized GPU against the system-wide shared GPU memory limit (50-80% of RAM)
         size_t ram_free;
         size_t ram_total;
         ggml_backend_dev_memory(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), &ram_free, &ram_total);
-        constexpr size_t MiB = 1024*1024;
-        const size_t reserve = pin_reserve_mib > SIZE_MAX/MiB ? SIZE_MAX : pin_reserve_mib*MiB;
-        const size_t avail    = llama_moe_cache_mem_available();
-        size_t budget         = avail > reserve ? avail - reserve : 0;
-        if (avail == 0) {
-            // no MemAvailable here: the old conservative choice, at most half of the total RAM
-            const size_t margin = 4ull*1024*1024*1024;
-            const size_t half   = ram_total/2 > margin ? ram_total/2 - margin : 0;
-            const size_t free   = ram_free > reserve ? ram_free - reserve : 0;
-            budget = std::min(half, free);
-        }
-        // override the pin budget (MiB); 0 disables pinning, as in v2's LLAMA_ASHLAR_PIN_MIB
-        for (const char * name : { "LLAMA_MOE_CACHE_PIN_MIB", "LLAMA_ASHLAR_PIN_MIB" }) {
-            const char * env = getenv(name);
-            if (env != nullptr && *env != '\0') {
-                const long long mib = atoll(env);
-                budget = mib > 0 ? (size_t) mib * 1024 * 1024 : 0;
-                break;
-            }
-        }
+        const size_t margin = 4ull*1024*1024*1024;
+        // pin_mib > 0 caps the budget absolutely (MiB); 0 keeps the mainline half of the RAM minus 4 GiB
+        size_t budget       = pin_mib > 0 ? (pin_mib > SIZE_MAX/(1024*1024) ? SIZE_MAX : pin_mib*1024*1024)
+                           : (ram_total/2 > margin ? ram_total/2 - margin : 0);
 #ifdef _WIN32
-        {
-            size_t n_dev = 0;
-            for (const auto & d : model.devices) {
-                if (ggml_backend_dev_backend_reg(d.dev) == reg) {
-                    n_dev++;
-                }
+        size_t n_dev = 0;
+        for (const auto & d : model.devices) {
+            if (ggml_backend_dev_backend_reg(d.dev) == reg) {
+                n_dev++;
             }
-            if (n_dev > 1) {
-                budget /= n_dev;
-            }
+        }
+        if (n_dev > 1) {
+            budget /= n_dev;
         }
 #endif
-        if (budget == 0) {
-            LLAMA_LOG_INFO("%s: pinning skipped (no headroom above the 6 GiB reserve or disabled)\n", __func__);
-            return 0;
-        }
-        const size_t rem_free = ram_free > reserve ? ram_free - reserve : 0;
+        const size_t rem_free = ram_free > margin ? ram_free - margin : 0;
         const size_t rem      = std::min(budget > tab.total_bytes ? budget - tab.total_bytes : 0, rem_free);
 
         // each weight is pinned exactly, because a copy that starts in a pinned range must end in it
@@ -1319,11 +1297,10 @@ struct llama_moe_cache::impl {
     bool borrow_warned = false; // the banks moved between small ubatches
 
     int32_t n_layer_main = 0; // without the nextn layers
-    size_t pin_reserve_mib = 6144;
-
-    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, size_t pin_reserve_mib) :
+    size_t pin_mib = 0; // absolute pin budget in MiB, 0 = mainline half of the RAM minus 4 GiB
+    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, size_t pin_mib) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)),
-            n_layer_main((int32_t) model.hparams.n_layer()), pin_reserve_mib(pin_reserve_mib) {
+            n_layer_main((int32_t) model.hparams.n_layer()), pin_mib(pin_mib) {
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
             if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
@@ -1786,7 +1763,7 @@ struct llama_moe_cache::impl {
             }
             mem_before = llama_moe_cache_mem_available();
             for (const auto & [reg, experts] : reg_experts) {
-                newly_pinned += pins.pin(model, reg, experts, mappings, pin_reserve_mib);
+                newly_pinned += pins.pin(model, reg, experts, mappings, pin_mib);
             }
         }
 
@@ -3808,8 +3785,8 @@ struct llama_moe_cache::impl {
     }
 };
 
-llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, size_t pin_reserve_mib) :
-    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share, pin_reserve_mib)) {
+llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, size_t pin_mib) :
+    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share, pin_mib)) {
 }
 
 llama_moe_cache::~llama_moe_cache() = default;

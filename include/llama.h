@@ -409,7 +409,7 @@ extern "C" {
 
         size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
         float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
-        size_t moe_cache_pin_reserve_mib; // host RAM kept free in MiB when sizing the default MoE cache pin budget (0 = no reserve, default 6144) [EXPERIMENTAL]
+        size_t moe_cache_pin_mib;   // absolute pin budget in MiB for mmap'd host experts, 0 = up to half of the RAM minus 4 GiB [EXPERIMENTAL]
 
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted

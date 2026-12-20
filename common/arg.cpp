@@ -2847,15 +2847,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_MIB"));
     add_opt(common_arg(
-        {"--moe-cache-pin-reserve-mib"}, "N",
-        string_format("host RAM kept free in MiB when sizing the default MoE cache pin budget (default: %zu, 0 = no reserve; LLAMA_MOE_CACHE_PIN_MIB still overrides the absolute budget)", params.moe_cache_pin_reserve_mib),
+        {"--moe-cache-pin-mib"}, "N",
+        string_format("absolute pin budget in MiB for mmap'd host experts (default: %zu = up to half of the RAM minus 4 GiB, divided among GPUs on Windows)", params.moe_cache_pin_mib),
         [](common_params & params, int value) {
             if (value < 0) {
                 throw std::invalid_argument("invalid value");
             }
-            params.moe_cache_pin_reserve_mib = (size_t) value;
+            params.moe_cache_pin_mib = (size_t) value;
         }
-    ).set_env("LLAMA_ARG_MOE_CACHE_PIN_RESERVE_MIB"));
+    ).set_env("LLAMA_ARG_MOE_CACHE_PIN_MIB"));
     add_opt(common_arg(
         {"--moe-cache-cpu-share"}, "F",
         string_format("share of the MoE cache misses that the CPU computes from the host experts instead of uploading them to the GPU once the cache is full, from 0 to 1 (default: %.2f)", (double) params.moe_cache_cpu_share),
