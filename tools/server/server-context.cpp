@@ -1982,10 +1982,11 @@ private:
                     gpu_bytes / (1024.0 * 1024.0), all_bytes / (1024.0 * 1024.0));
         }
 
-        // optionally fit mmproj memory usage (skip permanent fit reservation when mmproj is loaded on-demand,
+        // optionally fit mmproj memory usage, also read by --moe-cache-fit as its margin
+        // (skip permanent fit reservation when mmproj is loaded on-demand,
         // so the MoE cache uses full VRAM while mmproj is unloaded and shrinks dynamically on image arrival)
         // on resume params_base already holds the margin from the first load
-        if (has_mmproj && params_base.fit_params && !is_resume && !params_base.mmproj_on_demand) {
+        if (has_mmproj && (params_base.fit_params || params_base.moe_cache_fit) && !is_resume && !params_base.mmproj_on_demand) {
             const auto & mmproj_mem = mmproj_usage.backend_mem_usage;
             const int64_t t_elapsed = mmproj_usage_t_us;
             if (!mmproj_mem.empty()) {

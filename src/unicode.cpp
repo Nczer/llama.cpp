@@ -922,7 +922,7 @@ std::vector<size_t> unicode_split_kimi_k2(const std::vector<uint32_t> & cpts, co
         // [\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]
         auto _is_lower = [&] (const size_t pos) -> bool {
             const auto flags = _get_flags(pos);
-            return ((flags.is_letter && !flags.is_uppercase) || flags.is_accent_mark) && !_is_han(pos);
+            return ((flags.is_letter && !flags.is_uppercase && !flags.is_titlecase) || flags.is_accent_mark) && !_is_han(pos);
         };
 
         // [^\r\n\p{L}\p{N}]
@@ -1088,79 +1088,6 @@ std::vector<size_t> unicode_split_kimi_k2(const std::vector<uint32_t> & cpts, co
 
             // no matches
             _add_token(++pos);
-        }
-    }
-
-    return bpe_offsets;
-}
-
-// AFMOE digit handling: splits digits with leading 1-2 based on total length modulo 3
-std::vector<size_t> unicode_split_afmoe(const std::vector<uint32_t> & cpts, const std::vector<size_t> & offsets) {
-    std::vector<size_t> bpe_offsets;
-    bpe_offsets.reserve(offsets.size());
-
-
-    size_t start = 0;
-    for (auto offset : offsets) {
-        const size_t offset_ini = start;
-        const size_t offset_end = start + offset;
-        assert(offset_end <= cpts.size());
-        start = offset_end;
-
-        auto _get_flags = [&] (const size_t pos) -> unicode_cpt_flags {
-            return (offset_ini <= pos && pos < offset_end) ? unicode_cpt_flags_from_cpt(cpts[pos]) : unicode_cpt_flags{};
-        };
-
-        size_t _prev_end = offset_ini;
-        auto _add_token = [&] (const size_t end) -> size_t {
-            assert(_prev_end <= end && end <= offset_end);
-            size_t len = end - _prev_end;
-            if (len > 0) {
-                bpe_offsets.push_back(len);
-            }
-            _prev_end = end;
-            return len;
-        };
-
-        for (size_t pos = offset_ini; pos < offset_end; ) {
-            const auto flags = _get_flags(pos);
-
-            // Handle digit sequences with special splitting logic
-            if (flags.is_number) {
-                size_t digit_start = pos;
-                size_t digit_count = 0;
-
-                // Count consecutive digits
-                while (_get_flags(pos).is_number && pos < offset_end) {
-                    digit_count++;
-                    pos++;
-                }
-
-                // Split based on total length modulo 3
-                size_t remainder = digit_count % 3;
-                size_t current = digit_start;
-
-                // Emit leading 1-2 digits if needed
-                if (remainder > 0) {
-                    _add_token(current + remainder);
-                    current += remainder;
-                }
-
-                // Emit groups of 3
-                while (current < digit_start + digit_count) {
-                    _add_token(current + 3);
-                    current += 3;
-                }
-                continue;
-            }
-
-            // For non-digits, just move forward
-            pos++;
-        }
-
-        // Add any remaining content
-        if (_prev_end < offset_end) {
-            _add_token(offset_end);
         }
     }
 
@@ -1425,7 +1352,7 @@ std::vector<size_t> unicode_split_flint_words(const std::vector<uint32_t> & cpts
         // [\p{Ll}\p{Lm}\p{Lo}\p{M}]: letters except uppercase, plus marks (Lt shares the Lm/Lo byte)
         auto _is_lower_class = [&] (const size_t pos) {
             const auto f = _get_flags(pos);
-            return f.is_accent_mark || (f.is_letter && !f.is_uppercase);
+            return f.is_accent_mark || (f.is_letter && !f.is_uppercase && !f.is_titlecase);
         };
         auto _is_ps = [&] (const size_t pos) {
             const auto f = _get_flags(pos);
