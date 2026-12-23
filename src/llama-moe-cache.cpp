@@ -1,4 +1,5 @@
 #include "llama-moe-cache.h"
+#include "llama-moe-cpu-mxfp4.h"
 
 #include "llama-ext.h"
 #include "llama-graph.h"
@@ -1223,6 +1224,8 @@ struct llama_moe_cache::impl {
             ggml_cgraph * graph = nullptr;
             int64_t n_ids    = 0;
             int64_t n_result = 0;
+            llama_moe_mxfp4_spec mxfp4;
+            bool use_mxfp4_fast = false;
         };
 
         bool    ok = false;
@@ -1251,6 +1254,8 @@ struct llama_moe_cache::impl {
 
         std::atomic<size_t> n_cpu{0}; // misses computed since the last download
         std::atomic<bool>   failed{false};
+        llama_moe_mxfp4_pool mxfp4_pool;
+        bool                 mxfp4_logged = false;
     } hp;
 
     std::unique_ptr<moe_cache_reader> reader;
@@ -2195,6 +2200,62 @@ struct llama_moe_cache::impl {
         res->n_ids    = ggml_nelements(selected);
         res->n_result = ggml_nelements(out);
         res->graph    = graph;
+
+        // Detect 2-matrix MXFP4 MoE (up -> [relu_clamp] -> relu -> sqr -> down) for the AVX-512 VNNI fast pool
+        if (llama_moe_mxfp4_pool::supported() && n_tokens >= 1 && n_tokens <= 8 &&
+                t_input->ne[1] == 1 && out->op == GGML_OP_MUL_MAT_ID &&
+                out->src[0] != nullptr && out->src[0]->type == GGML_TYPE_MXFP4 &&
+                out->src[1] != nullptr && out->src[2] == map[t_ids]) {
+            const ggml_tensor * w_down = out->src[0];
+            const ggml_tensor * act    = out->src[1];
+            const ggml_tensor * up_node = nullptr;
+            float relu_clamp = 0.0f;
+
+            if (act->op == GGML_OP_SQR && act->src[0] != nullptr) {
+                const ggml_tensor * relu_node = act->src[0];
+                if (relu_node->op == GGML_OP_UNARY && ggml_get_unary_op(relu_node) == GGML_UNARY_OP_RELU && relu_node->src[0] != nullptr) {
+                    const ggml_tensor * pre = relu_node->src[0];
+                    if (pre->op == GGML_OP_SCALE && pre->src[0] != nullptr &&
+                            pre->src[0]->op == GGML_OP_UNARY && ggml_get_unary_op(pre->src[0]) == GGML_UNARY_OP_TANH &&
+                            pre->src[0]->src[0] != nullptr && pre->src[0]->src[0]->op == GGML_OP_SCALE &&
+                            pre->src[0]->src[0]->src[0] != nullptr) {
+                        std::memcpy(&relu_clamp, pre->op_params, sizeof(float));
+                        up_node = pre->src[0]->src[0]->src[0];
+                    } else {
+                        up_node = pre;
+                    }
+                }
+            }
+
+            if (up_node != nullptr && up_node->op == GGML_OP_MUL_MAT_ID &&
+                    up_node->src[0] != nullptr && up_node->src[0]->type == GGML_TYPE_MXFP4 &&
+                    up_node->src[1] == map[t_input] && up_node->src[2] == map[t_ids]) {
+                const ggml_tensor * w_up = up_node->src[0];
+                const int64_t n_in  = w_up->ne[0];
+                const int64_t n_ff  = w_up->ne[1];
+                const int64_t n_out = w_down->ne[1];
+                if (w_down->ne[0] == n_ff && n_in <= 16384 && n_ff <= 16384 &&
+                        n_in % 64 == 0 && n_ff % 64 == 0 && n_out % 32 == 0) {
+                    res->mxfp4.w_up       = w_up;
+                    res->mxfp4.w_down     = w_down;
+                    res->mxfp4.input      = (const float *) map[t_input]->data;
+                    res->mxfp4.ids        = (const int32_t *) map[t_ids]->data;
+                    res->mxfp4.output     = (float *) out->data;
+                    res->mxfp4.n_in       = (int32_t) n_in;
+                    res->mxfp4.n_ff       = (int32_t) n_ff;
+                    res->mxfp4.n_out      = (int32_t) n_out;
+                    res->mxfp4.n_used     = (int32_t) selected->ne[0];
+                    res->mxfp4.n_tokens   = (int32_t) n_tokens;
+                    res->mxfp4.relu_clamp = relu_clamp;
+                    res->use_mxfp4_fast   = true;
+                    if (!hp.mxfp4_logged) {
+                        hp.mxfp4_logged = true;
+                        LLAMA_LOG_INFO("llama_moe_cache: AVX-512 MXFP4 fast CPU pool active (n_in=%d, n_ff=%d, n_out=%d, relu_clamp=%.1f)\n",
+                            (int) n_in, (int) n_ff, (int) n_out, relu_clamp);
+                    }
+                }
+            }
+        }
         return res.get();
     }
 
@@ -2220,6 +2281,10 @@ struct llama_moe_cache::impl {
         hp.n_cpu.fetch_add(n_miss);
 
         const int32_t n_threads = hp.n_threads_next.load();
+        if (p.use_mxfp4_fast) {
+            hp.mxfp4_pool.run(p.mxfp4, n_threads);
+            return;
+        }
         if (n_threads != hp.n_threads) {
             if (n_threads > hp.n_threads_tp) {
                 ggml_threadpool_t old = hp.threadpool;
