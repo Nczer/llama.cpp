@@ -1734,6 +1734,8 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
 
             const size_t prefetch_size = prefetch && use_mmap ? -1 : 0;
 
+            // Ashlar 1-DMA blobs need PROT_READ | PROT_WRITE | MAP_PRIVATE so NVIDIA Linux cudaHostRegister succeeds;
+            // moe_cache_pins::pin() drops the duplicate clean page-cache pages via POSIX_FADV_DONTNEED after pinning.
             const bool writable_private = (int32_t) idx == ashlar_blob_file_idx;
             std::unique_ptr<llama_mmap> mapping = std::make_unique<llama_mmap>(file.get(), prefetch_size, is_numa,
                     lazy.for_file(idx), writable_private);

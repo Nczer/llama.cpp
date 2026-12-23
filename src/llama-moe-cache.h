@@ -94,9 +94,15 @@ public:
     // returns the number of experts copied, 0 if expert e is not in the cache
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last);
 
-    // for large batches: queue an upload of size bytes at offset of the host experts w to the copy dst of w with direct I/O
-    // returns false if direct I/O is not used for w
-    bool upload_experts(const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size);
+    // for large batches: queue an upload of size bytes at offset of the host experts w to the copy dst of w
+    // via direct I/O or a pinned staging ring when w is not in device-pinned memory
+    // returns false if the caller should upload directly
+    bool upload_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size);
+
+    // for large batches with strided host experts (Ashlar 1-DMA blobs): queue a 2D strided upload via direct I/O
+    // or a pinned staging ring so unpinned mmap pages do not hit slow driver cudaMemcpy2DAsync fallbacks
+    bool upload_experts_strided(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst,
+            size_t src_offs, size_t src_stride, size_t dst_offs, size_t dst_stride, size_t width, size_t count);
 
     // issue the queued uploads, so that the reads of all of them are pipelined with their uploads
     void flush_uploads(ggml_backend_t backend);

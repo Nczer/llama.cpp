@@ -638,6 +638,9 @@ struct moe_cache_reader {
 
     std::vector<file> files;
     std::unordered_map<ggml_backend_t, stage> stages;
+    size_t total_bytes = 0;
+    int64_t total_us   = 0;
+    size_t total_calls = 0;
     bool   ok    = true; // false after a failed read, then the uploads read through mmap
     size_t bytes = 0;    // read with direct I/O
 
@@ -906,6 +909,265 @@ struct moe_cache_reader {
     }
 };
 
+// stages unpinned host-to-device uploads (both contiguous and strided Ashlar blobs) through a small ring of
+// device-pinned host slots with a lightweight multi-threaded copy pool so PCIe DMA runs at full pinned bandwidth
+// without pinning the whole model in RAM
+struct moe_cache_stager {
+    struct range {
+        ggml_tensor   * dst;
+        size_t          dst_offs;
+        const uint8_t * src;
+        size_t          src_stride;
+        size_t          dst_stride;
+        size_t          width;
+        size_t          count;
+    };
+
+    static constexpr size_t  slot_size = 8ull*1024*1024;
+    static constexpr int32_t n_slots   = 4; // 32 MiB per device
+    static constexpr int32_t n_workers = 4;
+
+    struct slot {
+        uint8_t            * data;
+        ggml_backend_event_t event;
+        bool                 busy;
+    };
+
+    struct stage {
+        ggml_backend_buffer_ptr buf;
+        std::vector<slot> slots;
+        size_t next      = 0;
+        bool   attempted = false;
+    };
+
+    struct copy_job {
+        uint8_t       * dst        = nullptr;
+        const uint8_t * src        = nullptr;
+        size_t          src_stride = 0;
+        size_t          width      = 0;
+        size_t          count      = 0; // 1 for contiguous, >1 for strided batch pack
+    };
+
+    std::unordered_map<ggml_backend_t, stage> stages;
+    size_t total_bytes = 0;
+    int64_t total_us   = 0;
+    size_t total_calls = 0;
+
+    // lightweight persistent thread pool for parallel memcpy into pinned staging slots
+    std::vector<std::thread> pool;
+    std::mutex               pool_mtx;
+    std::condition_variable  pool_cv;
+    std::condition_variable  pool_done_cv;
+    copy_job                 cur_job;
+    uint64_t                 job_epoch = 0;
+    int32_t                  job_done  = 0;
+    bool                     pool_stop = false;
+
+    void ensure_pool() {
+        if (!pool.empty()) {
+            return;
+        }
+        pool.reserve(n_workers - 1);
+        for (int32_t tid = 1; tid < n_workers; ++tid) {
+            pool.emplace_back([this, tid]() {
+                uint64_t seen = 0;
+                for (;;) {
+                    copy_job job;
+                    {
+                        std::unique_lock<std::mutex> lock(pool_mtx);
+                        pool_cv.wait(lock, [&]() { return pool_stop || job_epoch != seen; });
+                        if (pool_stop) {
+                            return;
+                        }
+                        seen = job_epoch;
+                        job  = cur_job;
+                    }
+                    run_slice(job, tid);
+                    {
+                        std::lock_guard<std::mutex> lock(pool_mtx);
+                        if (++job_done == n_workers - 1) {
+                            pool_done_cv.notify_one();
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    static void run_slice(const copy_job & job, int32_t tid) {
+        if (job.count == 1) {
+            const size_t chunk = (job.width + n_workers - 1) / n_workers;
+            const size_t beg   = (size_t) tid * chunk;
+            if (beg < job.width) {
+                const size_t len = std::min(chunk, job.width - beg);
+                std::memcpy(job.dst + beg, job.src + beg, len);
+            }
+        } else {
+            for (size_t k = (size_t) tid; k < job.count; k += (size_t) n_workers) {
+                std::memcpy(job.dst + k*job.width, job.src + k*job.src_stride, job.width);
+            }
+        }
+    }
+
+    void parallel_copy(uint8_t * dst, const uint8_t * src, size_t src_stride, size_t width, size_t count) {
+        const size_t total = width * count;
+        if (total < 256ull*1024) {
+            if (count == 1) {
+                std::memcpy(dst, src, width);
+            } else {
+                for (size_t k = 0; k < count; ++k) {
+                    std::memcpy(dst + k*width, src + k*src_stride, width);
+                }
+            }
+            return;
+        }
+        ensure_pool();
+        {
+            std::lock_guard<std::mutex> lock(pool_mtx);
+            cur_job  = { dst, src, src_stride, width, count };
+            job_done = 0;
+            ++job_epoch;
+        }
+        pool_cv.notify_all();
+        run_slice(cur_job, 0);
+        {
+            std::unique_lock<std::mutex> lock(pool_mtx);
+            pool_done_cv.wait(lock, [&]() { return job_done == n_workers - 1; });
+        }
+    }
+
+    ~moe_cache_stager() {
+        if (!pool.empty()) {
+            {
+                std::lock_guard<std::mutex> lock(pool_mtx);
+                pool_stop = true;
+            }
+            pool_cv.notify_all();
+            for (auto & t : pool) {
+                t.join();
+            }
+        }
+        for (auto & [backend, st] : stages) {
+            for (slot & s : st.slots) {
+                if (s.event) {
+                    if (s.busy) {
+                        ggml_backend_event_synchronize(s.event);
+                    }
+                    ggml_backend_event_free(s.event);
+                }
+            }
+        }
+    }
+
+    stage * get_stage(ggml_backend_t backend) {
+        stage & st = stages[backend];
+        if (!st.attempted) {
+            st.attempted = true;
+            ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+            ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev);
+            if (buft != nullptr) {
+                ggml_backend_buffer_ptr buf(ggml_backend_buft_alloc_buffer(buft, n_slots*slot_size));
+                uint8_t * base = buf ? (uint8_t *) ggml_backend_buffer_get_base(buf.get()) : nullptr;
+                if (base != nullptr) {
+                    st.buf = std::move(buf);
+                    st.slots.reserve(n_slots);
+                    for (int32_t i = 0; i < n_slots; ++i) {
+                        st.slots.push_back({ base + (size_t) i*slot_size, ggml_backend_event_new(dev), false });
+                    }
+                }
+            }
+        }
+        return st.slots.empty() ? nullptr : &st;
+    }
+
+    void upload(ggml_backend_t backend, const std::vector<range> & ranges) {
+        const int64_t t0 = ggml_time_us();
+        size_t call_bytes = 0;
+        stage * st = get_stage(backend);
+        if (st == nullptr) {
+            for (const range & r : ranges) {
+                if (r.count == 1 || (r.src_stride == r.width && r.dst_stride == r.width)) {
+                    ggml_backend_tensor_set_async(backend, r.dst, r.src, r.dst_offs, r.width*r.count);
+                } else {
+                    for (size_t k = 0; k < r.count; ++k) {
+                        ggml_backend_tensor_set_async(backend, r.dst, r.src + k*r.src_stride, r.dst_offs + k*r.dst_stride, r.width);
+                    }
+                }
+            }
+            return;
+        }
+
+        auto acquire_slot = [&]() -> slot & {
+            slot & s = st->slots[st->next];
+            st->next = (st->next + 1) % st->slots.size();
+            if (s.busy) {
+                if (s.event) {
+                    ggml_backend_event_synchronize(s.event);
+                } else {
+                    ggml_backend_synchronize(backend);
+                }
+                s.busy = false;
+            }
+            return s;
+        };
+
+        auto flush_slot = [&](slot & s, ggml_tensor * dst, size_t dst_offs, size_t nbytes) {
+            if (nbytes == 0) {
+                return;
+            }
+            call_bytes += nbytes;
+            ggml_backend_tensor_set_async(backend, dst, s.data, dst_offs, nbytes);
+            if (s.event) {
+                ggml_backend_event_record(s.event, backend);
+            }
+            s.busy = true;
+        };
+
+        for (const range & r : ranges) {
+            if (r.width == 0 || r.count == 0) {
+                continue;
+            }
+            if (r.count == 1 || (r.src_stride == r.width && r.dst_stride == r.width)) {
+                const size_t total = r.width * r.count;
+                for (size_t done = 0; done < total; ) {
+                    const size_t n = std::min(total - done, slot_size);
+                    slot & s = acquire_slot();
+                    parallel_copy(s.data, r.src + done, n, n, 1);
+                    flush_slot(s, r.dst, r.dst_offs + done, n);
+                    done += n;
+                }
+                continue;
+            }
+            if (r.dst_stride == r.width && r.width <= slot_size) {
+                const size_t per_slot = slot_size / r.width;
+                size_t k = 0;
+                while (k < r.count) {
+                    slot & s = acquire_slot();
+                    const size_t batch = std::min(r.count - k, per_slot);
+                    parallel_copy(s.data, r.src + k*r.src_stride, r.src_stride, r.width, batch);
+                    flush_slot(s, r.dst, r.dst_offs + k*r.dst_stride, batch * r.width);
+                    k += batch;
+                }
+            } else {
+                for (size_t k = 0; k < r.count; ++k) {
+                    const uint8_t * sptr = r.src + k*r.src_stride;
+                    const size_t    doff = r.dst_offs + k*r.dst_stride;
+                    for (size_t done = 0; done < r.width; ) {
+                        const size_t n = std::min(r.width - done, slot_size);
+                        slot & s = acquire_slot();
+                        parallel_copy(s.data, sptr + done, n, n, 1);
+                        flush_slot(s, r.dst, doff + done, n);
+                        done += n;
+                    }
+                }
+            }
+        }
+        total_bytes += call_bytes;
+        total_us    += ggml_time_us() - t0;
+        total_calls += 1;
+    }
+};
+
 // process-wide ref-counted host-buffer registrations owned by each MoE cache context
 // cudaHostRegister is process-global and not ref-counted, so concurrent contexts sharing a model share entries here
 struct moe_cache_pins {
@@ -928,6 +1190,7 @@ struct moe_cache_pins {
 
     std::vector<std::pair<ggml_backend_reg_t, void *>> handles;
     std::unordered_set<const void *> ptrs;
+    std::vector<std::pair<uintptr_t, uintptr_t>> pinned_ranges; // [base, end) for strided Ashlar views inside a pinned slab
     size_t pinned_bytes = 0;
 
     moe_cache_pins() = default;
@@ -951,7 +1214,19 @@ struct moe_cache_pins {
     }
 
     bool has(const ggml_tensor * t) const {
-        return !ptrs.empty() && t != nullptr && ptrs.count(t->data) > 0;
+        if (ptrs.empty() || t == nullptr || t->data == nullptr) {
+            return false;
+        }
+        if (ptrs.count(t->data) > 0) {
+            return true;
+        }
+        const uintptr_t p = (uintptr_t) t->data;
+        for (const auto & [beg, end] : pinned_ranges) {
+            if (p >= beg && p < end) {
+                return true;
+            }
+        }
+        return false;
     }
 
     bool empty() const {
@@ -995,6 +1270,7 @@ struct moe_cache_pins {
                 it->second.refs++;
                 handles.push_back(key);
                 ptrs.insert(t->data);
+                pinned_ranges.emplace_back((uintptr_t) t->data, (uintptr_t) t->data + it->second.size);
                 pinned_bytes += it->second.size;
                 continue;
             }
@@ -1060,6 +1336,7 @@ struct moe_cache_pins {
             tab.entries.emplace(key, entry{ size, 1, unpin_fn });
             handles.push_back(key);
             ptrs.insert(ptr);
+            pinned_ranges.emplace_back((uintptr_t) ptr, (uintptr_t) ptr + size);
             n_pinned += size;
         }
         tab.total_bytes += n_pinned;
@@ -1260,8 +1537,26 @@ struct llama_moe_cache::impl {
 
     std::unique_ptr<moe_cache_reader> reader;
     std::vector<moe_cache_reader::range> uploads;
+    moe_cache_stager stager;
+    std::vector<moe_cache_stager::range> staged_uploads;
     moe_cache_pins pins;
     std::vector<uint8_t> staging; // see read_upload
+
+    bool is_host_pinned(ggml_backend_t backend, const ggml_tensor * w) const {
+        if (w == nullptr) {
+            return false;
+        }
+        if (pins.has(w)) {
+            return true;
+        }
+        if (w->buffer != nullptr) {
+            ggml_backend_buffer_type_t buft_host = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend));
+            if (buft_host != nullptr && ggml_backend_buffer_get_type(w->buffer) == buft_host) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     // LLAMA_MOE_CACHE_TRACE: the selected experts of each slot lookup, for a simulator of the cache
     FILE * trace = nullptr;
@@ -3286,27 +3581,54 @@ struct llama_moe_cache::impl {
             }
             layer & l = layers[il];
             const int32_t count = std::min<int32_t>(n_expert, g.n_slots - slot);
-            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
-                const ggml_tensor * w    = l.experts[ip];
-                ggml_tensor       * bank = g.banks[ip];
-                const size_t expert_size = w->nb[2];
-                const bool use_reader = reader && !pins.has(w);
+            if (g.is_blob && g.blob_bank != nullptr) {
+                const ggml_tensor * w0   = l.experts[0];
+                ggml_tensor       * bank = g.blob_bank;
+                const size_t expert_size = g.blob_bytes;
+                const bool use_reader = reader && !pins.has(w0);
                 if (!g.host) {
-                    read_upload(w, 0, bank, (size_t) slot*expert_size, (size_t) count*expert_size);
+                    read_upload(w0, 0, bank, (size_t) slot*expert_size, (size_t) count*expert_size);
                 } else if (use_reader) {
-                    uploads.push_back({ bank, (size_t) slot*expert_size, (const uint8_t *) w->data, (size_t) count*expert_size });
+                    uploads.push_back({ bank, (size_t) slot*expert_size, (const uint8_t *) w0->data, (size_t) count*expert_size });
                     reader->upload(backend, uploads);
                     uploads.clear();
                 } else {
-                    ggml_backend_tensor_set_async(backend, bank, w->data, (size_t) slot*expert_size, (size_t) count*expert_size);
+                    ggml_backend_tensor_set_async(backend, bank, w0->data, (size_t) slot*expert_size, (size_t) count*expert_size);
                 }
                 group_bytes += (size_t) count*expert_size;
-                for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
-                    if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
-                        const int64_t rows = g.scale_rows[ip][k];
-                        const size_t scale_size = rows*sizeof(float);
-                        ggml_backend_tensor_set_async(backend, scale_bank, l.scales[ip][k].data(), (size_t) slot*scale_size, (size_t) count*scale_size);
-                        group_bytes += (size_t) count*scale_size;
+                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                    for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                        if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
+                            const int64_t rows = g.scale_rows[ip][k];
+                            const size_t scale_size = rows*sizeof(float);
+                            ggml_backend_tensor_set_async(backend, scale_bank, l.scales[ip][k].data(), (size_t) slot*scale_size, (size_t) count*scale_size);
+                            group_bytes += (size_t) count*scale_size;
+                        }
+                    }
+                }
+            } else {
+                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                    const ggml_tensor * w    = l.experts[ip];
+                    ggml_tensor       * bank = g.banks[ip];
+                    const size_t expert_size = w->nb[2];
+                    const bool use_reader = reader && !pins.has(w);
+                    if (!g.host) {
+                        read_upload(w, 0, bank, (size_t) slot*expert_size, (size_t) count*expert_size);
+                    } else if (use_reader) {
+                        uploads.push_back({ bank, (size_t) slot*expert_size, (const uint8_t *) w->data, (size_t) count*expert_size });
+                        reader->upload(backend, uploads);
+                        uploads.clear();
+                    } else {
+                        ggml_backend_tensor_set_async(backend, bank, w->data, (size_t) slot*expert_size, (size_t) count*expert_size);
+                    }
+                    group_bytes += (size_t) count*expert_size;
+                    for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                        if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
+                            const int64_t rows = g.scale_rows[ip][k];
+                            const size_t scale_size = rows*sizeof(float);
+                            ggml_backend_tensor_set_async(backend, scale_bank, l.scales[ip][k].data(), (size_t) slot*scale_size, (size_t) count*scale_size);
+                            group_bytes += (size_t) count*scale_size;
+                        }
                     }
                 }
             }
@@ -3384,6 +3706,12 @@ struct llama_moe_cache::impl {
         }
         if (reader) {
             LLAMA_LOG_INFO("llama_moe_cache: direct I/O: %.2f MiB read%s\n", reader->bytes/1024.0/1024.0, reader->ok ? "" : ", disabled after a failed read");
+        }
+        if (stager.total_calls > 0) {
+            const double mib = stager.total_bytes / 1024.0 / 1024.0;
+            const double ms  = stager.total_us / 1000.0;
+            const double gbs = stager.total_us > 0 ? (stager.total_bytes / 1e9) / (stager.total_us / 1e6) : 0.0;
+            LLAMA_LOG_INFO("llama_moe_cache: staged uploads: %.2f MiB in %.1f ms (%.2f GB/s, %zu calls)\n", mib, ms, gbs, stager.total_calls);
         }
         for (const device & d : devices) {
             if (d.borrow.ig >= 0) {
@@ -4225,11 +4553,46 @@ int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor 
     return pimpl->copy_experts(backend, w, dst, e, last);
 }
 
-bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size) {
-    if (!pimpl->reader || pimpl->pins.has(w)) {
+bool llama_moe_cache::upload_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size) {
+    if (w == nullptr || w->data == nullptr || size == 0) {
         return false;
     }
-    pimpl->uploads.push_back({ dst, offset, (const uint8_t *) w->data + offset, size });
+    if (pimpl->is_host_pinned(backend, w)) {
+        return false;
+    }
+    if (pimpl->reader) {
+        pimpl->uploads.push_back({ dst, offset, (const uint8_t *) w->data + offset, size });
+        return true;
+    }
+    if (ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend)) == nullptr) {
+        return false;
+    }
+    pimpl->staged_uploads.push_back({ dst, offset, (const uint8_t *) w->data + offset, size, size, size, 1 });
+    return true;
+}
+
+bool llama_moe_cache::upload_experts_strided(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst,
+        size_t src_offs, size_t src_stride, size_t dst_offs, size_t dst_stride, size_t width, size_t count) {
+    if (w == nullptr || w->data == nullptr || width == 0 || count == 0) {
+        return false;
+    }
+    static const bool stage_all = []() {
+        const char * e = std::getenv("LLAMA_MOE_CACHE_STAGE_ALL");
+        return e != nullptr && *e != '\0' && std::atoi(e) != 0;
+    }();
+    if (!stage_all && pimpl->is_host_pinned(backend, w)) {
+        return false;
+    }
+    if (pimpl->reader && !pimpl->is_host_pinned(backend, w)) {
+        for (size_t k = 0; k < count; ++k) {
+            pimpl->uploads.push_back({ dst, dst_offs + k*dst_stride, (const uint8_t *) w->data + src_offs + k*src_stride, width });
+        }
+        return true;
+    }
+    if (ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend)) == nullptr) {
+        return false;
+    }
+    pimpl->staged_uploads.push_back({ dst, dst_offs, (const uint8_t *) w->data + src_offs, src_stride, dst_stride, width, count });
     return true;
 }
 
@@ -4237,6 +4600,10 @@ void llama_moe_cache::flush_uploads(ggml_backend_t backend) {
     if (!pimpl->uploads.empty()) {
         pimpl->reader->upload(backend, pimpl->uploads);
         pimpl->uploads.clear();
+    }
+    if (!pimpl->staged_uploads.empty()) {
+        pimpl->stager.upload(backend, pimpl->staged_uploads);
+        pimpl->staged_uploads.clear();
     }
 }
 
@@ -4327,6 +4694,11 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
     }
     if (pimpl->reader) {
         for (const auto & [backend, st] : pimpl->reader->stages) {
+            res[ggml_backend_buffer_get_type(st.buf.get())] += ggml_backend_buffer_get_size(st.buf.get());
+        }
+    }
+    for (const auto & [backend, st] : pimpl->stager.stages) {
+        if (st.buf) {
             res[ggml_backend_buffer_get_type(st.buf.get())] += ggml_backend_buffer_get_size(st.buf.get());
         }
     }
