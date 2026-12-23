@@ -414,6 +414,10 @@ extern "C" {
         float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
         size_t moe_cache_pin_mib;   // absolute pin budget in MiB for mmap'd host experts, 0 = up to half of the RAM minus 4 GiB [EXPERIMENTAL]
 
+        // directory for a file that holds the K/V of the sparse attention layers, mapped to host memory, nullptr = off
+        // Linux and macOS only [EXPERIMENTAL]
+        const char * kv_offload_dir;
+
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted
         // currently works only with CPU execution

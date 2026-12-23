@@ -1885,7 +1885,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                                 ? ggml_dup_tensor(sched->ctx, src)
                                 : ggml_dup_tensor_layout(sched->ctx, src);
                             if (is_split_host_copy) {
-                                ggml_format_name(tensor_copy, "s%d#%s#%s", i_split, ggml_backend_name(backend), src->name);
+                                ggml_format_name(tensor_copy, "%s#%s#s%d", ggml_backend_name(backend), src->name, i_split);
                             } else {
                                 ggml_format_name(tensor_copy, "%s#%s#%d", ggml_backend_name(backend), src->name, c);
                             }
