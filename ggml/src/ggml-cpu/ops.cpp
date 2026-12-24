@@ -12460,12 +12460,61 @@ static void ggml_compute_forward_internal_saxpy(
 
 typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
 
+static void ggml_compute_forward_causal_sel_mask(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * top_k  = dst->src[0];
+    const ggml_tensor * kv_pos = dst->src[1];
+    const ggml_tensor * kv_seq = dst->src[2];
+    const ggml_tensor * q_pos  = dst->src[3];
+    const ggml_tensor * q_seq  = dst->src[4];
+
+    GGML_ASSERT(dst->type    == GGML_TYPE_F16 && ggml_is_contiguous(dst));
+    GGML_ASSERT(top_k->type  == GGML_TYPE_I32 && ggml_is_contiguous(top_k));
+    GGML_ASSERT(kv_pos->type == GGML_TYPE_I32 && ggml_is_contiguous(kv_pos));
+    GGML_ASSERT(kv_seq->type == GGML_TYPE_I64 && ggml_is_contiguous(kv_seq));
+    GGML_ASSERT(q_pos->type  == GGML_TYPE_I32 && ggml_is_contiguous(q_pos));
+    GGML_ASSERT(q_seq->type  == GGML_TYPE_I64 && ggml_is_contiguous(q_seq));
+
+    const int64_t n_top   = dst->ne[0];
+    const int64_t n_tok   = dst->ne[3];
+    const int64_t n_kv    = kv_pos->ne[0];
+    const int64_t n_total = n_top * n_tok;
+
+    GGML_ASSERT(top_k->ne[0] == n_top && top_k->ne[1] == n_tok);
+    GGML_ASSERT(kv_seq->ne[0] == n_kv);
+    GGML_ASSERT(q_pos->ne[0] == n_tok && q_seq->ne[0] == n_tok);
+
+    const int32_t  * top_k_d  = (const int32_t  *) top_k->data;
+    const int32_t  * kv_pos_d = (const int32_t  *) kv_pos->data;
+    const uint64_t * kv_seq_d = (const uint64_t *) kv_seq->data;
+    const int32_t  * q_pos_d  = (const int32_t  *) q_pos->data;
+    const uint64_t * q_seq_d  = (const uint64_t *) q_seq->data;
+    ggml_fp16_t    * dst_d    = (      ggml_fp16_t *) dst->data;
+
+    const ggml_fp16_t zero_f16 = GGML_CPU_FP32_TO_FP16(0.0f);
+    const ggml_fp16_t ninf_f16 = GGML_CPU_FP32_TO_FP16(-INFINITY);
+
+    const int64_t i0 = n_total * params->ith / params->nth;
+    const int64_t i1 = n_total * (params->ith + 1) / params->nth;
+
+    for (int64_t idx = i0; idx < i1; ++idx) {
+        const int64_t t    = idx / n_top;
+        const int32_t cell = top_k_d[idx];
+        const bool visible = (cell >= 0 && cell < n_kv) &&
+                             (kv_pos_d[cell] <= q_pos_d[t]) &&
+                             ((kv_seq_d[cell] & q_seq_d[t]) != 0ULL);
+        dst_d[idx] = visible ? zero_f16 : ninf_f16;
+    }
+}
+
 static const struct {
     const char         * id;
     ggml_internal_op_fun fun;
 } ggml_internal_ops[] = {
-    { "ggml_internal_saxpy",      ggml_compute_forward_internal_saxpy },
-    { "ggml_internal_top_k_rows", ggml_compute_forward_top_k_rows     },
+    { "ggml_internal_saxpy",           ggml_compute_forward_internal_saxpy },
+    { "ggml_internal_top_k_rows",      ggml_compute_forward_top_k_rows     },
+    { "ggml_internal_causal_sel_mask", ggml_compute_forward_causal_sel_mask },
 };
 
 static ggml_internal_op_fun ggml_internal_op_find(const char * id) {
@@ -12952,12 +13001,23 @@ void ggml_compute_forward_lightning_indexer(
     const ggml_tensor * q = dst->src[0];
     const ggml_tensor * k = dst->src[1];
     const ggml_tensor * w = dst->src[2]; // weights
-    const ggml_tensor * m = dst->src[3]; // mask
+    const ggml_tensor * m = dst->src[3]; // mask (F16) or kv_pos (I32) for compact causal metadata
+    const bool causal_meta = (m->type == GGML_TYPE_I32);
 
     GGML_ASSERT(dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(   q->type == GGML_TYPE_F32);
     GGML_ASSERT(   w->type == GGML_TYPE_F32);
-    GGML_ASSERT(   m->type == GGML_TYPE_F16);
+    GGML_ASSERT(   m->type == GGML_TYPE_F16 || causal_meta);
+    const ggml_tensor * kv_seq_t = causal_meta ? dst->src[4] : nullptr;
+    const ggml_tensor * q_pos_t  = causal_meta ? dst->src[5] : nullptr;
+    const ggml_tensor * q_seq_t  = causal_meta ? dst->src[6] : nullptr;
+    if (causal_meta) {
+        GGML_ASSERT(kv_seq_t && q_pos_t && q_seq_t);
+        GGML_ASSERT(kv_seq_t->type == GGML_TYPE_I64 && ggml_is_contiguous(kv_seq_t));
+        GGML_ASSERT( q_pos_t->type == GGML_TYPE_I32 && ggml_is_contiguous(q_pos_t));
+        GGML_ASSERT( q_seq_t->type == GGML_TYPE_I64 && ggml_is_contiguous(q_seq_t));
+        GGML_ASSERT(q->ne[3] == 1);
+    }
 
     GGML_TENSOR_LOCALS(int64_t, neq,  q, ne)
     GGML_TENSOR_LOCALS(size_t,  nbq,  q, nb)
@@ -12999,12 +13059,23 @@ void ggml_compute_forward_lightning_indexer(
     const int ir0 = dr*ith;
     const int ir1 = MIN(ir0 + dr, nr);
 
+    const int32_t  * kv_pos_d = causal_meta ? (const int32_t  *) m->data        : nullptr;
+    const uint64_t * kv_seq_d = causal_meta ? (const uint64_t *) kv_seq_t->data : nullptr;
+    const int32_t  * q_pos_d  = causal_meta ? (const int32_t  *) q_pos_t->data  : nullptr;
+    const uint64_t * q_seq_d  = causal_meta ? (const uint64_t *) q_seq_t->data  : nullptr;
+
     for (int s = 0; s < n_stream; ++s) {
         for (int t = 0; t < n_tokens; ++t) {
             const float       *   w_row =       (float *) ((char *)   w->data + t*nbw1 +        s*nbw3);
-            const ggml_fp16_t *   m_row = (ggml_fp16_t *) ((char *)   m->data + t*nbm1 + (s%nem3)*nbm3);
+            const ggml_fp16_t *   m_row = causal_meta ? nullptr : (ggml_fp16_t *) ((char *) m->data + t*nbm1 + (s%nem3)*nbm3);
             float             * dst_row =       (float *) ((char *) dst->data + t*nb1  +        s*nb3 );
+            const int32_t  qp = causal_meta ? q_pos_d[t] : 0;
+            const uint64_t qs = causal_meta ? q_seq_d[t] : 0ULL;
             for (int ik = ir0; ik < ir1; ++ik) {
+                if (causal_meta && ((kv_pos_d[ik] > qp) || ((kv_seq_d[ik] & qs) == 0ULL))) {
+                    dst_row[ik] = -INFINITY;
+                    continue;
+                }
                 char * k_row = (char *) k->data + ik*nbk2 + s*nbk3;
                 if (k_to_float) {
                     k_to_float(k_row, k_row_f32, n_embd);
@@ -13021,7 +13092,7 @@ void ggml_compute_forward_lightning_indexer(
                     score += MAX(qk, 0.0f) * w_row[h];
                 }
                 // apply mask
-                dst_row[ik] = score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
+                dst_row[ik] = causal_meta ? score : (score + GGML_CPU_FP16_TO_FP32(m_row[ik]));
             }
         }
     }

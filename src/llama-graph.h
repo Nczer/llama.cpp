@@ -735,6 +735,30 @@ public:
     const llama_cross * cross = nullptr;
 };
 
+class llm_graph_input_causal_meta : public llm_graph_input_i {
+public:
+    llm_graph_input_causal_meta(
+            const llama_kv_cache_context * mctx,
+            bool is_hybrid,
+            bool only_outputs) :
+        mctx(mctx),
+        is_hybrid(is_hybrid),
+        only_outputs(only_outputs) {}
+    virtual ~llm_graph_input_causal_meta() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+    bool can_reuse(const llm_graph_params & params) override;
+
+    ggml_tensor * kv_pos = nullptr; // I32 [n_kv]
+    ggml_tensor * kv_seq = nullptr; // I64 [n_kv]
+    ggml_tensor * q_pos  = nullptr; // I32 [n_q]
+    ggml_tensor * q_seq  = nullptr; // I64 [n_q]
+
+    const llama_kv_cache_context * mctx = nullptr;
+    bool is_hybrid    = false;
+    bool only_outputs = false;
+};
+
 class llm_graph_input_mem_hybrid : public llm_graph_input_i {
 public:
     llm_graph_input_mem_hybrid(
@@ -1483,6 +1507,16 @@ struct llm_graph_context {
             ggml_tensor * kq_mask, // [n_kv, n_tokens/n_stream, 1, n_stream]
             ggml_tensor * top_k,   // [n_top, n_tokens]
                     int   il) const;
+
+    llm_graph_input_causal_meta * build_inp_causal_meta(
+            const llama_kv_cache_context * mctx_attn,
+            bool is_hybrid,
+            bool only_outputs) const;
+
+    // F16 [n_top, 1, 1, n_q] causal visibility mask for ggml_flash_attn_ext_rows over top_k indices
+    ggml_tensor * build_causal_sel_mask(
+            ggml_tensor * top_k,
+            const llm_graph_input_causal_meta * meta) const;
 
     llm_graph_input_attn_kv_iswa * build_attn_inp_kv_iswa() const;
 

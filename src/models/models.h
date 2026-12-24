@@ -1780,13 +1780,19 @@ struct llama_model_nemochonk : public llama_model_base {
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);
         ggml_tensor * build_trunk(llm_graph_input_mem_hybrid * inp);
-        ggml_tensor * build_mtp(llm_graph_input_mem_hybrid * inp);
-        ggml_tensor * build_mqa(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
+        ggml_tensor * build_mtp(llm_graph_input_mem_hybrid * inp, ggml_tensor * ids, bool & cropped_to_ids);
+        ggml_tensor * build_mqa(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il,
+                bool store_kv = true, ggml_tensor * out_ids = nullptr);
         ggml_tensor * build_moe(ggml_tensor * x, ggml_tensor * routed, int il);
         ggml_tensor * build_moe_overlap(ggml_tensor * routed, int il, const std::function<ggml_tensor *()> & build_shared);
         // the cells picked by the indexer, nullptr while the whole cache fits in top_k
-        ggml_tensor * build_indexer_top_k(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
+        ggml_tensor * build_indexer_top_k(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il,
+                bool store_k = true, ggml_tensor * out_ids = nullptr);
         ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il);
+
+        llm_graph_input_causal_meta * inp_causal = nullptr;
+        bool use_compact_mask  = false;
+        bool use_sparse_fa_rows = false;
     };
 };
 

@@ -428,12 +428,14 @@ llama_context::llama_context(
     // resolved after flash attention, see resolve_fused_ops()
     {
         cparams.fused_kv_rows = false;
+        cparams.kv_rows_by_indexer = (model.arch == LLM_ARCH_NEMOCHONK);
 
         const char * LLAMA_KV_ROWS_DISABLE = getenv("LLAMA_KV_ROWS_DISABLE");
         if (!LLAMA_KV_ROWS_DISABLE) {
             // a unified cache attends to the cells of each sequence only
-            // the k-pool (QSA) selection attends through row lists whenever the cache has a single stream
-            cparams.auto_fkvr = (cparams.kv_unified && model.arch != LLM_ARCH_NEMOCHONK) ||
+            // NemoChonk and k-pool (QSA) attend through indexer-selected row lists
+            cparams.auto_fkvr = cparams.kv_unified ||
+                                (model.arch == LLM_ARCH_NEMOCHONK) ||
                                 (hparams.indexer_kpool > 0 && cparams.n_seq_max == 1);
         } else {
             LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);
@@ -3512,7 +3514,8 @@ static void ubatch_prepare_reserve(
 ggml_cgraph * llama_context::graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
     LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
-    GGML_ASSERT(n_outputs >= 1);
+    // n_outputs == 0 is valid for KV-only catch-up graphs (e.g. MTP)
+    GGML_ASSERT(n_outputs <= n_tokens);
 
     if (n_tokens % n_seqs != 0) {
         n_tokens = ((n_tokens + (n_seqs - 1)) / n_seqs) * n_seqs; // round to next multiple of n_seqs

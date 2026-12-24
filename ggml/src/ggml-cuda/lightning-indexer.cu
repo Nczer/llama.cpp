@@ -19,6 +19,22 @@
 #endif
 
 
+static __device__ __forceinline__ float lightning_indexer_mask_val(
+        const half     * M,
+        const int32_t  * kv_pos,
+        const uint64_t * kv_seq,
+        const int32_t  * q_pos,
+        const uint64_t * q_seq,
+        int i_batch, int i_stream, int i_kv,
+        size_t nbm1, size_t nbm3, int64_t nem3) {
+    if (M != nullptr) {
+        const half * m_base = (const half *) ((const char *) M + i_batch*nbm1 + (i_stream%nem3)*nbm3);
+        return __half2float(m_base[i_kv]);
+    }
+    const bool visible = (kv_pos[i_kv] <= q_pos[i_batch]) && ((kv_seq[i_kv] & q_seq[i_batch]) != 0ULL);
+    return visible ? 0.0f : -INFINITY;
+}
+
 template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K>
 static __global__ void lightning_indexer_kernel_mma(
         const float * Q, const char * K, const float * W, const half * M, float * dst,
@@ -28,7 +44,9 @@ static __global__ void lightning_indexer_kernel_mma(
         size_t nbk1, size_t nbk2, size_t nbk3,
         size_t nbw1, size_t nbw2, size_t nbw3,
         size_t nbm1, size_t nbm2, size_t nbm3,
-        int64_t nem3
+        int64_t nem3,
+        const int32_t * kv_pos, const uint64_t * kv_seq,
+        const int32_t * q_pos,  const uint64_t * q_seq
     ) {
     GGML_UNUSED_VARS(n_stream, n_batch, nb2, nbk1, nbw2, nbm2);
     constexpr int MMA_DIM = 16;
@@ -179,9 +197,9 @@ static __global__ void lightning_indexer_kernel_mma(
     for (int i_kv_local = tid; i_kv_local < K_VECS_PER_BLOCK; i_kv_local += THREADS_PER_BLOCK) {
         const int i_kv = start_kv + i_kv_local;
         if (i_kv < n_kv) {
-            const half  * m_base   = (const half *) ((const char *) M + i_batch*nbm1 + (i_stream%nem3)*nbm3);
-            float       * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
-            dst_base[i_kv] = score_shared[i_kv_local] + __half2float(m_base[i_kv]);
+            float * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
+            dst_base[i_kv] = score_shared[i_kv_local] + lightning_indexer_mask_val(
+                M, kv_pos, kv_seq, q_pos, q_seq, i_batch, i_stream, i_kv, nbm1, nbm3, nem3);
         }
     }
 }
@@ -199,7 +217,9 @@ static __global__ void lightning_indexer_kernel_vec(
         size_t nbk1, size_t nbk2, size_t nbk3,
         size_t nbw1, size_t nbw2, size_t nbw3,
         size_t nbm1, size_t nbm2, size_t nbm3,
-        int64_t nem3
+        int64_t nem3,
+        const int32_t * kv_pos, const uint64_t * kv_seq,
+        const int32_t * q_pos,  const uint64_t * q_seq
     ) {
 
     GGML_UNUSED_VARS(n_stream, n_batch, nb2, nbk1, nbw2, nbm2);
@@ -326,9 +346,9 @@ static __global__ void lightning_indexer_kernel_vec(
     if (tid < K_VECS_PER_BLOCK) {
         int i_kv = start_kv_block + tid;
         if (i_kv < n_kv) {
-            const half * m_base = (const half *) ((const char *) M + i_batch*nbm1 + (i_stream%nem3)*nbm3);
             float * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
-            dst_base[i_kv] = dst_shared[tid] + __half2float(m_base[i_kv]);
+            dst_base[i_kv] = dst_shared[tid] + lightning_indexer_mask_val(
+                M, kv_pos, kv_seq, q_pos, q_seq, i_batch, i_stream, i_kv, nbm1, nbm3, nem3);
         }
     }
 }
@@ -346,7 +366,9 @@ static __global__ void lightning_indexer_kernel_tile(
         size_t nbk1, size_t nbk2, size_t nbk3,
         size_t nbw1, size_t nbw2, size_t nbw3,
         size_t nbm1, size_t nbm2, size_t nbm3,
-        int64_t nem3
+        int64_t nem3,
+        const int32_t * kv_pos, const uint64_t * kv_seq,
+        const int32_t * q_pos,  const uint64_t * q_seq
     ) {
 
     GGML_UNUSED_VARS(n_stream, nb2, nbk1, nbw2, nbm2);
@@ -480,14 +502,21 @@ static __global__ void lightning_indexer_kernel_tile(
         return;
     }
 
-    const half * m_base = (const half *) ((const char *) M + i_batch*nbm1 + (i_stream%nem3)*nbm3);
+    const half * m_base = M != nullptr ? (const half *) ((const char *) M + i_batch*nbm1 + (i_stream%nem3)*nbm3) : nullptr;
+    const int32_t  qp   = M == nullptr ? q_pos[i_batch] : 0;
+    const uint64_t qs   = M == nullptr ? q_seq[i_batch] : 0ULL;
     float * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
 
 #pragma unroll
     for (int j = 0; j < KEYS_PER_THREAD; ++j) {
         const int i_kv = start_kv + kl + j*KEY_LANES;
         if (i_kv < n_kv) {
-            dst_base[i_kv] = score[j] + __half2float(m_base[i_kv]);
+            if (m_base != nullptr) {
+                dst_base[i_kv] = score[j] + __half2float(m_base[i_kv]);
+            } else {
+                const bool visible = (kv_pos[i_kv] <= qp) && ((kv_seq[i_kv] & qs) != 0ULL);
+                dst_base[i_kv] = visible ? score[j] : -INFINITY;
+            }
         }
     }
 }
@@ -503,7 +532,8 @@ static __global__ void lightning_indexer_kernel_tile(
             nbk1, nbk2, nbk3,                                                               \
             nbw1, nbw2, nbw3,                                                               \
             nbm1, nbm2, nbm3,                                                               \
-            nem3                                                                            \
+            nem3,                                                                           \
+            kv_pos_d, kv_seq_d, q_pos_d, q_seq_d                                            \
         );                                                                                  \
     } else
 
@@ -511,12 +541,20 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const ggml_tensor * q = dst->src[0];
     const ggml_tensor * k = dst->src[1];
     const ggml_tensor * w = dst->src[2]; // weights
-    const ggml_tensor * m = dst->src[3]; // mask
+    const ggml_tensor * m = dst->src[3]; // mask (F16) or kv_pos (I32) for compact causal metadata
+    const bool causal_meta = (m->type == GGML_TYPE_I32);
 
     GGML_ASSERT(dst->type == GGML_TYPE_F32);
     GGML_ASSERT(  q->type == GGML_TYPE_F32);
     GGML_ASSERT(  w->type == GGML_TYPE_F32);
-    GGML_ASSERT(  m->type == GGML_TYPE_F16);
+    GGML_ASSERT(  m->type == GGML_TYPE_F16 || causal_meta);
+    if (causal_meta) {
+        GGML_ASSERT(dst->src[4] && dst->src[5] && dst->src[6]);
+        GGML_ASSERT(dst->src[4]->type == GGML_TYPE_I64 && ggml_is_contiguous(dst->src[4]));
+        GGML_ASSERT(dst->src[5]->type == GGML_TYPE_I32 && ggml_is_contiguous(dst->src[5]));
+        GGML_ASSERT(dst->src[6]->type == GGML_TYPE_I64 && ggml_is_contiguous(dst->src[6]));
+        GGML_ASSERT(q->ne[3] == 1);
+    }
 
     GGML_TENSOR_LOCALS(int64_t, neq,  q, ne)
     GGML_TENSOR_LOCALS(size_t,  nbq,  q, nb)
@@ -550,8 +588,12 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const float *   q_d = (const float *)   q->data;
     const char  *   k_d = (const char  *)   k->data;
     const float *   w_d = (const float *)   w->data;
-    const half  *   m_d = (const half  *)   m->data;
-    float       * dst_d = (      float *) dst->data;
+    const half     *      m_d = causal_meta ? nullptr : (const half *) m->data;
+    const int32_t  * kv_pos_d = causal_meta ? (const int32_t  *) dst->src[3]->data : nullptr;
+    const uint64_t * kv_seq_d = causal_meta ? (const uint64_t *) dst->src[4]->data : nullptr;
+    const int32_t  *  q_pos_d = causal_meta ? (const int32_t  *) dst->src[5]->data : nullptr;
+    const uint64_t *  q_seq_d = causal_meta ? (const uint64_t *) dst->src[6]->data : nullptr;
+    float          *    dst_d = (float *) dst->data;
 
     const int device = ggml_cuda_get_device();
     const int cc     = ggml_cuda_info().devices[device].cc;
@@ -739,6 +781,18 @@ bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst) 
     }
 
     if (neq1 != 64 && neq1 != 32 && neq1 != 16 && neq1 != 4) {
+        return false;
+    }
+
+    if (m->type == GGML_TYPE_I32) {
+        if (dst->src[4] == nullptr || dst->src[5] == nullptr || dst->src[6] == nullptr ||
+                dst->src[4]->type != GGML_TYPE_I64 || !ggml_is_contiguous(dst->src[4]) ||
+                dst->src[5]->type != GGML_TYPE_I32 || !ggml_is_contiguous(dst->src[5]) ||
+                dst->src[6]->type != GGML_TYPE_I64 || !ggml_is_contiguous(dst->src[6]) ||
+                q->ne[3] != 1) {
+            return false;
+        }
+    } else if (m->type != GGML_TYPE_F16) {
         return false;
     }
 

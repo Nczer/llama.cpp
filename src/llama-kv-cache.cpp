@@ -2127,6 +2127,68 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
     }
 }
 
+void llama_kv_cache::set_input_causal_meta(
+        ggml_tensor * kv_pos,
+        ggml_tensor * kv_seq,
+        ggml_tensor * q_pos,
+        ggml_tensor * q_seq,
+        const llama_ubatch * ubatch,
+        bool only_outputs) const {
+    if (!kv_pos || !kv_pos->buffer || !kv_seq || !kv_seq->buffer ||
+            !q_pos || !q_pos->buffer || !q_seq || !q_seq->buffer) {
+        return;
+    }
+
+    GGML_ASSERT(n_stream == 1);
+    GGML_ASSERT(ggml_backend_buffer_is_host(kv_pos->buffer));
+    GGML_ASSERT(ggml_backend_buffer_is_host(kv_seq->buffer));
+    GGML_ASSERT(ggml_backend_buffer_is_host(q_pos->buffer));
+    GGML_ASSERT(ggml_backend_buffer_is_host(q_seq->buffer));
+
+    const auto & cells = v_cells[0];
+    const int64_t n_kv = kv_pos->ne[0];
+    GGML_ASSERT(kv_seq->ne[0] == n_kv);
+
+    int32_t * kv_pos_d = (int32_t *) kv_pos->data;
+    int64_t * kv_seq_d = (int64_t *) kv_seq->data;
+
+    static const std::bitset<LLAMA_MAX_SEQ> mask64 = []() {
+        std::bitset<LLAMA_MAX_SEQ> b;
+        for (int i = 0; i < 64 && i < LLAMA_MAX_SEQ; ++i) {
+            b.set(i);
+        }
+        return b;
+    }();
+
+    const uint32_t n_cells = cells.size();
+    for (int64_t ik = 0; ik < n_kv; ++ik) {
+        if ((uint32_t) ik < n_cells && !cells.is_empty((uint32_t) ik)) {
+            kv_pos_d[ik] = cells.pos_get((uint32_t) ik);
+            kv_seq_d[ik] = (int64_t) (cells.seq_get_all((uint32_t) ik) & mask64).to_ullong();
+        } else {
+            kv_pos_d[ik] = INT32_MAX;
+            kv_seq_d[ik] = 0;
+        }
+    }
+
+    int32_t * q_pos_d = (int32_t *) q_pos->data;
+    int64_t * q_seq_d = (int64_t *) q_seq->data;
+
+    int64_t out_i = 0;
+    for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+        if (only_outputs && !ubatch->output[i]) {
+            continue;
+        }
+        const llama_seq_id sid = ubatch->seq_id[i][0];
+        GGML_ASSERT(sid >= 0 && sid < 64);
+        q_pos_d[out_i] = ubatch->pos[i];
+        q_seq_d[out_i] = (int64_t) (1ULL << sid);
+        ++out_i;
+    }
+    GGML_ASSERT(out_i == q_pos->ne[0]);
+    GGML_ASSERT(out_i == q_seq->ne[0]);
+}
+
 void llama_kv_cache::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const {
     const int64_t n_tokens = ubatch->n_tokens;
 
@@ -3350,6 +3412,10 @@ uint32_t llama_kv_cache_context::get_n_kv() const {
     return n_kv;
 }
 
+uint32_t llama_kv_cache_context::get_n_stream() const {
+    return kv->get_n_stream();
+}
+
 uint32_t llama_kv_cache_context::get_n_kv_rows() const {
     return n_kv_rows;
 }
@@ -3416,6 +3482,16 @@ void llama_kv_cache_context::set_input_v_idxs(ggml_tensor * dst, const llama_uba
 
 void llama_kv_cache_context::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
     kv->set_input_attn_mask(attn_mask, ubatch, causal_attn);
+}
+
+void llama_kv_cache_context::set_input_causal_meta(
+        ggml_tensor * kv_pos,
+        ggml_tensor * kv_seq,
+        ggml_tensor * q_pos,
+        ggml_tensor * q_seq,
+        const llama_ubatch * ubatch,
+        bool only_outputs) const {
+    kv->set_input_causal_meta(kv_pos, kv_seq, q_pos, q_seq, ubatch, only_outputs);
 }
 
 void llama_kv_cache_context::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const {

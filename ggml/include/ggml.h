@@ -2550,6 +2550,16 @@ extern "C" {
             struct ggml_tensor  * weights,
             struct ggml_tensor  * mask);
 
+    GGML_API struct ggml_tensor * ggml_lightning_indexer_causal(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * weights,
+            struct ggml_tensor  * kv_pos,
+            struct ggml_tensor  * kv_seq,
+            struct ggml_tensor  * q_pos,
+            struct ggml_tensor  * q_seq);
+
     // DeepSeek V4 hyper-connections (ref. https://arxiv.org/pdf/2512.24880)
     // In short these operations are replacements for the original residual connection (x = transformer(x) + x)
     // using a richer representation through streams.

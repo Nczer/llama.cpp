@@ -1,5 +1,6 @@
 #include "common-context.cuh"
 #include "common-launch.cuh"
+#include "common-math.cuh"
 #include "internal-ops.cuh"
 #include "top-k-mask.cuh"
 
@@ -1311,6 +1312,67 @@ void ggml_cuda_internal_async_reorder(ggml_cgraph * cgraph) {
 #endif
 }
 
+static __global__ void causal_sel_mask_kernel(
+        const int32_t  * __restrict__ top_k,
+        const int32_t  * __restrict__ kv_pos,
+        const uint64_t * __restrict__ kv_seq,
+        const int32_t  * __restrict__ q_pos,
+        const uint64_t * __restrict__ q_seq,
+              half     * __restrict__ dst,
+        int64_t n_top, int64_t n_kv, int64_t n_total) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_total) {
+        return;
+    }
+    const int64_t t    = idx / n_top;
+    const int32_t cell = top_k[idx];
+    const bool visible = (cell >= 0 && cell < n_kv) &&
+                         (kv_pos[cell] <= q_pos[t]) &&
+                         ((kv_seq[cell] & q_seq[t]) != 0ULL);
+    dst[idx] = __float2half(visible ? 0.0f : -INFINITY);
+}
+
+static bool ggml_cuda_internal_causal_sel_mask_supported(const ggml_tensor * op) {
+    return op->type == GGML_TYPE_F16 && ggml_is_contiguous(op) &&
+        op->src[0] != nullptr && op->src[0]->type == GGML_TYPE_I32 && ggml_is_contiguous(op->src[0]) &&
+        op->src[1] != nullptr && op->src[1]->type == GGML_TYPE_I32 && ggml_is_contiguous(op->src[1]) &&
+        op->src[2] != nullptr && op->src[2]->type == GGML_TYPE_I64 && ggml_is_contiguous(op->src[2]) &&
+        op->src[3] != nullptr && op->src[3]->type == GGML_TYPE_I32 && ggml_is_contiguous(op->src[3]) &&
+        op->src[4] != nullptr && op->src[4]->type == GGML_TYPE_I64 && ggml_is_contiguous(op->src[4]);
+}
+
+static void ggml_cuda_internal_causal_sel_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * top_k  = dst->src[0];
+    const ggml_tensor * kv_pos = dst->src[1];
+    const ggml_tensor * kv_seq = dst->src[2];
+    const ggml_tensor * q_pos  = dst->src[3];
+    const ggml_tensor * q_seq  = dst->src[4];
+
+    const int64_t n_top   = dst->ne[0];
+    const int64_t n_tok   = dst->ne[3];
+    const int64_t n_kv    = kv_pos->ne[0];
+    const int64_t n_total = n_top * n_tok;
+
+    GGML_ASSERT(dst->type == GGML_TYPE_F16 && ggml_is_contiguous(dst));
+    GGML_ASSERT(top_k->ne[0] == n_top && top_k->ne[1] == n_tok);
+    GGML_ASSERT(kv_seq->ne[0] == n_kv);
+    GGML_ASSERT(q_pos->ne[0] == n_tok && q_seq->ne[0] == n_tok);
+
+    if (n_total == 0) {
+        return;
+    }
+    constexpr int block_size = 256;
+    const int64_t num_blocks = (n_total + block_size - 1) / block_size;
+    causal_sel_mask_kernel<<<(unsigned int) num_blocks, block_size, 0, ctx.stream()>>>(
+        (const int32_t  *) top_k->data,
+        (const int32_t  *) kv_pos->data,
+        (const uint64_t *) kv_seq->data,
+        (const int32_t  *) q_pos->data,
+        (const uint64_t *) q_seq->data,
+        (      half     *) dst->data,
+        n_top, n_kv, n_total);
+}
+
 // see ggml_compute_forward_top_k_rows: top_k, score, blocks, extra -> cell lists (I32) or their masks (F16, F32)
 static bool ggml_cuda_internal_top_k_rows_supported(const ggml_tensor * op) {
     return op->src[0] != nullptr && op->src[0]->type == GGML_TYPE_I32 &&
@@ -1325,7 +1387,8 @@ struct ggml_cuda_internal_op {
 
 static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_saxpy",        ggml_cuda_internal_saxpy_supported,        ggml_cuda_internal_saxpy        },
-    { "ggml_internal_top_k_rows",   ggml_cuda_internal_top_k_rows_supported,   ggml_cuda_op_top_k_rows         },
+    { "ggml_internal_top_k_rows",      ggml_cuda_internal_top_k_rows_supported,      ggml_cuda_op_top_k_rows         },
+    { "ggml_internal_causal_sel_mask", ggml_cuda_internal_causal_sel_mask_supported, ggml_cuda_internal_causal_sel_mask },
 #ifdef GGML_CUDA_INTERNAL_CACHE_OPS
     { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
     { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book   },

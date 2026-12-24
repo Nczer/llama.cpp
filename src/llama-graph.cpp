@@ -74,7 +74,7 @@ static bool can_reuse_attn_mask(
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
         const llama_cparams & cparams) {
-    const uint32_t n_kv_rows = cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
+    const uint32_t n_kv_rows = cparams.fused_kv_rows && cparams.kv_unified && !cparams.kv_rows_by_indexer ? mctx->get_n_kv_rows() : 0;
     const uint32_t n_slices  = llama_kv_cache::get_n_kv_slices(ubatch);
     const auto     n_tokens  = ubatch.n_tokens;
 
@@ -111,7 +111,7 @@ static llm_attn_mask build_attn_inp_attn_mask(
 
     attn_mask.n_kv = mctx->get_n_kv();
 
-    const uint32_t n_kv_rows = cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
+    const uint32_t n_kv_rows = cparams.fused_kv_rows && cparams.kv_unified && !cparams.kv_rows_by_indexer ? mctx->get_n_kv_rows() : 0;
 
     if (n_kv_rows == 0) {
         attn_mask.rows = nullptr;
@@ -1311,6 +1311,25 @@ void llm_graph_input_attn_cross::set_input(const llama_ubatch * ubatch) {
     } else {
         fill_mask((float *) cross_attn_mask.raw->data);
     }
+}
+
+void llm_graph_input_causal_meta::set_input(const llama_ubatch * ubatch) {
+    mctx->set_input_causal_meta(kv_pos, kv_seq, q_pos, q_seq, ubatch, only_outputs);
+}
+
+bool llm_graph_input_causal_meta::can_reuse(const llm_graph_params & params) {
+    const llama_kv_cache_context * mctx_new = is_hybrid
+        ? static_cast<const llama_memory_hybrid_context *>(params.mctx)->get_attn()
+        : static_cast<const llama_kv_cache_context *>(params.mctx);
+    this->mctx = mctx_new;
+
+    const int64_t n_q = only_outputs ? params.n_outputs : params.ubatch.n_tokens;
+    bool res = true;
+    res &= params.ubatch.attn_scope == nullptr;
+    res &= mctx_new->get_n_stream() == 1;
+    res &= kv_pos->ne[0] == (int64_t) mctx_new->get_n_kv();
+    res &= q_pos->ne[0] == n_q;
+    return res;
 }
 
 void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
@@ -3798,7 +3817,8 @@ ggml_tensor * llm_graph_context::build_attn(
 
     auto * kq_mask = mask ? mask : inp->self_attn_mask.raw;
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla,
+            (top_k && !kv_rows) ? top_k->ne[0] : 0, kq_scale, il,
             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
     cb(cur, "kqv_out", il);
 
@@ -3904,6 +3924,46 @@ ggml_tensor * llm_graph_context::build_fused_top_k_mask(
     res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, cur, il});
 
     return cur;
+}
+
+llm_graph_input_causal_meta * llm_graph_context::build_inp_causal_meta(
+        const llama_kv_cache_context * mctx_attn,
+        bool is_hybrid,
+        bool only_outputs) const {
+    const int64_t n_kv = mctx_attn->get_n_kv();
+    const int64_t n_q  = only_outputs ? n_outputs : n_tokens;
+
+    auto inp = std::make_unique<llm_graph_input_causal_meta>(mctx_attn, is_hybrid, only_outputs);
+    inp->kv_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_kv);
+    inp->kv_seq = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_kv);
+    inp->q_pos  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_q);
+    inp->q_seq  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_q);
+
+    ggml_set_input(inp->kv_pos);
+    ggml_set_input(inp->kv_seq);
+    ggml_set_input(inp->q_pos);
+    ggml_set_input(inp->q_seq);
+
+    cb(inp->kv_pos, "inp_kv_pos", -1);
+    cb(inp->kv_seq, "inp_kv_seq", -1);
+    cb(inp->q_pos,  "inp_q_pos",  -1);
+    cb(inp->q_seq,  "inp_q_seq",  -1);
+
+    return (llm_graph_input_causal_meta *) res->add_input(std::move(inp));
+}
+
+ggml_tensor * llm_graph_context::build_causal_sel_mask(
+        ggml_tensor * top_k,
+        const llm_graph_input_causal_meta * meta) const {
+    GGML_ASSERT(meta != nullptr);
+    ggml_tensor * tk = ggml_is_contiguous(top_k) ? top_k : ggml_cont(ctx0, top_k);
+    const int64_t n_top = tk->ne[0];
+    const int64_t n_q   = tk->ne[1];
+    GGML_ASSERT(meta->q_pos->ne[0] == n_q && meta->q_seq->ne[0] == n_q);
+
+    ggml_tensor * args[] = { tk, meta->kv_pos, meta->kv_seq, meta->q_pos, meta->q_seq };
+    return ggml_custom_4d(ctx0, GGML_TYPE_F16, n_top, 1, 1, n_q, args, 5,
+            nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_causal_sel_mask"));
 }
 
 ggml_tensor * llm_graph_context::build_top_k_mask(

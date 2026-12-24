@@ -6716,6 +6716,50 @@ struct ggml_tensor * ggml_lightning_indexer(
     return result;
 }
 
+struct ggml_tensor * ggml_lightning_indexer_causal(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * weights,
+        struct ggml_tensor  * kv_pos,
+        struct ggml_tensor  * kv_seq,
+        struct ggml_tensor  * q_pos,
+        struct ggml_tensor  * q_seq) {
+
+    GGML_ASSERT(      q->type == GGML_TYPE_F32);
+    GGML_ASSERT(weights->type == GGML_TYPE_F32);
+    GGML_ASSERT( kv_pos->type == GGML_TYPE_I32);
+    GGML_ASSERT( kv_seq->type == GGML_TYPE_I64);
+    GGML_ASSERT(  q_pos->type == GGML_TYPE_I32);
+    GGML_ASSERT(  q_seq->type == GGML_TYPE_I64);
+    GGML_ASSERT(     q->ne[0] == k->ne[0]);
+    GGML_ASSERT(     q->ne[1] == weights->ne[0]);
+    GGML_ASSERT(     k->ne[1] == 1);
+    GGML_ASSERT(     q->ne[2] == weights->ne[1]);
+    GGML_ASSERT(weights->ne[2] == 1);
+    GGML_ASSERT(     q->ne[3] == 1);
+    GGML_ASSERT(     k->ne[3] == 1);
+    GGML_ASSERT(weights->ne[3] == 1);
+    GGML_ASSERT( kv_pos->ne[0] == k->ne[2]);
+    GGML_ASSERT( kv_seq->ne[0] == k->ne[2]);
+    GGML_ASSERT(  q_pos->ne[0] == q->ne[2]);
+    GGML_ASSERT(  q_seq->ne[0] == q->ne[2]);
+
+    int64_t ne[4] = { k->ne[2], q->ne[2], 1, q->ne[3] };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+
+    result->op     = GGML_OP_LIGHTNING_INDEXER;
+    result->src[0] = q;
+    result->src[1] = k;
+    result->src[2] = weights;
+    result->src[3] = kv_pos;
+    result->src[4] = kv_seq;
+    result->src[5] = q_pos;
+    result->src[6] = q_seq;
+
+    return result;
+}
+
 // ggml_dsv4_hc_comb
 
 struct ggml_tensor * ggml_dsv4_hc_comb(
