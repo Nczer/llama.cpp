@@ -127,7 +127,7 @@ void server_queue::wait_until_no_sleep() {
 
 bool server_queue::try_wait_until_no_sleep() {
     std::unique_lock<std::mutex> lock(mutex_tasks);
-    if (sleeping && manual_sleep) {
+    if (!running || (sleeping && manual_sleep)) {
         return false;
     }
     if (sleeping) {
@@ -140,6 +140,9 @@ bool server_queue::try_wait_until_no_sleep() {
         condition_tasks.wait(lock, [&]{
             return !sleeping || !running;
         });
+        if (!running) {
+            return false;
+        }
     }
     n_inflight++;
     return true;

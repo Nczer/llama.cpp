@@ -485,7 +485,7 @@ struct llama_moe_mxfp4_pool::impl {
             const int32_t t = k / s.n_used;
             int32_t gi = -1;
             for (int32_t i = 0; i < (int32_t) groups.size(); ++i) {
-                if (groups[i].expert_id == e) {
+                if (groups[i].expert_id == e && groups[i].nt < kMaxTokens) {
                     gi = i;
                     break;
                 }

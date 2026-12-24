@@ -2935,7 +2935,7 @@ private:
             if (!cur.load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
                 !cur.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
                 SLT_WRN(slot, "failed to restore shared checkpoint from slot %d, falling back\n", best_other->id);
-                slot.mem.seq_rm(slot.id, -1, -1);
+                slot.prompt_clear();
                 return false;
             }
             common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
@@ -4519,6 +4519,19 @@ private:
                 } break;
             case SERVER_TASK_TYPE_MMPROJ_ENSURE:
                 {
+                    if (mctx == nullptr) {
+                        bool any_busy = false;
+                        for (const auto & slot : slots) {
+                            if (slot.is_processing()) {
+                                any_busy = true;
+                                break;
+                            }
+                        }
+                        if (any_busy) {
+                            queue_tasks.defer(std::move(task));
+                            break;
+                        }
+                    }
                     auto res = std::make_unique<server_task_result_mmproj_ensure>();
                     res->id     = task.id;
                     res->loaded = ensure_mmproj_loaded();

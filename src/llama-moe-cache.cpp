@@ -33,6 +33,7 @@
 #include <vector>
 
 #if defined(__linux__)
+#include <fcntl.h>
 #include <unistd.h>
 #elif defined(__APPLE__)
 #include <fcntl.h>
@@ -1258,7 +1259,12 @@ struct moe_cache_pins {
         std::lock_guard<std::mutex> lock(tab.mutex);
 
         // reuse ranges already pinned by another context, collect unpinned weights in the file mappings
-        std::map<void *, size_t> ranges;
+        struct pin_range {
+            size_t size;
+            size_t map_idx;
+            size_t file_off;
+        };
+        std::map<void *, pin_range> ranges;
         size_t n_bytes = 0;
         for (const ggml_tensor * t : weights) {
             if (!t->data || ptrs.count(t->data)) {
@@ -1285,10 +1291,11 @@ struct moe_cache_pins {
                 continue;
             }
             const uintptr_t ptr = (uintptr_t) t->data;
-            for (const auto & m : mappings) {
+            for (size_t mi = 0; mi < mappings.size(); ++mi) {
+                const auto & m = mappings[mi];
                 const uintptr_t base = (uintptr_t) m.addr;
                 if (ptr >= base && ptr + size <= base + m.size) {
-                    if (ranges.emplace(t->data, size).second) {
+                    if (ranges.emplace(t->data, pin_range{ size, mi, (size_t) (ptr - base) }).second) {
                         n_bytes += size;
                     }
                     break;
@@ -1322,13 +1329,38 @@ struct moe_cache_pins {
         const size_t rem_free = ram_free > margin ? ram_free - margin : 0;
         const size_t rem      = std::min(budget > tab.total_bytes ? budget - tab.total_bytes : 0, rem_free);
 
+#ifdef __linux__
+        std::vector<int> map_fds(mappings.size(), -1);
+        auto close_fds = [&]() {
+            for (int fd : map_fds) {
+                if (fd >= 0) {
+                    close(fd);
+                }
+            }
+        };
+#endif
+
         // each weight is pinned exactly, because a copy that starts in a pinned range must end in it
         // a copy that starts outside, e.g. of the scales stored next to a weight, stays a pageable copy
         size_t n_pinned = 0;
-        for (const auto & [ptr, size] : ranges) {
+        for (const auto & [ptr, r] : ranges) {
+            const size_t size = r.size;
             if (size > rem - n_pinned || !pin_fn(ptr, size)) {
                 break;
             }
+#ifdef __linux__
+            // Ashlar 1-DMA blobs are mapped PROT_READ | PROT_WRITE | MAP_PRIVATE so NVIDIA Linux
+            // cudaHostRegister succeeds, which CoW-copies each page into pinned anonymous RAM and
+            // leaves a duplicate clean copy in the OS page cache. Drop the clean page-cache pages
+            // per layer right after pinning so RAM stays ~1x instead of peaking at ~2x.
+            // For MAP_SHARED mappings, POSIX_FADV_DONTNEED safely skips mapped/pinned pages.
+            if (map_fds[r.map_idx] < 0 && !mappings[r.map_idx].path.empty()) {
+                map_fds[r.map_idx] = open(mappings[r.map_idx].path.c_str(), O_RDONLY);
+            }
+            if (map_fds[r.map_idx] >= 0) {
+                (void) posix_fadvise(map_fds[r.map_idx], (off_t) r.file_off, (off_t) size, POSIX_FADV_DONTNEED);
+            }
+#endif
             if (n_pinned == 0 && ranges.size() > 1) {
                 LLAMA_LOG_INFO("%s: pinning %.2f MiB of mmap'd weights in place...\n", __func__, std::min(n_bytes, rem)/1024.0/1024.0);
             }
@@ -1339,6 +1371,9 @@ struct moe_cache_pins {
             pinned_ranges.emplace_back((uintptr_t) ptr, (uintptr_t) ptr + size);
             n_pinned += size;
         }
+#ifdef __linux__
+        close_fds();
+#endif
         tab.total_bytes += n_pinned;
         pinned_bytes    += n_pinned;
 

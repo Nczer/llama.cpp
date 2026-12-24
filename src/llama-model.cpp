@@ -37,6 +37,12 @@
 #include <string>
 #include <vector>
 
+#ifdef __linux__
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params & params) {
     switch (arch) {
         case LLM_ARCH_CLIP:
@@ -2296,6 +2302,68 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+#ifdef __linux__
+    // GPU-offloaded weights only keep their mmap VA range alive for --mmproj-offload swap
+    // (evictable_chunks). Drop their PTEs and clean page-cache pages after upload so they
+    // don't stay resident in VmRSS / page cache; any future vram_restore() faults them back on demand.
+    if (ml.use_mmap && !use_mlock && !pimpl->mappings.empty()) {
+        const size_t page_size = (size_t) sysconf(_SC_PAGESIZE);
+        std::vector<std::vector<std::pair<size_t, size_t>>> file_ranges(pimpl->mappings.size());
+        for (const auto & [ctx, bufs] : ctx_bufs) {
+            if (bufs.empty() || bufs[0] == nullptr || ggml_backend_buffer_is_host(bufs[0])) {
+                continue;
+            }
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+                if (t->view_src != nullptr) {
+                    continue;
+                }
+                const auto * w = ml.get_weight(ggml_get_name(t));
+                if (!w || w->ashlar_blob_bytes > 0 || w->idx >= pimpl->mappings.size()) {
+                    continue;
+                }
+                const size_t beg = (w->offs + page_size - 1) & ~(page_size - 1);
+                const size_t end = (w->offs + ggml_nbytes(t)) & ~(page_size - 1);
+                if (end > beg) {
+                    file_ranges[w->idx].emplace_back(beg, end);
+                }
+            }
+        }
+        for (size_t idx = 0; idx < file_ranges.size(); ++idx) {
+            auto & rs = file_ranges[idx];
+            if (rs.empty()) {
+                continue;
+            }
+            std::sort(rs.begin(), rs.end());
+            std::vector<std::pair<size_t, size_t>> merged;
+            for (const auto & r : rs) {
+                if (!merged.empty() && r.first <= merged.back().second) {
+                    merged.back().second = std::max(merged.back().second, r.second);
+                } else {
+                    merged.push_back(r);
+                }
+            }
+            const auto & mmap_used = idx < ml.mmaps_used.size() ? ml.mmaps_used[idx] : std::pair<size_t, size_t>{ 0, 0 };
+            uint8_t * base = (uint8_t *) pimpl->mappings[idx]->addr();
+            const int fd = idx < pimpl->mapping_paths.size() ? open(pimpl->mapping_paths[idx].c_str(), O_RDONLY) : -1;
+            for (const auto & [beg, end] : merged) {
+                if (base && mmap_used.second > mmap_used.first) {
+                    const size_t mbeg = std::max(beg, mmap_used.first & ~(page_size - 1));
+                    const size_t mend = std::min(end, (mmap_used.second + page_size - 1) & ~(page_size - 1));
+                    if (mend > mbeg) {
+                        (void) madvise(base + mbeg, mend - mbeg, MADV_DONTNEED);
+                    }
+                }
+                if (fd >= 0) {
+                    (void) posix_fadvise(fd, (off_t) beg, (off_t) (end - beg), POSIX_FADV_DONTNEED);
+                }
+            }
+            if (fd >= 0) {
+                close(fd);
+            }
+        }
+    }
+#endif
+
     if (per_layer_tok_embd_s) {
         ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
     }
@@ -2854,6 +2922,33 @@ bool llama_model::vram_restore() {
                 const uint8_t * src = (const uint8_t *) pimpl->mappings[s.file_idx]->addr() + s.file_offs;
                 ggml_backend_tensor_set(s.tensor, src, 0, s.n_bytes);
             }
+#ifdef __linux__
+            // Drop the faulted-in mmap PTEs and clean page-cache pages after restoring to VRAM
+            const size_t page_size = (size_t) sysconf(_SC_PAGESIZE);
+            std::vector<int> fds(pimpl->mappings.size(), -1);
+            for (const auto & s : chunk.srcs) {
+                const size_t beg = (s.file_offs + page_size - 1) & ~(page_size - 1);
+                const size_t end = (s.file_offs + s.n_bytes) & ~(page_size - 1);
+                if (end <= beg) {
+                    continue;
+                }
+                uint8_t * base = (uint8_t *) pimpl->mappings[s.file_idx]->addr();
+                if (base) {
+                    (void) madvise(base + beg, end - beg, MADV_DONTNEED);
+                }
+                if (fds[s.file_idx] < 0 && s.file_idx < pimpl->mapping_paths.size()) {
+                    fds[s.file_idx] = open(pimpl->mapping_paths[s.file_idx].c_str(), O_RDONLY);
+                }
+                if (fds[s.file_idx] >= 0) {
+                    (void) posix_fadvise(fds[s.file_idx], (off_t) beg, (off_t) (end - beg), POSIX_FADV_DONTNEED);
+                }
+            }
+            for (int fd : fds) {
+                if (fd >= 0) {
+                    close(fd);
+                }
+            }
+#endif
         } else {
             size_t off = 0;
             for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
