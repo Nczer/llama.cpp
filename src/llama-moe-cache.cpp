@@ -3060,14 +3060,14 @@ struct llama_moe_cache::impl {
             return 0;
         }
         const binding & b = *pb;
-        const group & g = groups[layers[b.il].ig];
+        group & g = groups[layers[b.il].ig];
         // the large ubatches overwrite the borrowed banks
         if (is_borrowed(layers[b.il].ig)) {
             return 0;
         }
-        // a graph that looks up this group on the device: the host does not know the cache
+        // sync the device slot map back to host once after decode so large-ubatch prefill gets VRAM cache hits
         if (g.dev.dev_newer) {
-            return 0;
+            download(g);
         }
 
         // large batches only read the cache, so the experts used in generation stay in it
@@ -3077,7 +3077,7 @@ struct llama_moe_cache::impl {
             return 0;
         }
         int64_t n = 1;
-        while (!g.is_blob && e + n <= last && slots[e + n] < g.n_slots && slots[e + n] == slots[e] + n) {
+        while (e + n <= last && slots[e + n] < g.n_slots && slots[e + n] == slots[e] + n) {
             n++;
         }
 
@@ -4526,7 +4526,8 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
 }
 
 ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
-        ggml_tensor * cur, ggml_tensor * selected_experts, llama_moe_cache_build_experts_t build, void * user_data) const {
+        ggml_tensor * cur, ggml_tensor * selected_experts, llama_moe_cache_build_experts_t build, void * user_data,
+        void (*between)(void *), void * between_data) const {
     GGML_ASSERT(lookup.slots != nullptr);
 
     // the misses that a lookup within the graph leaves to the host: the call comes before the experts of the device,
@@ -4549,19 +4550,31 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const 
     }
 
     ggml_tensor * experts = build(cur, selected_experts, lookup.slots, true, user_data);
+    // Optional independent work (e.g. parallel-residual mixer + shared expert) runs here so it overlaps
+    // with in-flight cache_fill (PCIe H2D DMA) and host_call (CPU serve()) before joining either.
+    auto run_between = [&]() {
+        if (between != nullptr) {
+            ggml_build_forward_expand(g.gf, experts);
+            between(between_data);
+            between = nullptr;
+        }
+    };
     if (lookup.slots_miss != nullptr) {
         // the cached experts first, so that they are computed while the missing ones are copied, each pass gives zero for the other experts
         ggml_build_forward_expand(g.gf, experts);
+        run_between();
         experts = ggml_add(g.ctx0, experts, build(cur, selected_experts, lookup.slots_miss, true, user_data));
         g.cb(experts, "ffn_moe_down_merged", lookup.il);
     }
     if (ticket != nullptr) {
+        run_between();
         experts = pimpl->build_host_add(g.ctx0, experts, ticket, lookup.host_ids, sel, input);
         ggml_backend_sched_set_tensor_backend(g.sched, experts, pimpl->backend(lookup.il));
         g.cb(experts, "ffn_moe_down_merged", lookup.il);
     } else if (lookup.host_ids != nullptr) {
         // the experts of the host read a tensor that is not in host memory: they are computed in the graph, as with a slot map
         ggml_build_forward_expand(g.gf, experts);
+        run_between();
         experts = ggml_add(g.ctx0, experts, build(cur, selected_experts, lookup.host_ids, false, user_data));
         g.cb(experts, "ffn_moe_down_merged", lookup.il);
     }
@@ -4569,9 +4582,11 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const 
         // the cached experts and the misses computed from the host experts, each reads the others as zero
         // the cached experts come first in the graph, so that they are computed while the misses are
         ggml_build_forward_expand(g.gf, experts);
+        run_between();
         experts = ggml_add(g.ctx0, experts, build(cur, selected_experts, lookup.cpu_ids, false, user_data));
         g.cb(experts, "ffn_moe_down_merged", lookup.il);
     }
+    run_between();
 
     return experts;
 }

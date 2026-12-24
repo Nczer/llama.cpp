@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -3425,6 +3426,12 @@ uint32_t llama_context::graph_max_nodes() const {
         res += 16u*model.hparams.n_layer_all;
     }
 
+    // chunked lightning indexer splits long-context prefill into >=8-token chunks (~7 tensors/chunk + concat tree)
+    if (model.hparams.indexer_top_k > 0) {
+        const uint32_t max_chunks = std::max<uint32_t>(1u, (cparams.n_ubatch + 7u) / 8u);
+        res += 8u * max_chunks * model.hparams.n_layer_all;
+    }
+
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
     for (const auto & [seq_id, sampler] : sampling.samplers) {
         res += llama_sampler_backend_n_nodes(sampler) * cparams.n_outputs_max_per_seq;
@@ -3783,16 +3790,30 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     };
 
     if (ids != st.ids || (int64_t) st.used.size() != n_expert) {
-        st.ids_data.resize(ggml_nbytes(ids)/sizeof(int32_t));
-        ggml_backend_tensor_get_async(backend, ids, st.ids_data.data(), 0, ggml_nbytes(ids));
-        ggml_backend_synchronize(backend);
+        // When total expert selections >= sync_ratio * n_expert (default 4 -> >98.2% expected coverage,
+        // >99.97% at ub=512, k=8, E=512), skip the per-layer D2H ids readback + full GPU sync stall.
+        static const int64_t sync_ratio = []() -> int64_t {
+            const char * e = std::getenv("LLAMA_MOE_COPY_SYNC_RATIO");
+            if (e == nullptr || *e == '\0') {
+                return 0;
+            }
+            return std::max<int64_t>(0, std::atoll(e));
+        }();
+        const int64_t n_sel = ids->ne[0] * ids->ne[1];
+        if (sync_ratio > 0 && n_sel >= sync_ratio * n_expert) {
+            st.used.assign(n_expert, true);
+        } else {
+            st.ids_data.resize(ggml_nbytes(ids)/sizeof(int32_t));
+            ggml_backend_tensor_get_async(backend, ids, st.ids_data.data(), 0, ggml_nbytes(ids));
+            ggml_backend_synchronize(backend);
 
-        st.used.assign(n_expert, false);
-        for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
-            for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
-                const int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
-                GGML_ASSERT(id >= 0 && id < n_expert);
-                st.used[id] = true;
+            st.used.assign(n_expert, false);
+            for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
+                for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
+                    const int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
+                    GGML_ASSERT(id >= 0 && id < n_expert);
+                    st.used[id] = true;
+                }
             }
         }
 

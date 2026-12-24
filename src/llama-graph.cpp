@@ -2409,7 +2409,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * gate_up_exps,
          ggml_tensor * selected_experts_in,
          ggml_tensor * post_exp_norm,
-               float   post_exp_norm_eps) const {
+               float   post_exp_norm_eps,
+         const std::function<void()> & moe_overlap) const {
     return build_moe_ffn(
         cur,
         gate_inp,  /* gate_inp_b  */ nullptr,
@@ -2429,7 +2430,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         /* gate_up_exps_b */ nullptr,
         selected_experts_in,
         post_exp_norm,
-        post_exp_norm_eps
+        post_exp_norm_eps,
+        moe_overlap
     );
 }
 
@@ -2456,7 +2458,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * gate_up_exps_b,
          ggml_tensor * selected_experts_in,
          ggml_tensor * post_exp_norm,
-               float   post_exp_norm_eps) const {
+               float   post_exp_norm_eps,
+         const std::function<void()> & moe_overlap) const {
     const llm_arch arch = model.arch;
     const int64_t n_embd   = cur->ne[0];
     const int64_t n_tokens = cur->ne[1];
@@ -2785,12 +2788,23 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         return experts;
     };
 
-    ggml_tensor * experts = cache.slots == nullptr ?
-        build_experts(cur, selected_experts, nullptr, true) :
-        moe_cache->build_experts(*this, cache, cur, selected_experts,
+    ggml_tensor * experts = nullptr;
+    if (cache.slots == nullptr) {
+        if (moe_overlap) {
+            moe_overlap();
+        }
+        experts = build_experts(cur, selected_experts, nullptr, true);
+    } else {
+        auto overlap_trampoline = [](void * data) {
+            (*static_cast<const std::function<void()> *>(data))();
+        };
+        experts = moe_cache->build_experts(*this, cache, cur, selected_experts,
                 [](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data) {
                     return (*static_cast<decltype(build_experts) *>(user_data))(cur, ids, mm_ids, cached);
-                }, &build_experts);
+                }, &build_experts,
+                moe_overlap ? +overlap_trampoline : nullptr,
+                moe_overlap ? const_cast<std::function<void()> *>(&moe_overlap) : nullptr);
+    }
 
     if (down_exps_b) {
         experts = ggml_add_id(ctx0, experts, down_exps_b, selected_experts);
@@ -3667,6 +3681,31 @@ static void build_attn_scale_kv_inputs(
             v = ggml_div(ctx, v, scale);
         }
     }
+}
+
+void llm_graph_context::build_attn_kv_only(
+        llm_graph_input_attn_kv * inp,
+                    ggml_tensor * k_cur,
+                    ggml_tensor * v_cur,
+                            int   il) const {
+    if (inp->self_k_rot[il]) {
+        k_cur = llama_mul_mat_hadamard(ctx0, k_cur, inp->self_k_rot[il]);
+    }
+    if (inp->self_v_rot[il]) {
+        v_cur = llama_mul_mat_hadamard(ctx0, v_cur, inp->self_v_rot[il]);
+    }
+
+    const auto * mctx_cur = inp->mctx;
+    build_attn_scale_kv_inputs(ctx0, mctx_cur, k_cur, v_cur, il);
+
+    ggml_build_forward_expand(gf, v_cur);
+    ggml_build_forward_expand(gf, k_cur);
+
+    const auto & k_idxs = inp->get_k_idxs();
+    const auto & v_idxs = inp->get_v_idxs();
+
+    ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
+    ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
 }
 
 ggml_tensor * llm_graph_context::build_attn(

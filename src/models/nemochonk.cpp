@@ -2,6 +2,10 @@
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 
+#include <algorithm>
+#include <cstdlib>
+#include <vector>
+
 void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  hparams.f_norm_rms_eps);
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_EPS,      hparams.f_norm_eps);
@@ -219,8 +223,11 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
         throw std::runtime_error("missing NemoChonk weights for the requested context");
     }
     auto * inp = build_inp_mem_hybrid();
-    auto * ids = build_inp_out_ids();
     auto * x = draft ? build_mtp(inp) : build_trunk(inp);
+    if (x == nullptr) {
+        return;
+    }
+    auto * ids = build_inp_out_ids();
     if (crop_before_nextn(ids)) {
         x = ggml_get_rows(ctx0, x, ids);
     }
@@ -249,31 +256,55 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         streams = ggml_add(ctx0, build_lora_mm(mix, streams), build_lora_mm(w, u));
     };
 
+    static const bool moe_overlap_en = []() -> bool {
+        const char * e = std::getenv("LLAMA_NEMOCHONK_MOE_OVERLAP");
+        return e == nullptr || *e == '\0' || std::atoi(e) != 0;
+    }();
+
     for (int il = 0; il < n_layer; ++il) {
         const auto & l = model.layers[il];
         auto * cur      = read(l.hc_attn_read, l.attn_norm, il);
         auto * shortcut = l.hc_moe_read ? read(l.hc_moe_read, l.ffn_pre_exp_norm, il) : nullptr;
-        cb(cur, "attn_norm", il);
-        ggml_build_forward_expand(gf, cur);
-        if (hparams.is_recr(il)) {
-            cur = build_gdp(inp->get_recr(), cur, il);
-        } else {
-            cur = build_mqa(inp, cur, il);
-        }
-        write(l.hc_attn_mix, l.hc_attn_write, cur);
-        if (l.ffn_norm) {
-            cur = read(l.hc_ffn_read, l.ffn_norm, il);
-            if (shortcut) {
-                cur = build_moe(cur, shortcut, il);
-            } else {
-                cur = build_ffn(cur,
-                        l.ffn_up,   nullptr,
-                        nullptr,    nullptr,
-                        l.ffn_down, nullptr,
+        if (moe_overlap_en && moe_cache != nullptr && n_tokens <= 32 && l.ffn_norm && shortcut != nullptr) {
+            cur = build_moe_overlap(shortcut, il, [&]() -> ggml_tensor * {
+                cb(cur, "attn_norm", il);
+                ggml_build_forward_expand(gf, cur);
+                auto * mixed = hparams.is_recr(il) ? build_gdp(inp->get_recr(), cur, il) : build_mqa(inp, cur, il);
+                write(l.hc_attn_mix, l.hc_attn_write, mixed);
+                auto * ffn_in = read(l.hc_ffn_read, l.ffn_norm, il);
+                auto * shared = build_ffn(ffn_in,
+                        l.ffn_up_shexp,   nullptr,
+                        nullptr,          nullptr,
+                        l.ffn_down_shexp, nullptr,
                         nullptr,
                         LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
-            }
+                ggml_build_forward_expand(gf, shared);
+                return shared;
+            });
             write(l.hc_ffn_mix, l.hc_ffn_write, cur);
+        } else {
+            cb(cur, "attn_norm", il);
+            ggml_build_forward_expand(gf, cur);
+            if (hparams.is_recr(il)) {
+                cur = build_gdp(inp->get_recr(), cur, il);
+            } else {
+                cur = build_mqa(inp, cur, il);
+            }
+            write(l.hc_attn_mix, l.hc_attn_write, cur);
+            if (l.ffn_norm) {
+                cur = read(l.hc_ffn_read, l.ffn_norm, il);
+                if (shortcut) {
+                    cur = build_moe(cur, shortcut, il);
+                } else {
+                    cur = build_ffn(cur,
+                            l.ffn_up,   nullptr,
+                            nullptr,    nullptr,
+                            l.ffn_down, nullptr,
+                            nullptr,
+                            LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
+                }
+                write(l.hc_ffn_mix, l.hc_ffn_write, cur);
+            }
         }
         cb(streams, "l_out", il);
     }
@@ -300,6 +331,51 @@ ggml_tensor * llama_model_nemochonk::graph::build_mtp(llm_graph_input_mem_hybrid
     h = build_norm(h, l.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
     auto * x = build_lora_mm(l.nextn.eh_proj, ggml_concat(ctx0, e, h, 0));
     auto * cur = build_norm(x, l.attn_norm, nullptr, LLM_NORM_RMS, il);
+
+    static const bool mtp_kv_only_en = []() -> bool {
+        const char * e = std::getenv("LLAMA_NEMOCHONK_MTP_KV_ONLY");
+        return e == nullptr || *e == '\0' || std::atoi(e) != 0;
+    }();
+    // MTP catch-up with n_outputs == 0 only needs to populate MTP KV and indexer K caches;
+    // skip Q/indexer-top-k/attention/Wo, all 512 routed experts, shared expert, and lm_head.
+    if (mtp_kv_only_en && n_outputs == 0 && !cparams.embeddings &&
+            (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked)) {
+        const auto * attn = inp->get_attn();
+        auto * k = ggml_reshape_3d(ctx0, build_lora_mm(l.wk, cur), n_embd_head_k, hparams.n_head_kv(il), n_tokens);
+        auto * v = ggml_reshape_3d(ctx0, build_lora_mm(l.wv, cur), n_embd_head_v, hparams.n_head_kv(il), n_tokens);
+        build_attn_kv_only(inp->get_attn(), k, v, il);
+
+        const auto * idx_cache = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx)->get_idx();
+        auto * k_idx = build_lora_mm(l.indexer_attn_k, cur);
+        k_idx = build_norm(k_idx, l.indexer_k_norm, l.indexer_k_norm_b, LLM_NORM, il);
+        k_idx = ggml_reshape_3d(ctx0, k_idx, hparams.indexer_head_size, 1, n_tokens);
+        ggml_build_forward_expand(gf, idx_cache->cpy_k(ctx0, k_idx, attn->get_k_idxs(), il));
+        return nullptr;
+    }
+
+    static const bool moe_overlap_en = []() -> bool {
+        const char * e = std::getenv("LLAMA_NEMOCHONK_MOE_OVERLAP");
+        return e == nullptr || *e == '\0' || std::atoi(e) != 0;
+    }();
+    if (moe_overlap_en && moe_cache != nullptr && n_tokens <= 32 && l.ffn_pre_exp_norm != nullptr) {
+        auto * routed = build_norm(x, l.ffn_pre_exp_norm, nullptr, LLM_NORM_RMS, il);
+        ggml_tensor * residual = nullptr;
+        auto * moe_out = build_moe_overlap(routed, il, [&]() -> ggml_tensor * {
+            residual = ggml_add(ctx0, x, build_mqa(inp, cur, il));
+            auto * ffn_in = build_norm(residual, l.ffn_norm, nullptr, LLM_NORM_RMS, il);
+            auto * shared = build_ffn(ffn_in,
+                    l.ffn_up_shexp,   nullptr,
+                    nullptr,          nullptr,
+                    l.ffn_down_shexp, nullptr,
+                    nullptr,
+                    LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
+            ggml_build_forward_expand(gf, shared);
+            return shared;
+        });
+        cur = ggml_add(ctx0, residual, moe_out);
+        return build_norm(cur, l.nextn.shared_head_norm, nullptr, LLM_NORM_RMS, il);
+    }
+
     auto * residual = ggml_add(ctx0, x, build_mqa(inp, cur, il));
     cur = build_norm(residual, l.ffn_norm, nullptr, LLM_NORM_RMS, il);
     auto * routed = l.ffn_pre_exp_norm ? build_norm(x, l.ffn_pre_exp_norm, nullptr, LLM_NORM_RMS, il) : cur;
@@ -341,6 +417,28 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
     return ggml_add(ctx0, shared, build_lora_mm(l.ffn_latent_up, latent));
 }
 
+ggml_tensor * llama_model_nemochonk::graph::build_moe_overlap(
+        ggml_tensor * routed, int il, const std::function<ggml_tensor *()> & build_shared) {
+    const auto & l = model.layers[il];
+    auto * logits = build_lora_mm(l.ffn_gate_inp, routed);
+    auto * latent = build_lora_mm(l.ffn_latent_down, routed);
+    ggml_tensor * shared = nullptr;
+    latent = build_moe_ffn(latent,
+            l.ffn_gate_inp,
+            l.ffn_up_exps,
+            nullptr,
+            l.ffn_down_exps,
+            l.ffn_exp_probs_b,
+            hparams.n_expert, hparams.n_expert_used(il),
+            LLM_FFN_RELU_SQR, hparams.expert_weights_norm,
+            hparams.expert_weights_scale,
+            (llama_expert_gating_func_type) hparams.expert_gating_func,
+            il, logits, nullptr, nullptr, nullptr, 1e-5f,
+            [&]() { shared = build_shared(); });
+    latent = build_norm(latent, l.ffn_routed_norm, nullptr, LLM_NORM_RMS, il);
+    return ggml_add(ctx0, shared, build_lora_mm(l.ffn_latent_up, latent));
+}
+
 ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il) {
     const auto & l = model.layers[il];
     const auto * cache = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx)->get_idx();
@@ -366,10 +464,54 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_
     weights = ggml_reshape_4d(ctx0, weights, heads, tokens, 1, streams);
 
     auto * mask = attn->self_attn_mask.raw;
-    auto * scores = ggml_lightning_indexer(ctx0, q, keys, weights,
-            mask->type == GGML_TYPE_F16 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F16));
-    cb(scores, "indexer_score", il);
-    auto * indices = ggml_top_k(ctx0, scores, hparams.indexer_top_k);
+    static const size_t chunk_bytes = []() -> size_t {
+        const char * e = std::getenv("LLAMA_INDEXER_CHUNK_MIB");
+        const int64_t mib = (e == nullptr || *e == '\0') ? 64 : std::max<int64_t>(0, std::atoll(e));
+        return (size_t) mib * 1024 * 1024;
+    }();
+    const int64_t n_kv = keys->ne[2];
+    const size_t  row_bytes = (size_t) n_kv * (size_t) streams * sizeof(float);
+    const int64_t chunk_tokens = (chunk_bytes > 0 && row_bytes > 0 && (size_t) tokens * row_bytes > chunk_bytes)
+        ? std::max<int64_t>(8, (int64_t) (chunk_bytes / row_bytes) & ~7LL)
+        : tokens;
+
+    if (chunk_tokens >= tokens) {
+        auto * scores = ggml_lightning_indexer(ctx0, q, keys, weights,
+                mask->type == GGML_TYPE_F16 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F16));
+        cb(scores, "indexer_score", il);
+        auto * indices = ggml_top_k(ctx0, scores, hparams.indexer_top_k);
+        cb(indices, "indexer_top_k", il);
+        return indices;
+    }
+
+    std::vector<ggml_tensor *> chunks;
+    chunks.reserve((size_t) ((tokens + chunk_tokens - 1) / chunk_tokens));
+    for (int64_t t0 = 0; t0 < tokens; t0 += chunk_tokens) {
+        const int64_t nt = std::min<int64_t>(chunk_tokens, tokens - t0);
+        auto * q_c = ggml_view_4d(ctx0, q, dim, heads, nt, streams,
+                q->nb[1], q->nb[2], q->nb[3], (size_t) t0 * q->nb[2]);
+        auto * w_c = ggml_view_4d(ctx0, weights, heads, nt, 1, streams,
+                weights->nb[1], weights->nb[2], weights->nb[3], (size_t) t0 * weights->nb[1]);
+        auto * m_c = ggml_view_4d(ctx0, mask, mask->ne[0], nt, 1, mask->ne[3],
+                mask->nb[1], mask->nb[2], mask->nb[3], (size_t) t0 * mask->nb[1]);
+        if (m_c->type != GGML_TYPE_F16) {
+            m_c = ggml_cast(ctx0, m_c, GGML_TYPE_F16);
+        }
+        auto * scores_c = ggml_lightning_indexer(ctx0, q_c, keys, w_c, m_c);
+        auto * idx_c    = ggml_top_k(ctx0, scores_c, hparams.indexer_top_k);
+        // expand each chunk immediately so gallocr frees scores_c before the next chunk
+        ggml_build_forward_expand(gf, idx_c);
+        chunks.push_back(idx_c);
+    }
+    while (chunks.size() > 1) {
+        std::vector<ggml_tensor *> next;
+        next.reserve((chunks.size() + 1) / 2);
+        for (size_t i = 0; i < chunks.size(); i += 2) {
+            next.push_back(i + 1 < chunks.size() ? ggml_concat(ctx0, chunks[i], chunks[i + 1], 1) : chunks[i]);
+        }
+        chunks = std::move(next);
+    }
+    ggml_tensor * indices = chunks[0];
     cb(indices, "indexer_top_k", il);
     return indices;
 }

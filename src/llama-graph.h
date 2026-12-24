@@ -1318,7 +1318,8 @@ struct llm_graph_context {
              ggml_tensor * gate_up_exps = nullptr,
              ggml_tensor * selected_experts_in = nullptr,
              ggml_tensor * post_exp_norm = nullptr,
-                   float   post_exp_norm_eps = 1e-5f) const;
+                   float   post_exp_norm_eps = 1e-5f,
+     const std::function<void()> & moe_overlap = {}) const;
 
     ggml_tensor * build_moe_ffn(
              ggml_tensor * cur,
@@ -1343,7 +1344,15 @@ struct llm_graph_context {
              ggml_tensor * gate_up_exps_b = nullptr,
              ggml_tensor * selected_experts_in = nullptr,
              ggml_tensor * post_exp_norm = nullptr,
-                   float   post_exp_norm_eps = 1e-5f) const;
+                   float   post_exp_norm_eps = 1e-5f,
+     const std::function<void()> & moe_overlap = {}) const;
+
+    // store K and V into the KV cache without running Q projection, attention, or Wo (e.g. MTP catch-up with n_outputs == 0)
+    void build_attn_kv_only(
+            llm_graph_input_attn_kv * inp,
+                        ggml_tensor * k_cur,
+                        ggml_tensor * v_cur,
+                                int   il) const;
 
     //
     // inputs
