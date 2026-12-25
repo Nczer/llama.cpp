@@ -2999,6 +2999,10 @@ private:
         if (params_base.cache_idle_slots_seconds <= 0 || !prompt_cache || params_base.cache_ram_mib == 0) {
             return;
         }
+        // When tiered KV is active and already at its minimum tier, spilling idle slots frees no VRAM
+        if (kv_tier_init_cells > 0 && kv_tier_cur_cells <= kv_tier_init_cells) {
+            return;
+        }
         const int64_t now_us = ggml_time_us();
         const int64_t ttl_us = (int64_t) params_base.cache_idle_slots_seconds * 1000000LL;
         for (auto & slot : slots) {
