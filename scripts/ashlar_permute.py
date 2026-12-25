@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """
 ashlar_permute.py — Permute routed experts in an existing .ashlar/ exclusive-blobs bundle
-using an MCWP1 routing profile (places hottest experts at indices 0..K-1 per layer so
-Ashlar prefix pinning + balanced VRAM warmup cover ~90%+ of routes at <=half-RAM pin).
+using one or more routing profiles (MCWP1 or LLAMA_MOE_CACHE_TRACE MCT1), placing hottest
+experts at indices 0..K-1 per layer so Ashlar prefix pinning + balanced VRAM warmup cover
+~80-95% of routes at <=half-RAM pin.
 
 Usage:
   ./scripts/ashlar_permute.py \
       --src /path/to/model.ashlar \
       --dst /path/to/model.ashlar.permuted \
-      --profile /path/to/profile.mcwp1
+      --profile /path/to/profile.mcwp1   # or trace1.mct1 [trace2.mct1 ...]
 """
 
 import argparse
@@ -31,20 +32,138 @@ from gguf import GGUFReader, GGUFWriter, GGUFValueType  # noqa: E402
 BLK_RE = re.compile(r"^blk\.(\d+)\.(.+)$")
 
 
-def load_mcwp1(path: Path) -> tuple[int, int, int, dict[int, list[tuple[int, float]]]]:
+def load_mcwp1(path: Path) -> tuple[int, int, int, dict[int, dict[int, float]]]:
     data = path.read_bytes()
     if len(data) < 21 or data[:5] != b"MCWP1":
         raise ValueError(f"{path}: not a valid MCWP1 profile")
     n_layers, n_expert, n_used, count = struct.unpack_from("<IIII", data, 5)
-    by_layer: dict[int, list[tuple[int, float]]] = defaultdict(list)
+    expected = 21 + count * 12
+    if len(data) < expected:
+        raise ValueError(f"{path}: truncated MCWP1 ({len(data)} < {expected} bytes)")
+    scores: dict[int, dict[int, float]] = defaultdict(lambda: defaultdict(float))
     off = 21
     for _ in range(count):
         il, exp_id, crf = struct.unpack_from("<iif", data, off)
         off += 12
-        by_layer[il].append((exp_id, crf))
-    for il in by_layer:
-        by_layer[il].sort(key=lambda x: x[1], reverse=True)
-    return n_layers, n_expert, n_used, by_layer
+        if 0 <= exp_id < n_expert:
+            scores[il][exp_id] += float(crf)
+    return n_layers, n_expert, n_used, scores
+
+
+def load_mct1(path: Path) -> tuple[int, int, int, dict[int, dict[int, float]], dict[int, int]]:
+    data = path.read_bytes()
+    if len(data) < 16 or data[:4] != b"MCT1":
+        raise ValueError(f"{path}: not a valid MCT1 trace")
+    pos = 4
+
+    def take(fmt: str):
+        nonlocal pos
+        sz = struct.calcsize("<" + fmt)
+        if pos + sz > len(data):
+            raise ValueError(f"{path}: truncated MCT1 header at byte {pos}")
+        v = struct.unpack_from("<" + fmt, data, pos)
+        pos += sz
+        return v
+
+    n_layer, n_expert_used, n_group = take("3I")
+    n_expert = 0
+    for _ in range(n_group):
+        _, g_n_expert, n_layers = take("3I")
+        if n_expert == 0:
+            n_expert = g_n_expert
+        elif g_n_expert != n_expert:
+            raise ValueError(f"{path}: mixed n_expert across groups ({n_expert} vs {g_n_expert})")
+        take(f"{n_layers}I")
+        take("2d")
+        take("3Q")
+        (n_tensors,) = take("I")
+        take(f"{n_tensors}Q")
+
+    scores: dict[int, dict[int, float]] = defaultdict(lambda: defaultdict(float))
+    toks_by_layer: dict[int, int] = defaultdict(int)
+    while pos + 12 <= len(data):
+        il, n_used, n_ids = struct.unpack_from("<3i", data, pos)
+        pos += 12
+        if n_ids < 0 or pos + 4 * n_ids > len(data):
+            break
+        ids = struct.unpack_from(f"<{n_ids}i", data, pos)
+        pos += 4 * n_ids
+        layer_scores = scores[il]
+        for exp_id in ids:
+            if 0 <= exp_id < n_expert:
+                layer_scores[exp_id] += 1.0
+        if n_used > 0:
+            toks_by_layer[il] += n_ids // n_used
+    return n_layer, n_expert, n_expert_used, scores, toks_by_layer
+
+
+def load_profiles(
+    paths: list[Path], min_mct1_tokens: int = 1024
+) -> tuple[int, int, int, dict[int, list[tuple[int, float]]], str]:
+    merged: dict[int, dict[int, float]] = defaultdict(lambda: defaultdict(float))
+    toks_by_layer: dict[int, int] = defaultdict(int)
+    nl_ref = ne_ref = nu_ref = 0
+    saw_mct1 = False
+    formats: list[str] = []
+
+    for p in paths:
+        if not p.exists():
+            raise FileNotFoundError(f"Profile not found: {p}")
+        magic = p.read_bytes()[:5]
+        if magic == b"MCWP1":
+            nl, ne, nu, sc = load_mcwp1(p)
+            fmt = "MCWP1"
+        elif magic[:4] == b"MCT1":
+            nl, ne, nu, sc, tk = load_mct1(p)
+            saw_mct1 = True
+            for il, cnt in tk.items():
+                toks_by_layer[il] += cnt
+            fmt = "MCT1"
+        else:
+            raise ValueError(f"{p}: unsupported profile format (expected MCWP1 or MCT1 magic)")
+        if ne_ref == 0:
+            nl_ref, ne_ref, nu_ref = nl, ne, nu
+        elif ne != ne_ref:
+            raise ValueError(f"{p}: n_expert={ne} != earlier profile n_expert={ne_ref}")
+        for il, d in sc.items():
+            dst = merged[il]
+            for exp_id, val in d.items():
+                dst[exp_id] += val
+        if fmt not in formats:
+            formats.append(fmt)
+
+    if saw_mct1:
+        if not toks_by_layer:
+            raise ValueError("MCT1 trace contains 0 routed token records")
+        min_toks = min(toks_by_layer.values())
+        if min_toks < min_mct1_tokens:
+            raise ValueError(
+                f"MCT1 trace has only {min_toks} routed tokens/layer (< --min-profile-tokens={min_mct1_tokens}); "
+                "collect a broader trace with LLAMA_MOE_CACHE_TRACE or lower --min-profile-tokens explicitly"
+            )
+
+    hot_by_layer = {il: sorted(d.items(), key=lambda x: x[1], reverse=True) for il, d in merged.items()}
+    fmt_desc = "+".join(formats)
+    if saw_mct1:
+        fmt_desc += f" ({min(toks_by_layer.values())} min tokens/layer)"
+    return nl_ref, ne_ref, nu_ref, hot_by_layer, fmt_desc
+
+
+def summarize_coverage(hot_by_layer: dict[int, list[tuple[int, float]]], n_expert: int) -> str:
+    if not hot_by_layer or n_expert <= 0:
+        return ""
+    k50 = max(1, n_expert // 2)
+    k67 = max(1, (n_expert * 2) // 3)
+    c50s, c67s = [], []
+    for entries in hot_by_layer.values():
+        tot = sum(w for _, w in entries)
+        if tot <= 0:
+            continue
+        c50s.append(sum(w for _, w in entries[:k50]) / tot)
+        c67s.append(sum(w for _, w in entries[:k67]) / tot)
+    if not c50s:
+        return ""
+    return f"top-50%({k50})={100.0 * sum(c50s) / len(c50s):.1f}%, top-67%({k67})={100.0 * sum(c67s) / len(c67s):.1f}%"
 
 
 def build_perms(n_expert: int, hot_by_layer: dict[int, list[tuple[int, float]]]) -> dict[int, np.ndarray]:
@@ -94,10 +213,12 @@ def copy_metadata(writer: GGUFWriter, reader: GGUFReader, alignment: int) -> Non
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Permute an existing .ashlar/ exclusive-blobs bundle with an MCWP1 profile.")
+    ap = argparse.ArgumentParser(description="Permute an existing .ashlar/ exclusive-blobs bundle with an MCWP1 or MCT1 routing profile.")
     ap.add_argument("--src", type=Path, required=True, help="Source .ashlar directory")
     ap.add_argument("--dst", type=Path, required=True, help="Destination .ashlar directory")
-    ap.add_argument("--profile", type=Path, required=True, help="MCWP1 routing profile")
+    ap.add_argument("--profile", type=Path, nargs="+", required=True, help="MCWP1 profile(s) or LLAMA_MOE_CACHE_TRACE MCT1 trace(s)")
+    ap.add_argument("--min-profile-tokens", type=int, default=1024, help="Minimum routed tokens/layer required for MCT1 traces (default: 1024)")
+    ap.add_argument("--force", action="store_true", help="Allow re-permuting a bundle already marked permuted=1 (only if profile was recorded on that permuted bundle)")
     ap.add_argument("--skip-blobs", action="store_true", help="Skip rewriting model.experts.blobs if already permuted")
     args = ap.parse_args()
 
@@ -116,6 +237,12 @@ def main() -> int:
     # Parse layout
     lines = layout_src.read_text(encoding="utf-8").splitlines()
     hdr = lines[0]
+    if "permuted=1" in hdr and not args.force:
+        raise SystemExit(
+            f"[error] {src_dir} is already marked permuted=1.\n"
+            "  Re-permuting with a profile recorded on the original unpermuted model would scramble expert indices.\n"
+            "  Pass --force only if your profile was recorded on THIS already-permuted bundle."
+        )
     m_ne = re.search(r"n_expert=(\d+)", hdr)
     if not m_ne:
         raise ValueError(f"Invalid layout header: {hdr}")
@@ -132,7 +259,10 @@ def main() -> int:
         layer_off = int(parts[2])
         layout_layers.append((il, blob_bytes, layer_off, ln))
 
-    _, prof_ne, _, hot_by_layer = load_mcwp1(args.profile)
+    try:
+        _, prof_ne, _, hot_by_layer, fmt_desc = load_profiles(args.profile, min_mct1_tokens=args.min_profile_tokens)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"[error] {exc}")
     if prof_ne != n_expert:
         raise ValueError(f"Profile n_expert={prof_ne} != bundle n_expert={n_expert}")
     perms = build_perms(n_expert, hot_by_layer)
@@ -141,6 +271,9 @@ def main() -> int:
     perms = {il: p for il, p in perms.items() if il in bundle_ils}
     if not perms:
         raise ValueError("Profile has no layers matching model.experts.layout")
+    cov = summarize_coverage(hot_by_layer, n_expert)
+    cov_s = f" | coverage: {cov}" if cov else ""
+    print(f"[profile] Loaded {fmt_desc} for {len(perms)}/{len(layout_layers)} layers (n_expert={n_expert}){cov_s}", flush=True)
 
     dst_dir.mkdir(parents=True, exist_ok=True)
 
@@ -229,7 +362,7 @@ def main() -> int:
         mf = json.loads(msrc.read_text(encoding="utf-8"))
         mf["experts_permuted"] = True
         mf["permuted_layers"] = sorted(perms.keys())
-        mf["profile_source"] = str(args.profile.resolve())
+        mf["profile_source"] = [str(p.resolve()) for p in args.profile]
         (dst_dir / "manifest.json").write_text(json.dumps(mf, indent=2) + "\n", encoding="utf-8")
 
     print(f"[done]  Permuted Ashlar bundle ready: {dst_dir}", flush=True)
