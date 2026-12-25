@@ -267,6 +267,11 @@ struct server_slot_donor {
     int32_t n_tokens = 0;
 };
 
+// Compare two non-empty slots by length + recency retention score:
+//   score = log2(max(1, tokens)) - age_s / 600 (10-minute half-life, matching RAM prompt cache)
+// Returns true if slot A has a lower retention score (should be evicted before slot B).
+bool server_slot_retention_less(int32_t tok_a, int64_t t_a_us, int32_t tok_b, int64_t t_b_us);
+
 // decides only, the caller applies the plan
 struct server_slot_sched {
     float slot_prompt_similarity = 0.0f;

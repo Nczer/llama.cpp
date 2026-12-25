@@ -2892,6 +2892,7 @@ private:
             info.n_ctx         = slot.n_ctx;
 
             info.session_id = slot.session_id;
+            info.can_donate = can_share_prompt && slot.is_processing() && slot.task && can_share_task(*slot.task);
             info.is_running = slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT || slot.state == SLOT_STATE_GENERATING;
             info.is_paused = slot.state == SLOT_STATE_PREEMPTED;
             info.is_alora = lora_all_alora(slot.lora);
@@ -3136,14 +3137,16 @@ private:
             return false;
         }
 
-        // pick the least-recently-used idle slot that still holds KV tokens
+        // pick the lowest-retention-score idle slot that still holds KV tokens
         server_slot * victim = nullptr;
         for (auto & slot : slots) {
             if (slot.id == id_slot_keep || slot.is_processing() || slot.prompt.n_tokens() == 0) {
                 continue;
             }
 
-            if (victim == nullptr || slot.t_last_used < victim->t_last_used) {
+            if (victim == nullptr || server_slot_retention_less(
+                    slot.prompt.n_tokens(), slot.t_last_used,
+                    victim->prompt.n_tokens(), victim->t_last_used)) {
                 victim = &slot;
             }
         }

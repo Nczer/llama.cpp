@@ -954,6 +954,26 @@ void server_prompt_cache::update() {
 // server_slot_sched
 //
 
+bool server_slot_retention_less(int32_t tok_a, int64_t t_a_us, int32_t tok_b, int64_t t_b_us) {
+    constexpr double half_life_us = 600.0 * 1e6; // 10 minutes (matches RAM prompt cache eviction)
+    const double log_a = std::log2(std::max<double>(1.0, (double) tok_a));
+    const double log_b = std::log2(std::max<double>(1.0, (double) tok_b));
+    const int64_t ta   = t_a_us > 0 ? t_a_us : 0;
+    const int64_t tb   = t_b_us > 0 ? t_b_us : 0;
+    const double diff  = (log_a - log_b) + (double) (ta - tb) / half_life_us;
+    if (diff != 0.0) {
+        return diff < 0.0;
+    }
+    return t_a_us < t_b_us;
+}
+
+static bool can_wait_for_busy_slot(const server_slot_info & slot) {
+    if (!slot.is_processing || slot.is_paused || slot.audio_wait || slot.task == nullptr) {
+        return false;
+    }
+    return slot.task->type == SERVER_TASK_TYPE_COMPLETION || slot.task->type == SERVER_TASK_TYPE_INFILL;
+}
+
 static std::vector<const server_slot_info *> get_free_slot_infos(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) {
     std::vector<const server_slot_info *> free_slots;
     for (const auto & slot : slots) {
@@ -970,7 +990,9 @@ static std::vector<const server_slot_info *> get_free_slot_infos(const std::vect
         if (a->session_id.empty() != b->session_id.empty()) {
             return a->session_id.empty();
         }
-        return a->t_last_used < b->t_last_used;
+        return server_slot_retention_less(
+            a->prompt->n_tokens(), a->t_last_used,
+            b->prompt->n_tokens(), b->t_last_used);
     });
 
     free_slots.resize(std::min(free_slots.size(), n_slots_needed));
@@ -1051,6 +1073,14 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
                 update_cache = true;
             }
         } else {
+            const server_slot_info * busy_aff = nullptr;
+            for (const auto & slot : slots) {
+                if (can_wait_for_busy_slot(slot) && slot.session_id == task.session_id) {
+                    busy_aff = &slot;
+                    break;
+                }
+            }
+
             const server_slot_info * unowned = nullptr;
             float unowned_sim = -1.0f;
             for (const auto & slot : slots) {
@@ -1068,16 +1098,22 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
                     : 0.0f;
                 if (unowned == nullptr ||
                     (f_sim > slot_prompt_similarity && f_sim > unowned_sim) ||
-                    (unowned_sim <= slot_prompt_similarity && slot.t_last_used < unowned->t_last_used)) {
+                    (unowned_sim <= slot_prompt_similarity && server_slot_retention_less(
+                        slot.prompt->n_tokens(), slot.t_last_used,
+                        unowned->prompt->n_tokens(), unowned->t_last_used))) {
                     unowned     = &slot;
                     unowned_sim = f_sim;
                 }
             }
-            if (unowned != nullptr) {
+            if (unowned != nullptr && (unowned->prompt->n_tokens() == 0 || busy_aff == nullptr)) {
                 ret = unowned;
                 SLT_INF(*ret, "selected empty/unowned slot for session '%s' (n_tokens = %d)\n",
                         task.session_id.c_str(), ret->prompt->n_tokens());
                 update_cache = true;
+            } else if (busy_aff != nullptr) {
+                SLT_INF(*busy_aff, "deferring task to wait for busy slot owned by session '%s'\n",
+                        task.session_id.c_str());
+                return { busy_aff->id, false };
             }
         }
     }
@@ -1158,14 +1194,66 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
         }
     }
 
-    // find an empty slot, or the one that has been least recently used
+    // find an empty slot, or the one with the lowest length+recency retention score
     if (ret == nullptr) {
         const auto free_slots = get_free_slot_infos(slots, 1, -1);
 
         if (!free_slots.empty()) {
-            ret = free_slots[0];
+            const server_slot_info * victim = free_slots[0];
 
-            SLT_INF(*ret, "selected slot by LRU, n_tokens = %d, t_last = %" PRId64 "\n", ret->prompt->n_tokens(), ret->t_last_used);
+            // Before evicting an unrelated non-empty idle slot (e.g. a long main session on Slot 0),
+            // check if a busy slot is already running a matching prompt (e.g. an active judge on Slot 1).
+            // Deferring avoids spilling the idle slot's KV to RAM and lets this task reuse the busy
+            // slot's KV prefix as soon as it finishes.
+            if (victim->prompt->n_tokens() > 0 &&
+                task.id_slot == -1 &&
+                !task.is_stateless() &&
+                !task.is_parent() &&
+                !task.is_child() &&
+                !task.tokens.empty() &&
+                task.params.cache_prompt &&
+                slot_prompt_similarity > 0.0f) {
+
+                const server_slot_info * busy_match = nullptr;
+                float f_sim_busy_best = 0.0f;
+                const int n_victim_tok = victim->prompt->n_tokens();
+                const int n_protect_donor_thold = std::max<int>(2048, 2 * (int) task.tokens.size());
+
+                for (const auto & slot : slots) {
+                    if (!can_wait_for_busy_slot(slot)) {
+                        continue;
+                    }
+                    if (slot.task->tokens.empty() || lora_should_clear_cache(slot.prompt->lora, lora)) {
+                        continue;
+                    }
+                    const size_t lcp_len = slot.task->tokens.get_common_prefix(task.tokens);
+                    const float f_sim_cur = float(lcp_len) / float(task.tokens.size());
+                    if (f_sim_cur <= slot_prompt_similarity) {
+                        continue;
+                    }
+
+                    // If the busy slot can donate its prefix to another slot in parallel, only defer
+                    // when the idle victim is session-owned or holds a substantially larger context.
+                    if (slot.can_donate && victim->session_id.empty() && n_victim_tok < n_protect_donor_thold) {
+                        continue;
+                    }
+
+                    if (f_sim_cur > f_sim_busy_best) {
+                        f_sim_busy_best = f_sim_cur;
+                        busy_match      = &slot;
+                    }
+                }
+
+                if (busy_match != nullptr) {
+                    SLT_INF(*busy_match, "deferring task to wait for matching busy slot (f_sim = %.3f > %.3f, protecting idle slot %d with %d tokens)\n",
+                            f_sim_busy_best, slot_prompt_similarity, victim->id, n_victim_tok);
+                    return { busy_match->id, false };
+                }
+            }
+
+            ret = victim;
+
+            SLT_INF(*ret, "selected slot by retention score, n_tokens = %d, t_last = %" PRId64 "\n", ret->prompt->n_tokens(), ret->t_last_used);
 
             update_cache = true;
         }

@@ -763,8 +763,138 @@ static void test_server_slot_sched_donor(testing & t) {
     }
 }
 
+static void test_server_slot_sched_busy_defer_and_retention(testing & t) {
+    auto make_tokens = [](llama_token prefix_base, size_t n_prefix, llama_token tail_base, size_t n_total) {
+        llama_tokens res(n_total);
+        for (size_t i = 0; i < n_total; i++) {
+            res[i] = i < n_prefix ? (prefix_base + (llama_token) i) : (tail_base + (llama_token) i);
+        }
+        return server_tokens(res, false);
+    };
+
+    server_slot_sched sched;
+    sched.slot_prompt_similarity = 0.10f;
+
+    // 1. Retention score eviction ordering (idle slots)
+    t.test("retention score protects long recent slot over short fresh slot", [&](testing & t) {
+        server_prompt p_main;
+        p_main.tokens = make_tokens(1000, 24000, 1000, 24000);
+        server_prompt p_judge;
+        p_judge.tokens = make_tokens(50000, 2000, 50000, 2000);
+
+        const int64_t now_us = 1000LL * 1000000LL; // 1000s
+        std::vector<server_slot_info> slots(2);
+        slots[0].id          = 0;
+        slots[0].prompt      = &p_main;
+        slots[0].t_last_used = now_us - 60LL * 1000000LL; // 60s ago
+
+        slots[1].id          = 1;
+        slots[1].prompt      = &p_judge;
+        slots[1].t_last_used = now_us - 5LL * 1000000LL;  // 5s ago
+
+        server_task unrelated(SERVER_TASK_TYPE_COMPLETION);
+        unrelated.tokens = make_tokens(90000, 500, 90000, 500);
+        unrelated.params.cache_prompt = true;
+
+        // 24K main (60s old) outranks 2K judge (5s old) -> evict slot 1
+        t.assert_equal("evicts short fresh judge over long recent main", 1, sched.select(slots, unrelated, {}, nullptr).id_slot);
+
+        // Once main is 45m stale, its retention score drops below the fresh 2K judge -> evict slot 0
+        slots[0].t_last_used = now_us - 2700LL * 1000000LL; // 45m ago (stale)
+        // Ensure positive timestamp base
+        const int64_t base_us = 10000LL * 1000000LL;
+        slots[0].t_last_used = base_us - 2700LL * 1000000LL;
+        slots[1].t_last_used = base_us - 5LL * 1000000LL;
+        t.assert_equal("evicts stale 45m main over fresh 2K judge", 0, sched.select(slots, unrelated, {}, nullptr).id_slot);
+    });
+
+    // 2. Busy-match defer: Slot 0 idle (Main), Slot 1 busy (Judge #1), Judge #2 arrives
+    t.test("defers matching prompt for busy slot instead of evicting idle main", [&](testing & t) {
+        server_prompt p_main;
+        p_main.tokens = make_tokens(1000, 24000, 1000, 24000);
+
+        server_prompt p_judge1;
+        p_judge1.tokens = make_tokens(50000, 1500, 60000, 2000);
+        server_task task_judge1(SERVER_TASK_TYPE_COMPLETION);
+        task_judge1.tokens = make_tokens(50000, 1500, 60000, 2000);
+        task_judge1.params.cache_prompt = true;
+
+        std::vector<server_slot_info> slots(2);
+        slots[0].id            = 0;
+        slots[0].is_processing = false;
+        slots[0].prompt        = &p_main;
+        slots[0].t_last_used   = 1000000;
+
+        slots[1].id            = 1;
+        slots[1].is_processing = true;
+        slots[1].task          = &task_judge1;
+        slots[1].prompt        = &p_judge1;
+        slots[1].can_donate    = false; // hybrid/recurrent model (e.g. NemoChonk)
+
+        server_task task_judge2(SERVER_TASK_TYPE_COMPLETION);
+        task_judge2.tokens = make_tokens(50000, 1500, 70000, 2000); // 75% LCP with Judge #1
+        task_judge2.params.cache_prompt = true;
+
+        // Judge #2 defers on busy Slot 1 instead of evicting Main on Slot 0
+        const auto plan_j2 = sched.select(slots, task_judge2, {}, nullptr);
+        t.assert_equal("judge #2 defers to busy slot 1", 1, plan_j2.id_slot);
+        t.assert_true("deferred plan does not update cache", !plan_j2.update_cache);
+
+        // Main resuming while Judge #1 runs matches idle Slot 0 immediately in parallel
+        server_task task_main_next(SERVER_TASK_TYPE_COMPLETION);
+        task_main_next.tokens = make_tokens(1000, 24000, 29000, 25000);
+        task_main_next.params.cache_prompt = true;
+        t.assert_equal("main resumes on idle slot 0 in parallel", 0, sched.select(slots, task_main_next, {}, nullptr).id_slot);
+
+        // Unrelated prompt does not match busy Slot 1 -> takes idle Slot 0 immediately
+        server_task task_other(SERVER_TASK_TYPE_COMPLETION);
+        task_other.tokens = make_tokens(90000, 500, 90000, 500);
+        task_other.params.cache_prompt = true;
+        t.assert_equal("unrelated task takes idle slot 0", 0, sched.select(slots, task_other, {}, nullptr).id_slot);
+
+        // cache_prompt = false does not defer
+        task_judge2.params.cache_prompt = false;
+        t.assert_equal("uncached task runs on slot 0", 0, sched.select(slots, task_judge2, {}, nullptr).id_slot);
+        task_judge2.params.cache_prompt = true;
+
+        // Empty idle slot runs in parallel without deferring
+        server_prompt p_empty;
+        slots[0].prompt = &p_empty;
+        t.assert_equal("empty idle slot runs in parallel", 0, sched.select(slots, task_judge2, {}, nullptr).id_slot);
+        slots[0].prompt = &p_main;
+
+        // With prompt sharing (can_donate = true): large Main (24K) is still protected,
+        // while a small 300-token idle slot runs in parallel so donor prefix copy works.
+        slots[1].can_donate = true;
+        t.assert_equal("can_donate still protects 24K main", 1, sched.select(slots, task_judge2, {}, nullptr).id_slot);
+
+        server_prompt p_small;
+        p_small.tokens = make_tokens(1000, 300, 1000, 300);
+        slots[0].prompt = &p_small;
+        t.assert_equal("can_donate allows parallel run over small 300-tok idle slot", 0, sched.select(slots, task_judge2, {}, nullptr).id_slot);
+        slots[0].prompt = &p_main;
+        slots[1].can_donate = false;
+
+        // Non-terminating busy slot (TTS) never blocks
+        server_task task_tts(SERVER_TASK_TYPE_TTS);
+        task_tts.tokens = task_judge1.tokens.clone();
+        slots[1].task = &task_tts;
+        t.assert_equal("never defers on TTS slot", 0, sched.select(slots, task_judge2, {}, nullptr).id_slot);
+        slots[1].task = &task_judge1;
+
+        // Explicit session affinity: tagged task waits for its own busy slot instead of evicting non-empty Slot 0
+        slots[1].session_id = "judge-sess";
+        server_task task_aff(SERVER_TASK_TYPE_COMPLETION);
+        task_aff.session_id = "judge-sess";
+        task_aff.tokens = make_tokens(80000, 500, 80000, 500);
+        task_aff.params.cache_prompt = true;
+        t.assert_equal("session affinity defers to its own busy slot", 1, sched.select(slots, task_aff, {}, nullptr).id_slot);
+    });
+}
+
 static void test_server_slot_sched(testing & t) {
     t.test("donor", test_server_slot_sched_donor);
+    t.test("busy_defer_and_retention", test_server_slot_sched_busy_defer_and_retention);
 }
 
 //
