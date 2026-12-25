@@ -2097,9 +2097,9 @@ function renderHardware(d) {
   pushArr(hist.diskR, disk.read_mb_s >= 0 ? disk.read_mb_s : 0);
   pushArr(hist.diskW, disk.write_mb_s >= 0 ? disk.write_mb_s : 0);
 
-  const hasExpertMap = !!(d.expert_map && Array.isArray(d.expert_map.tier) && d.expert_map.tier.length > 0);
+  const hasExpertMap = !!(d.experts_map && Array.isArray(d.experts_map.tier) && d.experts_map.tier.length > 0);
   const hasEngram = !!(d.engram_map && Array.isArray(d.engram_map.heat) && d.engram_map.heat.length > 0);
-  const showHwVramBar = hasExpertMap || hasEngram || gpus.length > 1;
+  const showHwVramBar = hasExpertMap || hasEngram || d.status === 'unloaded' || d.status === 'sleeping' || gpus.length > 1;
 
   const gWrap = $('hw-gpus');
   gWrap.className = 'hw-gpus' + (gpus.length > 1 ? ' multi' : '');
@@ -2388,13 +2388,8 @@ function applyStatus(d) {
   const preEl = $('pre-val');
   preEl.className = 'hv mid' + (isPrefilling ? ' hot' : '');
   preEl.innerHTML = prfVal == null ? '&ndash;' : `${fmt(prfVal)}<small>tok/s</small>`;
-  const totVram = gpus.reduce((a, g) => a + (g.vram_total_bytes || 0), 0);
-  const usedVram = gpus.reduce((a, g) => a + (g.vram_used_bytes || 0), 0);
-  const denseResidency = !(d.expert_map && Array.isArray(d.expert_map.tier) && d.expert_map.tier.length > 0) &&
-                         !(d.engram_map && Array.isArray(d.engram_map.heat) && d.engram_map.heat.length > 0);
   const preTag = nPre > 1 ? `${nPre} slots \u00b7 total` : (isPrefilling ? 'live' : '');
-  const preVram = (!denseResidency && totVram) ? `VRAM ${gb(usedVram)} / ${gb(totVram, 0)} GB` : '';
-  $('pre-meta').textContent = [preTag, preVram].filter(Boolean).join(' \u00b7 ');
+  $('pre-meta').textContent = preTag;
 
   const preSubs = [];
   if (totals.prompt_tokens > 0) {
