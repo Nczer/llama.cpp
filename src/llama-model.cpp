@@ -3390,6 +3390,15 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
     }
 
     if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
+        uint32_t kv_init = cparams.n_ctx_seq;
+        if (cparams.kv_tier_init > 0 && cparams.flash_attn && cparams.kv_offload_dir.empty() &&
+                !params.swa_full && cparams.kv_tier_init < cparams.n_ctx_seq) {
+            const uint32_t swa_min   = (uint32_t) GGML_PAD(hparams.n_swa * (cparams.kv_unified ? cparams.n_seq_max : 1u) + cparams.n_ubatch, 256u);
+            const uint32_t min_cells = std::max<uint32_t>({4096u, cparams.n_ubatch * 2u, swa_min});
+            const uint32_t clamped   = std::min<uint32_t>(cparams.n_ctx_seq, std::max<uint32_t>(cparams.kv_tier_init, min_cells));
+            kv_init = std::min<uint32_t>(cparams.n_ctx_seq, (uint32_t) GGML_PAD(clamped, 256));
+        }
+
         // Use hybrid-iswa for hybrid models with SWA
         return new llama_memory_hybrid_iswa(
             /* model             */ *this,
@@ -3400,7 +3409,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
             /* attn_type_v_swa   */ params.type_v_swa,
             /* attn_v_trans      */ !cparams.flash_attn,
             /* attn_swa_full     */ params.swa_full,
-            /* attn_kv_size      */ cparams.n_ctx_seq,
+            /* attn_kv_size      */ kv_init,
             /* attn_n_ubatch     */ cparams.n_ubatch,
             /* recurrent_type_r  */ GGML_TYPE_F32,
             /* recurrent_type_s  */ GGML_TYPE_F32,
@@ -3498,6 +3507,15 @@ llama_memory_i * llama_model::create_memory_attn(const llama_memory_params & par
     if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
         GGML_ASSERT(hparams.is_swa_any());
 
+        uint32_t kv_init = cparams.n_ctx_seq;
+        if (cparams.kv_tier_init > 0 && cparams.flash_attn && cparams.kv_offload_dir.empty() &&
+                !params.swa_full && !layers.share && cparams.kv_tier_init < cparams.n_ctx_seq) {
+            const uint32_t swa_min   = (uint32_t) GGML_PAD(hparams.n_swa * (cparams.kv_unified ? cparams.n_seq_max : 1u) + cparams.n_ubatch, 256u);
+            const uint32_t min_cells = std::max<uint32_t>({4096u, cparams.n_ubatch * 2u, swa_min});
+            const uint32_t clamped   = std::min<uint32_t>(cparams.n_ctx_seq, std::max<uint32_t>(cparams.kv_tier_init, min_cells));
+            kv_init = std::min<uint32_t>(cparams.n_ctx_seq, (uint32_t) GGML_PAD(clamped, 256));
+        }
+
         return new llama_kv_cache_iswa(
                 *this,
                 params.no_alloc,
@@ -3509,7 +3527,7 @@ llama_memory_i * llama_model::create_memory_attn(const llama_memory_params & par
                 cparams.offload_kqv,
                 params.swa_full,
                 cparams.kv_unified,
-                cparams.n_ctx_seq,
+                kv_init,
                 cparams.n_seq_max,
                 cparams.n_ubatch,
                 layers.share ? llama_get_memory(cparams.ctx_other) : nullptr,

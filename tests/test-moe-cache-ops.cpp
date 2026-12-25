@@ -1058,7 +1058,6 @@ static test_result test_borrow(ggml_backend_dev_t dev, std::string & err) {
     }
     return TEST_OK;
 }
-
 struct test_case {
     std::string name;
     std::function<test_result(ggml_backend_t, ggml_backend_dev_t, std::string &)> run;
@@ -1239,6 +1238,202 @@ static test_result test_mxfp4_prefill_tail_weighted(std::string & err) {
     return TEST_OK;
 }
 
+static test_result test_generic_prefill_tail_weighted(llama_moe_get_type_traits_cpu_fn get_traits_cpu, std::string & err) {
+    if (!get_traits_cpu) {
+        return TEST_NOT_SUPPORTED;
+    }
+
+    struct case_cfg {
+        const char * name;
+        ggml_type    w_type;
+        bool         fused_gu;
+        int32_t      ffn_op;
+        int32_t      n_in;
+        int32_t      n_ff;
+        int32_t      n_out;
+    };
+
+    const case_cfg cases[] = {
+        { "3mat-SwiGLU-Q4_K",  GGML_TYPE_Q4_K,  false, LLAMA_MOE_TAIL_OP_SILU, 256, 256, 256 },
+        { "fused-SwiGLU-Q6_K", GGML_TYPE_Q6_K,  true,  LLAMA_MOE_TAIL_OP_SILU, 256, 256, 256 },
+        { "3mat-GeGLU-MXFP4",  GGML_TYPE_MXFP4, false, LLAMA_MOE_TAIL_OP_GELU, 128, 128, 128 },
+    };
+
+    const int32_t n_expert = 5;
+    const int32_t n_tok    = 6;
+    const std::vector<llama_moe_mxfp4_pair> pairs = {
+        { 0, 0, 0.40f }, { 0, 2, 0.55f },
+        { 1, 1, 0.70f }, { 1, 4, 0.30f }, { 1, 5, 0.50f },
+        { 3, 0, 0.60f }, { 3, 3, 1.00f },
+        { 4, 2, 0.45f }, { 4, 5, 0.50f },
+    };
+
+    llama_moe_mxfp4_pool pool;
+    std::mt19937 rng(1234);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+
+    for (const auto & cfg : cases) {
+        const auto * traits = ggml_get_type_traits(cfg.w_type);
+        const size_t in_rb = ggml_row_size(cfg.w_type, cfg.n_in);
+        const size_t ff_rb = ggml_row_size(cfg.w_type, cfg.n_ff);
+
+        std::vector<float> input((size_t) cfg.n_in * n_tok);
+        for (float & v : input) v = dist(rng);
+
+        std::vector<float> gate_f32((size_t) cfg.n_in * cfg.n_ff * n_expert);
+        std::vector<float> up_f32((size_t) cfg.n_in * cfg.n_ff * n_expert);
+        std::vector<float> down_f32((size_t) cfg.n_ff * cfg.n_out * n_expert);
+        for (float & v : gate_f32) v = dist(rng);
+        for (float & v : up_f32)   v = dist(rng);
+        for (float & v : down_f32) v = dist(rng);
+
+        std::vector<uint8_t> down_q(ff_rb * cfg.n_out * n_expert);
+        ggml_quantize_chunk(cfg.w_type, down_f32.data(), down_q.data(), 0, cfg.n_out * n_expert, cfg.n_ff, nullptr);
+
+        std::vector<float> down_dq((size_t) cfg.n_ff * cfg.n_out * n_expert);
+        for (int64_t r = 0; r < (int64_t) cfg.n_out * n_expert; ++r) {
+            traits->to_float(down_q.data() + (size_t) r * ff_rb, down_dq.data() + (size_t) r * cfg.n_ff, cfg.n_ff);
+        }
+
+        std::vector<uint8_t> gate_q;
+        std::vector<uint8_t> up_q;
+        std::vector<uint8_t> gu_q;
+        std::vector<float> gate_dq((size_t) cfg.n_in * cfg.n_ff * n_expert);
+        std::vector<float> up_dq((size_t) cfg.n_in * cfg.n_ff * n_expert);
+
+        ggml_tensor w_gate = {}, w_up = {}, w_gu = {}, w_down = {};
+        if (cfg.fused_gu) {
+            std::vector<float> gu_f32((size_t) cfg.n_in * (2 * cfg.n_ff) * n_expert);
+            for (int32_t e = 0; e < n_expert; ++e) {
+                memcpy(gu_f32.data() + (size_t) e * 2 * cfg.n_ff * cfg.n_in,
+                       gate_f32.data() + (size_t) e * cfg.n_ff * cfg.n_in,
+                       (size_t) cfg.n_ff * cfg.n_in * sizeof(float));
+                memcpy(gu_f32.data() + ((size_t) e * 2 * cfg.n_ff + cfg.n_ff) * cfg.n_in,
+                       up_f32.data() + (size_t) e * cfg.n_ff * cfg.n_in,
+                       (size_t) cfg.n_ff * cfg.n_in * sizeof(float));
+            }
+            gu_q.resize(in_rb * (2 * cfg.n_ff) * n_expert);
+            ggml_quantize_chunk(cfg.w_type, gu_f32.data(), gu_q.data(), 0, 2 * cfg.n_ff * n_expert, cfg.n_in, nullptr);
+            for (int32_t e = 0; e < n_expert; ++e) {
+                for (int32_t r = 0; r < cfg.n_ff; ++r) {
+                    traits->to_float(gu_q.data() + ((size_t) e * 2 * cfg.n_ff + r) * in_rb,
+                                     gate_dq.data() + ((size_t) e * cfg.n_ff + r) * cfg.n_in, cfg.n_in);
+                    traits->to_float(gu_q.data() + ((size_t) e * 2 * cfg.n_ff + cfg.n_ff + r) * in_rb,
+                                     up_dq.data() + ((size_t) e * cfg.n_ff + r) * cfg.n_in, cfg.n_in);
+                }
+            }
+            w_gu.type  = cfg.w_type;
+            w_gu.ne[0] = cfg.n_in; w_gu.ne[1] = 2 * cfg.n_ff; w_gu.ne[2] = n_expert; w_gu.ne[3] = 1;
+            w_gu.nb[0] = ggml_type_size(cfg.w_type);
+            w_gu.nb[1] = in_rb;
+            w_gu.nb[2] = in_rb * 2 * cfg.n_ff;
+            w_gu.nb[3] = w_gu.nb[2] * n_expert;
+            w_gu.data  = gu_q.data();
+        } else {
+            gate_q.resize(in_rb * cfg.n_ff * n_expert);
+            up_q.resize(in_rb * cfg.n_ff * n_expert);
+            ggml_quantize_chunk(cfg.w_type, gate_f32.data(), gate_q.data(), 0, cfg.n_ff * n_expert, cfg.n_in, nullptr);
+            ggml_quantize_chunk(cfg.w_type, up_f32.data(),   up_q.data(),   0, cfg.n_ff * n_expert, cfg.n_in, nullptr);
+            for (int64_t r = 0; r < (int64_t) cfg.n_ff * n_expert; ++r) {
+                traits->to_float(gate_q.data() + (size_t) r * in_rb, gate_dq.data() + (size_t) r * cfg.n_in, cfg.n_in);
+                traits->to_float(up_q.data()   + (size_t) r * in_rb, up_dq.data()   + (size_t) r * cfg.n_in, cfg.n_in);
+            }
+            w_gate.type  = cfg.w_type;
+            w_gate.ne[0] = cfg.n_in; w_gate.ne[1] = cfg.n_ff; w_gate.ne[2] = n_expert; w_gate.ne[3] = 1;
+            w_gate.nb[0] = ggml_type_size(cfg.w_type);
+            w_gate.nb[1] = in_rb;
+            w_gate.nb[2] = in_rb * cfg.n_ff;
+            w_gate.nb[3] = w_gate.nb[2] * n_expert;
+            w_gate.data  = gate_q.data();
+
+            w_up = w_gate;
+            w_up.data = up_q.data();
+        }
+
+        w_down.type  = cfg.w_type;
+        w_down.ne[0] = cfg.n_ff; w_down.ne[1] = cfg.n_out; w_down.ne[2] = n_expert; w_down.ne[3] = 1;
+        w_down.nb[0] = ggml_type_size(cfg.w_type);
+        w_down.nb[1] = ff_rb;
+        w_down.nb[2] = ff_rb * cfg.n_out;
+        w_down.nb[3] = w_down.nb[2] * n_expert;
+        w_down.data  = down_q.data();
+
+        if (!llama_moe_mxfp4_pool::supports_weighted(
+                cfg.fused_gu ? nullptr : &w_up,
+                cfg.fused_gu ? nullptr : &w_gate,
+                cfg.fused_gu ? &w_gu : nullptr,
+                &w_down, cfg.ffn_op, get_traits_cpu)) {
+            err = std::string(cfg.name) + ": supports_weighted returned false";
+            return TEST_FAIL;
+        }
+
+        std::vector<float> ref((size_t) cfg.n_out * n_tok, 0.0f);
+        std::vector<float> hid(cfg.n_ff);
+        for (const auto & p : pairs) {
+            const float * x  = input.data()   + (size_t) p.local_tok * cfg.n_in;
+            const float * wg = gate_dq.data() + (size_t) p.expert_id * cfg.n_ff * cfg.n_in;
+            const float * wu = up_dq.data()   + (size_t) p.expert_id * cfg.n_ff * cfg.n_in;
+            const float * wd = down_dq.data() + (size_t) p.expert_id * cfg.n_out * cfg.n_ff;
+            for (int32_t j = 0; j < cfg.n_ff; ++j) {
+                float gv = 0.0f, uv = 0.0f;
+                for (int32_t i = 0; i < cfg.n_in; ++i) {
+                    gv += wg[(size_t) j * cfg.n_in + i] * x[i];
+                    uv += wu[(size_t) j * cfg.n_in + i] * x[i];
+                }
+                float a = 0.0f;
+                if (cfg.ffn_op == LLAMA_MOE_TAIL_OP_SILU) {
+                    a = (gv / (1.0f + std::exp(-gv))) * uv;
+                } else if (cfg.ffn_op == LLAMA_MOE_TAIL_OP_GELU) {
+                    a = (0.5f * gv * (1.0f + std::tanh(0.7978845608028654f * gv * (1.0f + 0.044715f * gv * gv)))) * uv;
+                }
+                hid[j] = a;
+            }
+            float * y = ref.data() + (size_t) p.local_tok * cfg.n_out;
+            for (int32_t r = 0; r < cfg.n_out; ++r) {
+                float s = 0.0f;
+                for (int32_t j = 0; j < cfg.n_ff; ++j) {
+                    s += wd[(size_t) r * cfg.n_ff + j] * hid[j];
+                }
+                y[r] += p.weight * s;
+            }
+        }
+
+        for (int32_t n_threads : { 1, 4 }) {
+            std::vector<float> out((size_t) cfg.n_out * n_tok, -99.0f);
+            llama_moe_mxfp4_weighted_spec ws = {};
+            ws.w_up           = cfg.fused_gu ? nullptr : &w_up;
+            ws.w_gate         = cfg.fused_gu ? nullptr : &w_gate;
+            ws.w_gate_up      = cfg.fused_gu ? &w_gu : nullptr;
+            ws.w_down         = &w_down;
+            ws.input          = input.data();
+            ws.pairs          = pairs.data();
+            ws.n_pairs        = (int32_t) pairs.size();
+            ws.output         = out.data();
+            ws.n_in           = cfg.n_in;
+            ws.n_ff           = cfg.n_ff;
+            ws.n_out          = cfg.n_out;
+            ws.n_tok          = n_tok;
+            ws.ffn_op         = cfg.ffn_op;
+            ws.get_traits_cpu = get_traits_cpu;
+            pool.run_weighted(ws, n_threads);
+
+            double err2 = 0.0, ref2 = 0.0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                const double d = (double) out[i] - (double) ref[i];
+                err2 += d * d;
+                ref2 += (double) ref[i] * (double) ref[i];
+            }
+            const double nmse = ref2 > 0.0 ? err2 / ref2 : err2;
+            if (!(nmse <= 1e-3)) {
+                err = std::string(cfg.name) + " (threads=" + std::to_string(n_threads) + "): NMSE " + std::to_string(nmse);
+                return TEST_FAIL;
+            }
+        }
+    }
+
+    return TEST_OK;
+}
+
 int main(void) {
     ggml_backend_load_all();
     llama_backend_init();
@@ -1320,6 +1515,26 @@ int main(void) {
         }
         if (n_skip > 0) {
             printf("  %d of %d not supported\n", n_skip, (int) tests.size());
+        }
+    }
+
+    llama_moe_get_type_traits_cpu_fn cpu_traits_fn = nullptr;
+    if (ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) {
+        if (ggml_backend_reg_t cpu_reg = ggml_backend_dev_backend_reg(cpu_dev)) {
+            cpu_traits_fn = (llama_moe_get_type_traits_cpu_fn) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_get_type_traits_cpu");
+        }
+    }
+    {
+        std::string err;
+        const test_result r = test_generic_prefill_tail_weighted(cpu_traits_fn, err);
+        if (r == TEST_OK) {
+            printf("Host SIMD vec_dot MoE pool\n  run_weighted (3-matrix/fused Q4_K, Q6_K, MXFP4): OK\n");
+            n_ok++;
+        } else if (r == TEST_FAIL) {
+            printf("Host SIMD vec_dot MoE pool\n  run_weighted (3-matrix/fused Q4_K, Q6_K, MXFP4): FAIL\n    %s\n", err.c_str());
+            n_fail++;
+        } else {
+            printf("Host SIMD vec_dot MoE pool\n  run_weighted (3-matrix/fused Q4_K, Q6_K, MXFP4): skipped (not supported)\n");
         }
     }
 

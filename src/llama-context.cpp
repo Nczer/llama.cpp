@@ -683,39 +683,50 @@ llama_context::llama_context(
             throw std::runtime_error("the experts that are not in host memory need a MoE cache (moe_cache_size > 0)");
         }
 
-        // Probe hybrid CPU-GPU prefill tail offload capability (AVX-512 MXFP4 pool + CUDA gather/scatter-add)
-        if (!model.no_alloc() && moe_cache && llama_moe_mxfp4_pool::supported() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
-            for (ggml_backend_t b : backend_ptrs) {
-                ggml_backend_dev_t dev = ggml_backend_get_device(b);
-                if (dev == nullptr || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
-                    continue;
+        // Probe hybrid CPU-GPU prefill tail offload capability (AVX-512 MXFP4 fast path + generic ggml-cpu vec_dot + CUDA gather/scatter-add)
+        if (!model.no_alloc() && moe_cache && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
+            llama_moe_get_type_traits_cpu_fn cpu_traits_fn = nullptr;
+            if (ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) {
+                if (ggml_backend_reg_t cpu_reg = ggml_backend_dev_backend_reg(cpu_dev)) {
+                    cpu_traits_fn = (llama_moe_get_type_traits_cpu_fn) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_get_type_traits_cpu");
                 }
-                ggml_backend_buffer_type_t hbuft = ggml_backend_dev_host_buffer_type(dev);
-                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
-                auto gfn = reg ? (prefill_tail_state::gather_rows_f32_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_ashlar_gather_rows_f32_async") : nullptr;
-                if (hbuft == nullptr || gfn == nullptr) {
-                    continue;
-                }
-                ggml_init_params gp = { 4 * ggml_tensor_overhead(), nullptr, true };
-                ggml_context_ptr pctx(ggml_init(gp));
-                ggml_tensor * dummy = pctx ? ggml_new_tensor_2d(pctx.get(), GGML_TYPE_F32, 64, 1) : nullptr;
-                ggml_tensor * probe = dummy ? ggml_custom_inplace(pctx.get(), dummy, nullptr, 0, nullptr, 1,
-                        const_cast<char *>("ggml_internal_prefill_tail_add")) : nullptr;
-                if (probe != nullptr) {
-                    const int64_t acq_addr = (intptr_t) &prefill_tail_acquire_cb;
-                    memcpy(&probe->op_params[GGML_INTERNAL_OP_PARAMS + 0], &acq_addr, sizeof(acq_addr));
-                }
-                if (probe != nullptr && ggml_backend_supports_op(b, probe)) {
-                    prefill_tail.slots[0].ev_done.reset(ggml_backend_event_new(dev));
-                    prefill_tail.slots[1].ev_done.reset(ggml_backend_event_new(dev));
-                    if (prefill_tail.slots[0].ev_done && prefill_tail.slots[1].ev_done) {
-                        prefill_tail.primary_gpu = b;
-                        prefill_tail.host_buft   = hbuft;
-                        prefill_tail.gather_fn   = gfn;
-                        prefill_tail.ok          = true;
-                        LLAMA_LOG_INFO("%s: hybrid CPU-GPU MXFP4 prefill tail offload enabled on %s\n",
-                            __func__, ggml_backend_name(b));
-                        break;
+            }
+            if (llama_moe_mxfp4_pool::supported() || cpu_traits_fn != nullptr) {
+                for (ggml_backend_t b : backend_ptrs) {
+                    ggml_backend_dev_t dev = ggml_backend_get_device(b);
+                    if (dev == nullptr || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+                        continue;
+                    }
+                    ggml_backend_buffer_type_t hbuft = ggml_backend_dev_host_buffer_type(dev);
+                    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+                    auto gfn = reg ? (prefill_tail_state::gather_rows_f32_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_ashlar_gather_rows_f32_async") : nullptr;
+                    if (hbuft == nullptr || gfn == nullptr) {
+                        continue;
+                    }
+                    ggml_init_params gp = { 4 * ggml_tensor_overhead(), nullptr, true };
+                    ggml_context_ptr pctx(ggml_init(gp));
+                    ggml_tensor * dummy = pctx ? ggml_new_tensor_2d(pctx.get(), GGML_TYPE_F32, 64, 1) : nullptr;
+                    ggml_tensor * probe = dummy ? ggml_custom_inplace(pctx.get(), dummy, nullptr, 0, nullptr, 1,
+                            const_cast<char *>("ggml_internal_prefill_tail_add")) : nullptr;
+                    if (probe != nullptr) {
+                        const int64_t acq_addr = (intptr_t) &prefill_tail_acquire_cb;
+                        memcpy(&probe->op_params[GGML_INTERNAL_OP_PARAMS + 0], &acq_addr, sizeof(acq_addr));
+                    }
+                    if (probe != nullptr && ggml_backend_supports_op(b, probe)) {
+                        prefill_tail.slots[0].ev_done.reset(ggml_backend_event_new(dev));
+                        prefill_tail.slots[1].ev_done.reset(ggml_backend_event_new(dev));
+                        if (prefill_tail.slots[0].ev_done && prefill_tail.slots[1].ev_done) {
+                            prefill_tail.primary_gpu    = b;
+                            prefill_tail.host_buft      = hbuft;
+                            prefill_tail.gather_fn      = gfn;
+                            prefill_tail.get_traits_cpu = cpu_traits_fn;
+                            prefill_tail.ok             = true;
+                            LLAMA_LOG_INFO("%s: hybrid CPU-GPU MoE prefill tail offload enabled on %s (avx512_mxfp4=%s, generic_vec_dot=%s)\n",
+                                __func__, ggml_backend_name(b),
+                                llama_moe_mxfp4_pool::supported() ? "yes" : "no",
+                                cpu_traits_fn != nullptr ? "yes" : "no");
+                            break;
+                        }
                     }
                 }
             }
@@ -4062,9 +4073,11 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                         return (e && *e) ? std::max(0, std::atoi(e)) : 2048;
                     }();
 
+                    const ggml_tensor * tl_up_t = tl.gate_up_exps != nullptr ? tl.gate_up_exps : tl.up_exps;
                     if (max_exp > 0 && max_tok > 0 && (max_unpin > 0 || max_pin > 0) &&
-                            tl.ids_base == ids && tl.up_exps != nullptr && tl.down_exps != nullptr &&
+                            tl.ids_base == ids && tl_up_t != nullptr && tl.down_exps != nullptr &&
                             tl.cur_base != nullptr && tl.w_base != nullptr &&
+                            llama_moe_mxfp4_pool::supports_weighted(tl.up_exps, tl.gate_exps, tl.gate_up_exps, tl.down_exps, tl.ffn_op, pt.get_traits_cpu) &&
                             ggml_is_contiguous(ids) && ggml_is_contiguous(tl.cur_base) && ggml_is_contiguous(tl.w_base)) {
                         struct cand_t { int32_t e; int32_t cnt; bool unpin; };
                         std::vector<cand_t> cands;
@@ -4165,17 +4178,21 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                                     });
 
                                     llama_moe_mxfp4_weighted_spec wspec;
-                                    wspec.w_up       = tl.up_exps;
-                                    wspec.w_down     = tl.down_exps;
-                                    wspec.input      = sl.cur_buf;
-                                    wspec.pairs      = pt.pairs.data();
-                                    wspec.n_pairs    = (int32_t) pt.pairs.size();
-                                    wspec.output     = sl.out_buf;
-                                    wspec.n_in       = (int32_t) tl.up_exps->ne[0];
-                                    wspec.n_ff       = (int32_t) tl.up_exps->ne[1];
-                                    wspec.n_out      = (int32_t) tl.down_exps->ne[1];
-                                    wspec.n_tok      = n_sel;
-                                    wspec.relu_clamp = tl.relu_clamp;
+                                    wspec.w_up           = tl.up_exps;
+                                    wspec.w_gate         = tl.gate_exps;
+                                    wspec.w_gate_up      = tl.gate_up_exps;
+                                    wspec.w_down         = tl.down_exps;
+                                    wspec.input          = sl.cur_buf;
+                                    wspec.pairs          = pt.pairs.data();
+                                    wspec.n_pairs        = (int32_t) pt.pairs.size();
+                                    wspec.output         = sl.out_buf;
+                                    wspec.n_in           = (int32_t) tl_up_t->ne[0];
+                                    wspec.n_ff           = (int32_t) tl.down_exps->ne[0];
+                                    wspec.n_out          = (int32_t) tl.down_exps->ne[1];
+                                    wspec.n_tok          = n_sel;
+                                    wspec.relu_clamp     = tl.relu_clamp;
+                                    wspec.ffn_op         = tl.ffn_op;
+                                    wspec.get_traits_cpu = pt.get_traits_cpu;
 
                                     pt.active_il   = tl.il;
                                     pt.active_slot = sidx;

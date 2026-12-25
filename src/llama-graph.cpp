@@ -2862,21 +2862,33 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         const char * e = std::getenv("LLAMA_MOE_PREFILL_TAIL_CPU");
         return e == nullptr || *e == '\0' || std::atoi(e) != 0;
     }();
+    const int32_t tail_ffn_op = [&]() -> int32_t {
+        switch (type_op) {
+            case LLM_FFN_RELU_SQR: return (gate_exps == nullptr && gate_up_exps == nullptr) ? 0 : -1;
+            case LLM_FFN_SILU:     return 1;
+            case LLM_FFN_GELU:     return 2;
+            case LLM_FFN_GELU_ERF: return 3;
+            case LLM_FFN_RELU:     return 4;
+            default:               return -1;
+        }
+    }();
+    const bool has_swiglu_clamp = (type_op == LLM_FFN_SILU && gate_exps != nullptr && il >= 0 &&
+            (size_t) il < hparams.swiglu_clamp_exp.size() && hparams.swiglu_clamp_exp[il] > 1e-6f);
+    const ggml_tensor * tail_up_t = gate_up_exps != nullptr ? gate_up_exps : up_exps;
     const bool use_prefill_tail = prefill_tail_en &&
             prefill_tail_acquire != nullptr && prefill_tail_user != nullptr &&
             cache.slots == nullptr && down_is_host &&
-            up_exps != nullptr && gate_exps == nullptr && gate_up_exps == nullptr &&
-            up_exps->type == GGML_TYPE_MXFP4 && down_exps->type == GGML_TYPE_MXFP4 &&
-            type_op == LLM_FFN_RELU_SQR &&
+            tail_up_t != nullptr && tail_ffn_op >= 0 && !has_swiglu_clamp &&
             !weight_before_ffn && !post_exp_norm &&
-            !up_exps_b && !down_exps_b &&
+            !up_exps_b && !gate_exps_b && !gate_up_exps_b && !down_exps_b &&
             loras->empty() && selected_experts_in == nullptr &&
             n_tokens > 32 &&
             cur->ne[1] == 1 && cur->ne[2] == n_tokens &&
             selected_experts->ne[1] == n_tokens && weights->ne[2] == n_tokens &&
-            up_exps->ne[0] % 64 == 0 && up_exps->ne[1] % 64 == 0 && down_exps->ne[1] % 32 == 0;
+            (gate_up_exps == nullptr || gate_up_exps->ne[1] == 2 * down_exps->ne[0]) &&
+            (gate_up_exps != nullptr || up_exps->ne[1] == down_exps->ne[0]);
     auto attach_prefill_tail = [&](ggml_tensor * moe_out, ggml_tensor * cur_b, ggml_tensor * ids_b, ggml_tensor * w_b) -> ggml_tensor * {
-        res->prefill_tail_layers[ids_b] = { il, up_exps, down_exps, cur_b, ids_b, w_b, hparams.relu_clamp };
+        res->prefill_tail_layers[ids_b] = { il, up_exps, gate_exps, gate_up_exps, down_exps, cur_b, ids_b, w_b, hparams.relu_clamp, tail_ffn_op };
         ggml_tensor * targs[] = { cur_b, ids_b, w_b };
         ggml_tensor * tail_node = ggml_custom_inplace(ctx0, moe_out, targs, 3, nullptr, 1,
                 const_cast<char *>("ggml_internal_prefill_tail_add"));

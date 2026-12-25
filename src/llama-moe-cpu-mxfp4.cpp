@@ -305,6 +305,79 @@ struct ExpertGroup {
     float   weight[kMaxTokens];
 };
 
+constexpr int32_t kGenRowTile = 32;
+
+static inline float apply_tail_act(int32_t ffn_op, bool has_gate, float g, float u, float relu_clamp) {
+    switch (ffn_op) {
+        case LLAMA_MOE_TAIL_OP_RELU_SQR: {
+            float x = u;
+            if (relu_clamp > 0.0f) {
+                x = relu_clamp * std::tanh(x / relu_clamp);
+            }
+            return x > 0.0f ? x * x : 0.0f;
+        }
+        case LLAMA_MOE_TAIL_OP_SILU: {
+            const float x = has_gate ? g : u;
+            const float a = x / (1.0f + std::exp(-x));
+            return has_gate ? a * u : a;
+        }
+        case LLAMA_MOE_TAIL_OP_GELU: {
+            const float x = has_gate ? g : u;
+            const float a = 0.5f * x * (1.0f + std::tanh(0.7978845608028654f * x * (1.0f + 0.044715f * x * x)));
+            return has_gate ? a * u : a;
+        }
+        case LLAMA_MOE_TAIL_OP_GELU_ERF: {
+            const float x = has_gate ? g : u;
+            const float a = 0.5f * x * (1.0f + std::erff(x * 0.7071067811865475f));
+            return has_gate ? a * u : a;
+        }
+        case LLAMA_MOE_TAIL_OP_RELU: {
+            const float x = has_gate ? g : u;
+            const float a = x > 0.0f ? x : 0.0f;
+            return has_gate ? a * u : a;
+        }
+        default:
+            return 0.0f;
+    }
+}
+
+static bool check_vec_dot_support(ggml_type w_type, int64_t row_len, llama_moe_get_type_traits_cpu_fn get_traits_cpu) {
+    if (!get_traits_cpu) {
+        return false;
+    }
+    const auto * tc = get_traits_cpu(w_type);
+    if (!tc || !tc->vec_dot) {
+        return false;
+    }
+    const int64_t w_blck = ggml_blck_size(w_type);
+    const int64_t q_blck = ggml_blck_size(tc->vec_dot_type);
+    if (w_blck <= 0 || q_blck <= 0 || (row_len % w_blck) != 0 || (row_len % q_blck) != 0) {
+        return false;
+    }
+    if (tc->vec_dot_type != GGML_TYPE_F32) {
+        const auto * qtc = get_traits_cpu(tc->vec_dot_type);
+        if (!qtc || !qtc->from_float) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static inline void scatter_add_weighted(float * dst, const float * src, float w, int32_t n) {
+    int32_t r = 0;
+#if LLAMA_MOE_MXFP4_AVX512
+    const __m512 vw = _mm512_set1_ps(w);
+    for (; r + 15 < n; r += 16) {
+        const __m512 a = _mm512_loadu_ps(dst + r);
+        const __m512 b = _mm512_loadu_ps(src + r);
+        _mm512_storeu_ps(dst + r, _mm512_fmadd_ps(vw, b, a));
+    }
+#endif
+    for (; r < n; ++r) {
+        dst[r] += w * src[r];
+    }
+}
+
 } // namespace
 
 struct llama_moe_mxfp4_pool::impl {
@@ -335,6 +408,26 @@ struct llama_moe_mxfp4_pool::impl {
     int32_t down_tiles_per_exp = 0;
     int32_t in_blocks          = 0;
     int32_t ff_blocks          = 0;
+
+    // Generic vec_dot prefill-tail state (3-matrix / K-quants / non-MXFP4)
+    llama_moe_mxfp4_weighted_spec gen_ws;
+    const ggml_type_traits_cpu *  gen_up_tc       = nullptr;
+    const ggml_type_traits_cpu *  gen_gate_tc     = nullptr;
+    const ggml_type_traits_cpu *  gen_down_tc     = nullptr;
+    ggml_from_float_t             gen_in_up_qfn   = nullptr;
+    ggml_from_float_t             gen_in_gate_qfn = nullptr;
+    ggml_from_float_t             gen_hid_qfn     = nullptr;
+    size_t                        gen_in_up_rb    = 0;
+    size_t                        gen_in_gate_rb  = 0;
+    size_t                        gen_hid_rb      = 0;
+    bool                          gen_share_in_q  = true;
+    std::vector<uint8_t>          gen_in_up_q;
+    std::vector<uint8_t>          gen_in_gate_q;
+    std::vector<float>            gen_hid_f32;
+    std::vector<uint8_t>          gen_hid_q;
+    int32_t                       gen_up_tiles    = 0;
+    int32_t                       gen_down_tiles  = 0;
+    int32_t                       gen_ng          = 0;
 
     ~impl() {
         shutdown();
@@ -375,6 +468,113 @@ struct llama_moe_mxfp4_pool::impl {
     }
 
     void do_task(int32_t ph, int32_t idx) {
+        if (ph == 10) {
+            if (idx < quant_n_tok) {
+                const float * x = gen_ws.input + (size_t) idx * (size_t) gen_ws.n_in;
+                if (gen_in_up_qfn) {
+                    gen_in_up_qfn(x, gen_in_up_q.data() + (size_t) idx * gen_in_up_rb, gen_ws.n_in);
+                }
+                if (!gen_share_in_q && gen_in_gate_qfn) {
+                    gen_in_gate_qfn(x, gen_in_gate_q.data() + (size_t) idx * gen_in_gate_rb, gen_ws.n_in);
+                }
+            }
+            return;
+        }
+        if (ph == 11) {
+            const int32_t g_idx  = idx / gen_up_tiles;
+            const int32_t tile   = idx % gen_up_tiles;
+            const ExpertGroup & g = groups[g_idx];
+            const int32_t row0   = tile * kGenRowTile;
+            const int32_t n_rows = std::min(kGenRowTile, gen_ws.n_ff - row0);
+            const bool fused_gu  = gen_ws.w_gate_up != nullptr;
+            const bool has_gate  = fused_gu || gen_ws.w_gate != nullptr;
+
+            const ggml_tensor * t_up   = fused_gu ? gen_ws.w_gate_up : gen_ws.w_up;
+            const ggml_tensor * t_gate = fused_gu ? gen_ws.w_gate_up : gen_ws.w_gate;
+            const uint8_t * up_base   = (const uint8_t *) t_up->data + (size_t) g.expert_id * t_up->nb[2]
+                                      + (fused_gu ? (size_t) gen_ws.n_ff * t_up->nb[1] : 0u);
+            const uint8_t * gate_base = has_gate
+                ? (const uint8_t *) t_gate->data + (size_t) g.expert_id * t_gate->nb[2]
+                : nullptr;
+
+            const void * in_up_ptrs[kMaxTokens];
+            const void * in_gate_ptrs[kMaxTokens];
+            float      * hid_ptrs[kMaxTokens];
+            for (int t = 0; t < g.nt; ++t) {
+                const size_t ti = (size_t) g.tok[t];
+                in_up_ptrs[t] = gen_in_up_qfn
+                    ? (const void *) (gen_in_up_q.data() + ti * gen_in_up_rb)
+                    : (const void *) (gen_ws.input + ti * (size_t) gen_ws.n_in);
+                if (has_gate) {
+                    in_gate_ptrs[t] = gen_share_in_q
+                        ? in_up_ptrs[t]
+                        : (gen_in_gate_qfn
+                            ? (const void *) (gen_in_gate_q.data() + ti * gen_in_gate_rb)
+                            : (const void *) (gen_ws.input + ti * (size_t) gen_ws.n_in));
+                }
+                hid_ptrs[t] = gen_hid_f32.data() + (size_t) g.slot[t] * (size_t) gen_ws.n_ff;
+            }
+
+            const ggml_vec_dot_t up_vd   = gen_up_tc->vec_dot;
+            const ggml_vec_dot_t gate_vd = has_gate ? gen_gate_tc->vec_dot : nullptr;
+            const size_t up_nb1          = t_up->nb[1];
+            const size_t gate_nb1        = has_gate ? t_gate->nb[1] : 0;
+
+            for (int32_t r = row0; r < row0 + n_rows; ++r) {
+                const uint8_t * u_row = up_base + (size_t) r * up_nb1;
+                const uint8_t * g_row = has_gate ? (gate_base + (size_t) r * gate_nb1) : nullptr;
+                for (int t = 0; t < g.nt; ++t) {
+                    float uv = 0.0f;
+                    up_vd(gen_ws.n_in, &uv, 0, u_row, 0, in_up_ptrs[t], 0, 1);
+                    float gv = 0.0f;
+                    if (has_gate) {
+                        gate_vd(gen_ws.n_in, &gv, 0, g_row, 0, in_gate_ptrs[t], 0, 1);
+                    }
+                    hid_ptrs[t][r] = apply_tail_act(gen_ws.ffn_op, has_gate, gv, uv, gen_ws.relu_clamp);
+                }
+            }
+            return;
+        }
+        if (ph == 12) {
+            const int32_t g_idx = idx / kMaxTokens;
+            const int32_t t     = idx % kMaxTokens;
+            if (g_idx < gen_ng && t < groups[g_idx].nt) {
+                const size_t sl = (size_t) groups[g_idx].slot[t];
+                gen_hid_qfn(gen_hid_f32.data() + sl * (size_t) gen_ws.n_ff,
+                            gen_hid_q.data() + sl * gen_hid_rb,
+                            gen_ws.n_ff);
+            }
+            return;
+        }
+        if (ph == 13) {
+            const int32_t g_idx  = idx / gen_down_tiles;
+            const int32_t tile   = idx % gen_down_tiles;
+            const ExpertGroup & g = groups[g_idx];
+            const int32_t row0   = tile * kGenRowTile;
+            const int32_t n_rows = std::min(kGenRowTile, gen_ws.n_out - row0);
+            const uint8_t * down_base = (const uint8_t *) gen_ws.w_down->data + (size_t) g.expert_id * gen_ws.w_down->nb[2];
+            const size_t down_nb1     = gen_ws.w_down->nb[1];
+            const ggml_vec_dot_t down_vd = gen_down_tc->vec_dot;
+
+            const void * hid_q_ptrs[kMaxTokens];
+            float      * out_ptrs[kMaxTokens];
+            for (int t = 0; t < g.nt; ++t) {
+                const size_t sl = (size_t) g.slot[t];
+                hid_q_ptrs[t] = gen_hid_qfn
+                    ? (const void *) (gen_hid_q.data() + sl * gen_hid_rb)
+                    : (const void *) (gen_hid_f32.data() + sl * (size_t) gen_ws.n_ff);
+                out_ptrs[t] = tmp_out.data() + sl * (size_t) gen_ws.n_out;
+            }
+            for (int32_t r = row0; r < row0 + n_rows; ++r) {
+                const uint8_t * d_row = down_base + (size_t) r * down_nb1;
+                for (int t = 0; t < g.nt; ++t) {
+                    float dv = 0.0f;
+                    down_vd(gen_ws.n_ff, &dv, 0, d_row, 0, hid_q_ptrs[t], 0, 1);
+                    out_ptrs[t][r] = dv;
+                }
+            }
+            return;
+        }
 #if LLAMA_MOE_MXFP4_AVX512
         if (ph == 3) {
             if (idx < quant_n_tok) {
@@ -550,12 +750,147 @@ struct llama_moe_mxfp4_pool::impl {
 #endif
     }
 
+    void run_weighted_generic(const llama_moe_mxfp4_weighted_spec & ws, int32_t n_threads) {
+        const bool fused_gu = ws.w_gate_up != nullptr;
+        const bool has_gate = fused_gu || ws.w_gate != nullptr;
+        const ggml_tensor * t_up   = fused_gu ? ws.w_gate_up : ws.w_up;
+        const ggml_tensor * t_gate = fused_gu ? ws.w_gate_up : ws.w_gate;
+        if (!t_up || !ws.w_down || !ws.get_traits_cpu) {
+            return;
+        }
+
+        gen_ws      = ws;
+        gen_up_tc   = ws.get_traits_cpu(t_up->type);
+        gen_gate_tc = has_gate ? ws.get_traits_cpu(t_gate->type) : nullptr;
+        gen_down_tc = ws.get_traits_cpu(ws.w_down->type);
+        if (!gen_up_tc || !gen_up_tc->vec_dot || !gen_down_tc || !gen_down_tc->vec_dot ||
+                (has_gate && (!gen_gate_tc || !gen_gate_tc->vec_dot))) {
+            return;
+        }
+
+        const ggml_type up_vdt   = gen_up_tc->vec_dot_type;
+        const ggml_type gate_vdt = has_gate ? gen_gate_tc->vec_dot_type : up_vdt;
+        const ggml_type down_vdt = gen_down_tc->vec_dot_type;
+
+        gen_in_up_qfn   = up_vdt != GGML_TYPE_F32 ? ws.get_traits_cpu(up_vdt)->from_float : nullptr;
+        gen_share_in_q  = !has_gate || (gate_vdt == up_vdt);
+        gen_in_gate_qfn = (!gen_share_in_q && gate_vdt != GGML_TYPE_F32) ? ws.get_traits_cpu(gate_vdt)->from_float : nullptr;
+        gen_hid_qfn     = down_vdt != GGML_TYPE_F32 ? ws.get_traits_cpu(down_vdt)->from_float : nullptr;
+
+        gen_in_up_rb   = gen_in_up_qfn   ? ggml_row_size(up_vdt,   ws.n_in) : 0;
+        gen_in_gate_rb = gen_in_gate_qfn ? ggml_row_size(gate_vdt, ws.n_in) : 0;
+        gen_hid_rb     = gen_hid_qfn     ? ggml_row_size(down_vdt, ws.n_ff) : 0;
+
+        if (gen_in_up_rb > 0) {
+            const size_t need = (size_t) ws.n_tok * gen_in_up_rb;
+            if (gen_in_up_q.size() < need) {
+                gen_in_up_q.resize(need);
+            }
+        }
+        if (gen_in_gate_rb > 0) {
+            const size_t need = (size_t) ws.n_tok * gen_in_gate_rb;
+            if (gen_in_gate_q.size() < need) {
+                gen_in_gate_q.resize(need);
+            }
+        }
+
+        ensure_workers(std::max(0, n_threads - 1));
+
+        // Quantize gathered input tokens once
+        if (gen_in_up_qfn || (!gen_share_in_q && gen_in_gate_qfn)) {
+            if (ws.n_tok >= 8 && n_workers > 0) {
+                quant_n_tok = ws.n_tok;
+                dispatch_phase(10, ws.n_tok);
+            } else {
+                for (int32_t t = 0; t < ws.n_tok; ++t) {
+                    const float * x = ws.input + (size_t) t * (size_t) ws.n_in;
+                    if (gen_in_up_qfn) {
+                        gen_in_up_qfn(x, gen_in_up_q.data() + (size_t) t * gen_in_up_rb, ws.n_in);
+                    }
+                    if (!gen_share_in_q && gen_in_gate_qfn) {
+                        gen_in_gate_qfn(x, gen_in_gate_q.data() + (size_t) t * gen_in_gate_rb, ws.n_in);
+                    }
+                }
+            }
+        }
+
+        all_groups.clear();
+        for (int32_t p = 0; p < ws.n_pairs; ++p) {
+            const auto & pr = ws.pairs[p];
+            if (all_groups.empty() || all_groups.back().expert_id != pr.expert_id || all_groups.back().nt >= kMaxTokens) {
+                ExpertGroup g;
+                g.expert_id = pr.expert_id;
+                g.nt = 0;
+                all_groups.push_back(g);
+            }
+            ExpertGroup & g = all_groups.back();
+            g.tok[g.nt]    = pr.local_tok;
+            g.weight[g.nt] = pr.weight;
+            g.nt++;
+        }
+
+        gen_up_tiles   = (ws.n_ff  + kGenRowTile - 1) / kGenRowTile;
+        gen_down_tiles = (ws.n_out + kGenRowTile - 1) / kGenRowTile;
+
+        constexpr size_t kBatchGroups = 64;
+        const size_t max_b = std::min(kBatchGroups, all_groups.size());
+        const size_t max_slots = max_b * kMaxTokens;
+        if (gen_hid_f32.size() < max_slots * (size_t) ws.n_ff) {
+            gen_hid_f32.resize(max_slots * (size_t) ws.n_ff);
+        }
+        if (gen_hid_rb > 0 && gen_hid_q.size() < max_slots * gen_hid_rb) {
+            gen_hid_q.resize(max_slots * gen_hid_rb);
+        }
+        if (tmp_out.size() < max_slots * (size_t) ws.n_out) {
+            tmp_out.resize(max_slots * (size_t) ws.n_out);
+        }
+
+        for (size_t g0 = 0; g0 < all_groups.size(); g0 += kBatchGroups) {
+            const size_t ng = std::min(kBatchGroups, all_groups.size() - g0);
+            gen_ng = (int32_t) ng;
+            groups.assign(all_groups.begin() + g0, all_groups.begin() + g0 + ng);
+            for (size_t gi = 0; gi < ng; ++gi) {
+                for (int t = 0; t < groups[gi].nt; ++t) {
+                    groups[gi].slot[t] = (int32_t) (gi * kMaxTokens + (size_t) t);
+                }
+            }
+            dispatch_phase(11, (int32_t) ng * gen_up_tiles);
+            if (gen_hid_qfn) {
+                dispatch_phase(12, (int32_t) (ng * kMaxTokens));
+            }
+            dispatch_phase(13, (int32_t) ng * gen_down_tiles);
+
+            for (size_t gi = 0; gi < ng; ++gi) {
+                const ExpertGroup & g = groups[gi];
+                for (int t = 0; t < g.nt; ++t) {
+                    const float   w   = g.weight[t];
+                    const float * src = tmp_out.data() + (size_t) g.slot[t] * (size_t) ws.n_out;
+                    float       * dst = ws.output + (size_t) g.tok[t] * (size_t) ws.n_out;
+                    scatter_add_weighted(dst, src, w, ws.n_out);
+                }
+            }
+        }
+    }
+
     void run_weighted(const llama_moe_mxfp4_weighted_spec & ws, int32_t n_threads) {
-#if LLAMA_MOE_MXFP4_AVX512
         if (ws.n_pairs <= 0 || ws.n_tok <= 0) {
             return;
         }
         std::memset(ws.output, 0, (size_t) ws.n_tok * (size_t) ws.n_out * sizeof(float));
+
+        const bool use_mxfp4_fast =
+                ws.w_gate == nullptr && ws.w_gate_up == nullptr &&
+                ws.w_up != nullptr && ws.w_down != nullptr &&
+                ws.w_up->type == GGML_TYPE_MXFP4 && ws.w_down->type == GGML_TYPE_MXFP4 &&
+                ws.ffn_op == LLAMA_MOE_TAIL_OP_RELU_SQR &&
+                (ws.n_in % 64) == 0 && (ws.n_ff % 64) == 0 &&
+                llama_moe_mxfp4_pool::supported();
+
+        if (!use_mxfp4_fast) {
+            run_weighted_generic(ws, n_threads);
+            return;
+        }
+#if LLAMA_MOE_MXFP4_AVX512
 
         spec.w_up       = ws.w_up;
         spec.w_down     = ws.w_down;
@@ -669,6 +1004,54 @@ bool llama_moe_mxfp4_pool::supported() {
 #else
     return false;
 #endif
+}
+
+bool llama_moe_mxfp4_pool::supports_weighted(
+        const ggml_tensor * w_up,
+        const ggml_tensor * w_gate,
+        const ggml_tensor * w_gate_up,
+        const ggml_tensor * w_down,
+        int32_t ffn_op,
+        llama_moe_get_type_traits_cpu_fn get_traits_cpu) {
+    if (w_down == nullptr) {
+        return false;
+    }
+    if (ffn_op < LLAMA_MOE_TAIL_OP_RELU_SQR || ffn_op > LLAMA_MOE_TAIL_OP_RELU) {
+        return false;
+    }
+    const bool fused_gu = w_gate_up != nullptr;
+    const ggml_tensor * t_up = fused_gu ? w_gate_up : w_up;
+    if (t_up == nullptr) {
+        return false;
+    }
+    const int64_t n_in = t_up->ne[0];
+    const int64_t n_ff = w_down->ne[0];
+    if (fused_gu && t_up->ne[1] != 2 * n_ff) {
+        return false;
+    }
+    if (!fused_gu && t_up->ne[1] != n_ff) {
+        return false;
+    }
+    if (!fused_gu && w_gate != nullptr && (w_gate->ne[0] != n_in || w_gate->ne[1] != n_ff)) {
+        return false;
+    }
+    if (w_gate == nullptr && w_gate_up == nullptr &&
+            t_up->type == GGML_TYPE_MXFP4 && w_down->type == GGML_TYPE_MXFP4 &&
+            ffn_op == LLAMA_MOE_TAIL_OP_RELU_SQR &&
+            (n_in % 64) == 0 && (n_ff % 64) == 0 &&
+            supported()) {
+        return true;
+    }
+    if (!check_vec_dot_support(t_up->type, n_in, get_traits_cpu)) {
+        return false;
+    }
+    if (!fused_gu && w_gate != nullptr && !check_vec_dot_support(w_gate->type, n_in, get_traits_cpu)) {
+        return false;
+    }
+    if (!check_vec_dot_support(w_down->type, n_ff, get_traits_cpu)) {
+        return false;
+    }
+    return true;
 }
 
 void llama_moe_mxfp4_pool::run(const llama_moe_mxfp4_spec & spec, int32_t n_threads) {

@@ -921,13 +921,16 @@ using llm_prefill_tail_acquire_fn = bool (*)(void * user, int32_t il, llm_prefil
 using llm_prefill_tail_release_fn = void (*)(void * user, int32_t il);
 
 struct llm_prefill_tail_layer {
-    int32_t             il         = -1;
-    const ggml_tensor * up_exps    = nullptr;
-    const ggml_tensor * down_exps  = nullptr;
-    const ggml_tensor * cur_base   = nullptr;
-    ggml_tensor       * ids_base   = nullptr;
-    const ggml_tensor * w_base     = nullptr;
-    float               relu_clamp = 0.0f;
+    int32_t             il           = -1;
+    const ggml_tensor * up_exps      = nullptr;
+    const ggml_tensor * gate_exps    = nullptr;
+    const ggml_tensor * gate_up_exps = nullptr;
+    const ggml_tensor * down_exps    = nullptr;
+    const ggml_tensor * cur_base     = nullptr;
+    ggml_tensor       * ids_base     = nullptr;
+    const ggml_tensor * w_base       = nullptr;
+    float               relu_clamp   = 0.0f;
+    int32_t             ffn_op       = 0;
 };
 
 class llm_graph_result;

@@ -1,4 +1,5 @@
 #include "llama-kv-cache.h"
+#include "llama-kv-cache-iswa.h"
 #include "llama-model.h"
 
 #include <algorithm>
@@ -350,6 +351,37 @@ int main() {
         GGML_ASSERT(kv.get_size() == 16);
         GGML_ASSERT(kv.seq_pos_min(0) == 0 && kv.seq_pos_max(0) == 7);
         GGML_ASSERT(kv.seq_pos_min(1) == 0 && kv.seq_pos_max(1) == 5);
+    }
+
+    // Tiered KV resize on ISWA (non-SWA base resizes while fixed SWA stays bounded)
+    {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        init_model(*model, 2);
+        model->hparams.is_swa_impl[0]    = false;
+        model->hparams.is_swa_impl[1]    = true;
+        model->hparams.n_swa             = 4;
+        model->hparams.swa_type          = LLAMA_SWA_TYPE_STANDARD;
+        model->hparams.n_embd_head_k_swa = 4;
+        model->hparams.n_embd_head_v_swa = 4;
+
+        llama_kv_cache_iswa iswa(*model, false, model->hparams,
+                GGML_TYPE_F16, GGML_TYPE_F16, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, false, true, 256, 1, 8, nullptr, nullptr, nullptr, nullptr);
+        GGML_ASSERT(iswa.get_kv_size() == 256);
+        GGML_ASSERT(iswa.get_swa()->get_size() == 256);
+
+        // Grow base 256 -> 512; SWA stays fixed at 256
+        GGML_ASSERT(iswa.resize_kv(512));
+        GGML_ASSERT(iswa.get_kv_size() == 512);
+        GGML_ASSERT(iswa.get_swa()->get_size() == 256);
+
+        // Reject shrinking below SWA cache size (256)
+        GGML_ASSERT(!iswa.resize_kv(128));
+        GGML_ASSERT(iswa.get_kv_size() == 512);
+
+        // Shrink back 512 -> 256
+        GGML_ASSERT(iswa.resize_kv(256));
+        GGML_ASSERT(iswa.get_kv_size() == 256);
     }
 
     llama_backend_free();

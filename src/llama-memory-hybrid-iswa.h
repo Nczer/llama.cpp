@@ -73,6 +73,11 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
+    uint32_t get_kv_size() const override;
+    uint32_t get_kv_used_max_p1() const override;
+    size_t   kv_bytes_for_size(uint32_t kv_size) const override;
+    bool     resize_kv(uint32_t new_kv_size) override;
+
     // state write/load
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;

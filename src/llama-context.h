@@ -524,10 +524,11 @@ private:
             bool                    ev_pending = false;
         };
 
-        bool                       ok          = false;
-        ggml_backend_t             primary_gpu = nullptr;
-        ggml_backend_buffer_type_t host_buft   = nullptr;
-        gather_rows_f32_fn         gather_fn   = nullptr;
+        bool                             ok             = false;
+        ggml_backend_t                   primary_gpu    = nullptr;
+        ggml_backend_buffer_type_t       host_buft      = nullptr;
+        gather_rows_f32_fn               gather_fn      = nullptr;
+        llama_moe_get_type_traits_cpu_fn get_traits_cpu = nullptr;
         slot_t                     slots[2];
         uint32_t                   next_slot   = 0;
         int32_t                    active_il   = -1;

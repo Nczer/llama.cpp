@@ -52,7 +52,7 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
            llama_memory_t   mem_other,
     const layer_filter_cb & filter,
     const  layer_reuse_cb & reuse,
-    const  layer_share_cb & share) : unified(unified) {
+    const  layer_share_cb & share) : unified(unified), swa_full(swa_full) {
 
     // chain filters
     const layer_filter_cb filter_base = [&](int32_t il) {
@@ -159,6 +159,36 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_iswa::memory_breakdo
         mb[buft_size.first] += buft_size.second;
     }
     return mb;
+}
+
+uint32_t llama_kv_cache_iswa::get_kv_size() const {
+    return kv_base->get_kv_size();
+}
+
+uint32_t llama_kv_cache_iswa::get_kv_used_max_p1() const {
+    return kv_base->get_kv_used_max_p1();
+}
+
+size_t llama_kv_cache_iswa::kv_bytes_for_size(uint32_t kv_size) const {
+    return kv_base->kv_bytes_for_size(kv_size) +
+           kv_swa->kv_bytes_for_size(swa_full ? kv_size : kv_swa->get_size());
+}
+
+bool llama_kv_cache_iswa::resize_kv(uint32_t new_kv_size) {
+    if (!swa_full && new_kv_size < kv_swa->get_size()) {
+        return false;
+    }
+    const uint32_t old_base = kv_base->get_size();
+    if (!kv_base->resize_kv(new_kv_size)) {
+        return false;
+    }
+    if (swa_full) {
+        if (!kv_swa->resize_kv(new_kv_size)) {
+            kv_base->resize_kv(old_base);
+            return false;
+        }
+    }
+    return true;
 }
 
 llama_memory_context_ptr llama_kv_cache_iswa::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
