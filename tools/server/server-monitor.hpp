@@ -871,7 +871,7 @@ main {
 .tab-panel.is-active { display: flex; flex-direction: column; gap: 24px; }
 
 /* ---------- Per-Slot Cards (Basalt .scards style) ---------- */
-.scards { display: grid; gap: 24px 44px; grid-template-columns: minmax(0, 1fr); }
+.scards { display: grid; gap: 24px 32px; grid-template-columns: minmax(0, 1fr); }
 .scards.n2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .scards.n3, .scards.n4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .scard {
@@ -1051,22 +1051,22 @@ main {
 .hw-ch svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
 
 .hw-sys {
-  display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) minmax(0, 1fr);
-  gap: 40px; padding-top: 20px; border-top: 1px solid var(--line-soft);
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 32px; padding-top: 20px; border-top: 1px solid var(--line-soft);
 }
 .hw-col { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.hw-col .sec-hd { margin-bottom: 0; }
 .ram-leg {
-  display: flex; gap: 14px; flex-wrap: wrap; font: 400 11.5px/1.3 var(--lm-mono); color: var(--fg-3);
+  display: flex; gap: 8px 14px; flex-wrap: wrap; font: 400 11.5px/1.3 var(--lm-mono); color: var(--fg-3);
 }
 .ram-leg span { display: inline-flex; align-items: center; gap: 5px; }
 .ram-leg i { width: 8px; height: 8px; border-radius: 2px; background: var(--c); display: inline-block; }
 .ram-leg b { color: var(--fg); font-weight: 500; }
 .cpu-cores {
-  display: grid; grid-template-columns: repeat(auto-fill, minmax(10px, 1fr));
-  gap: 3px; align-items: end; height: 48px; padding-top: 4px;
+  display: flex; align-items: flex-end; gap: 2px; height: 54px;
 }
 .cpu-core {
-  height: 100%; background: var(--surface-2); border-radius: 2px;
+  flex: 1; min-width: 3px; height: 100%; background: var(--surface-2); border-radius: 2px;
   display: flex; align-items: flex-end; overflow: hidden;
 }
 .cpu-core i { width: 100%; background: var(--info); border-radius: 2px 2px 0 0; transition: height .35s ease; }
