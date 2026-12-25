@@ -1411,7 +1411,6 @@ private:
         const int64_t t0 = ggml_time_us();
         const uint32_t old_cells = kv_tier_cur_cells;
         const size_t old_tgt_b   = llama_memory_kv_bytes_for_size(ctx_tgt, old_cells);
-        const size_t old_dft_b   = ctx_dft ? llama_memory_kv_bytes_for_size(ctx_dft, old_cells) : 0;
         const size_t new_tgt_b   = llama_memory_kv_bytes_for_size(ctx_tgt, target_cells);
         const size_t new_dft_b   = ctx_dft ? llama_memory_kv_bytes_for_size(ctx_dft, target_cells) : 0;
         const size_t new_total_b = new_tgt_b + new_dft_b;
@@ -1423,23 +1422,41 @@ private:
         const int64_t mm_hold  = mmproj_vram_held_mib.load(std::memory_order_acquire);
         const bool    growing  = target_cells > old_cells;
 
-        // While copying old -> new KV, old and new buffers coexist briefly on GPU.
-        // Only pre-shrink MoE cache for peak overlap when current free VRAM cannot absorb it;
-        // otherwise a single resize directly to steady-state avoids a second MoE cache realloc.
-        const int64_t peak_pad_mib = (int64_t) ((std::max(old_tgt_b, old_dft_b) + (1ULL << 20) - 1) >> 20) + 64;
-        const int64_t prev_extra   = kv_vram_extra_mib.load(std::memory_order_acquire);
-        const int64_t steady_res   = user_res + mm_hold + new_extra_mib;
-        int64_t cur_free_mib = 0;
+        // While copying old -> new KV, old and new buffers coexist briefly on GPU:
+        //   step 1 (ctx_tgt): allocates new_tgt while old_tgt is still alive -> needs new_tgt_mib free
+        //   step 2 (ctx_dft): old_tgt freed, new_tgt kept; allocates new_dft while old_dft is still alive
+        //                     -> net peak above initial state is max(0, new_tgt_mib - old_tgt_mib) + new_dft_mib
+        // Only do a two-step MoE pre-shrink when a direct steady-state resize would leave less free VRAM than needed.
+        auto ceil_mib = [](size_t b) -> int64_t {
+            return (int64_t) ((b + (1ULL << 20) - 1) >> 20);
+        };
+        const int64_t old_tgt_mib = ceil_mib(old_tgt_b);
+        const int64_t new_tgt_mib = ceil_mib(new_tgt_b);
+        const int64_t new_dft_mib = ceil_mib(new_dft_b);
+        const int64_t peak_free_need_mib = std::max<int64_t>(
+                new_tgt_mib,
+                std::max<int64_t>(0, new_tgt_mib - old_tgt_mib) + new_dft_mib) + 128;
+
+        const int64_t prev_extra = kv_vram_extra_mib.load(std::memory_order_acquire);
+        const int64_t prev_res   = user_res + mm_hold + prev_extra;
+        const int64_t steady_res = user_res + mm_hold + new_extra_mib;
+        int64_t cur_free_mib     = 0;
+        int64_t cur_released_mib = prev_res;
         {
             llama_moe_cache_vram_status st = {};
             if (llama_moe_cache_vram_get_status(ctx_tgt, &st) && st.active) {
                 cur_free_mib = (int64_t) (st.vram_free_bytes >> 20);
+                if (st.expert_cache_full_bytes > st.expert_cache_bytes) {
+                    cur_released_mib = std::max(cur_released_mib,
+                            ceil_mib(st.expert_cache_full_bytes - st.expert_cache_bytes));
+                }
             }
         }
-        const int64_t net_grow_mib = std::max<int64_t>(0, new_extra_mib - prev_extra);
-        const bool need_two_step = (cur_free_mib + net_grow_mib < peak_pad_mib + 128);
+        const int64_t single_step_freed_mib = std::max<int64_t>(0, steady_res - cur_released_mib);
+        const bool need_two_step = (cur_free_mib + single_step_freed_mib < peak_free_need_mib);
+        const int64_t need_extra_free = std::max<int64_t>(0, peak_free_need_mib - cur_free_mib);
         const int64_t pre_res_mib = need_two_step
-            ? (user_res + mm_hold + std::max(prev_extra, new_extra_mib) + peak_pad_mib)
+            ? std::max(steady_res, cur_released_mib + need_extra_free)
             : steady_res;
 
         if (growing || need_two_step) {

@@ -599,7 +599,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(
             ggml_tensor * k_cache = mctx_cur->get_k(ctx0, il);
             ggml_tensor * v_cache = mctx_cur->get_v(ctx0, il);
             ggml_tensor * x_base  = ggml_is_contiguous(x) ? x : ggml_cont(ctx0, x);
-            const int64_t n_kv    = k_cache->ne[1];
+            const int64_t n_kv    = k_cache->ne[2];
             const bool use_wide_sparse = n_kv <= 262144;
             int64_t mqa_chunk = 4096;
             if (use_wide_sparse) {
