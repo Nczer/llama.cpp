@@ -87,6 +87,7 @@ struct server_model_meta {
     std::vector<std::string> args; // args passed to the model instance, will be populated by render_args()
     json loaded_info; // info to be reflected via /v1/models endpoint ; if in DOWNLOADING state, it should contain download progress info
     json progress; // reflect load or download progress info, if any
+    int64_t loading_started_ms = 0; // wall-clock timestamp (ggml_time_ms) when current load began
     int exit_code = 0; // exit code of the model instance process (only valid if status == FAILED)
     int stop_timeout = 0; // seconds to wait before force-killing the model instance during shutdown
     bool hidden = false; // hidden from GET /models, but still accept if requested
@@ -491,6 +492,21 @@ public:
     };
 
     std::unique_ptr<request_guard> acquire_request(const std::string & name, bool autoload, bool update_last_used, const std::function<bool()> & should_stop, bool count_busy = true);
+
+    // non-autoloading acquire for diagnostic/telemetry routes: returns nullptr unless the
+    // instance is already loaded/sleeping and not stopping
+    std::unique_ptr<request_guard> try_acquire_ready(const std::string & name, bool count_busy = false);
+
+    struct diag_target_info {
+        std::optional<std::string> single_ready;      // exactly one ready/sleeping, non-stopping instance
+        std::vector<std::string>   ready_models;      // all ready/sleeping, non-stopping instances
+        std::string                loading_model;     // first non-stopping LOADING instance, if any
+        json                       loading_progress;  // its meta.progress (may be null)
+        int64_t                    loading_started_ms = 0;
+    };
+
+    // snapshot of ready/loading instances for diagnostic endpoints (never triggers autoload)
+    diag_target_info get_diag_target();
 
     // return false if model is ready
     // otherwise, load the model and blocking wait until it's ready, then return true (meta may need to be refreshed)

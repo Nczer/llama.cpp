@@ -823,6 +823,25 @@ main {
   font: 400 10px/1.3 var(--lm-mono); color: var(--fg-3); white-space: nowrap;
 }
 .exp-foot i { font-style: normal; color: var(--accent); }
+.res-view {
+  display: flex; flex-direction: column; justify-content: center; gap: 12px;
+  min-height: 112px; height: 100%; padding: 6px 0; background: transparent;
+}
+.res-gpu { display: flex; flex-direction: column; gap: 7px; }
+.res-gpu-hd {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 10px;
+  font: 400 11.5px/1.2 var(--lm-mono); color: var(--fg-2);
+}
+.res-gpu-hd b { color: var(--fg); font-weight: 500; }
+.res-bar {
+  display: flex; height: 7px; border-radius: 4px; overflow: hidden;
+  background: var(--surface-2);
+}
+.res-bar i { display: block; height: 100%; transition: width .35s ease; }
+.hw-section {
+  display: flex; flex-direction: column; gap: 20px;
+  padding-top: 22px; border-top: 1px solid var(--line-soft);
+}
 
 /* ---------- Basalt Underline Tab Bar ---------- */
 .tabs-bar {
@@ -1320,18 +1339,45 @@ main {
   <nav class="tabs-bar" role="tablist" aria-label="Details">
     <div class="tabs-list">
       <button type="button" class="tab-btn is-active" data-tab="slots">Slots <span class="tab-cnt" id="tab-slot-cnt">0</span></button>
-      <button type="button" class="tab-btn" data-tab="hardware">Hardware <span class="tab-cnt" id="tab-hw-cnt"></span></button>
       <button type="button" class="tab-btn" data-tab="requests">Requests <span class="tab-cnt" id="tab-req-cnt">0</span></button>
       <button type="button" class="tab-btn" data-tab="logs">Logs <span class="tab-cnt" id="tab-log-cnt">0</span></button>
     </div>
     <span class="grow"></span>
+    <span class="tab-cnt" id="tab-hw-cnt" title="GPU temperature"></span>
     <span class="small mono muted" id="mm-chip" title="KV-pruned vision embedding cache"></span>
   </nav>
 
-  <!-- Tab 1: Per-Slot Cards + KV & Prompt Cache + Recent Requests -->
+  <!-- Tab 1: Per-Slot Cards + KV & Prompt Cache + Hardware + Recent Requests -->
   <section class="tab-panel is-active" id="panel-slots">
     <div class="scards" id="slot-cards"></div>
     <div class="kv-panel" id="kv-panel"></div>
+
+    <!-- Permanent Hardware Diagnostics (NVML GPUs + RAM Breakdown + CPU Cores + Disk I/O) -->
+    <div class="hw-section" id="panel-hardware">
+      <div class="hw-gpus" id="hw-gpus"></div>
+      <div class="hw-sys">
+        <div class="hw-col">
+          <div class="sec-hd"><h3>System RAM</h3><span id="hw-ram-sub">&ndash;</span></div>
+          <div class="sbar" id="hw-ram-bar" style="height:10px"></div>
+          <div class="ram-leg" id="hw-ram-leg"></div>
+        </div>
+        <div class="hw-col">
+          <div class="sec-hd"><h3>CPU</h3><span id="hw-cpu-sub">&ndash;</span></div>
+          <div class="cpu-cores" id="hw-cpu-cores"></div>
+        </div>
+        <div class="hw-col">
+          <div class="sec-hd"><h3>Disk I/O</h3><span id="hw-disk-sub">&ndash;</span></div>
+          <div class="hw-ch" id="hw-disk-ch">
+            <svg viewBox="0 0 200 50" preserveAspectRatio="none">
+              <path id="disk-r-area" fill="var(--warn)" opacity=".15"/>
+              <path id="disk-r-line" fill="none" stroke="var(--warn)" stroke-width="1.6" vector-effect="non-scaling-stroke"/>
+              <path id="disk-w-line" fill="none" stroke="var(--info)" stroke-width="1.2" stroke-dasharray="3 3" vector-effect="non-scaling-stroke"/>
+            </svg>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <div>
       <div class="sec-hd">
         <h3>Recent requests</h3>
@@ -1359,32 +1405,6 @@ main {
           </thead>
           <tbody id="req-body"><tr><td colspan="11" class="muted">No requests yet</td></tr></tbody>
         </table>
-      </div>
-    </div>
-  </section>
-
-  <!-- Tab 2: NVML Hardware & System Diagnostics -->
-  <section class="tab-panel" id="panel-hardware">
-    <div class="hw-gpus" id="hw-gpus"></div>
-    <div class="hw-sys">
-      <div class="hw-col">
-        <div class="sec-hd"><h3>System RAM</h3><span id="hw-ram-sub">&ndash;</span></div>
-        <div class="sbar" id="hw-ram-bar" style="height:10px"></div>
-        <div class="ram-leg" id="hw-ram-leg"></div>
-      </div>
-      <div class="hw-col">
-        <div class="sec-hd"><h3>CPU</h3><span id="hw-cpu-sub">&ndash;</span></div>
-        <div class="cpu-cores" id="hw-cpu-cores"></div>
-      </div>
-      <div class="hw-col">
-        <div class="sec-hd"><h3>Disk I/O</h3><span id="hw-disk-sub">&ndash;</span></div>
-        <div class="hw-ch" id="hw-disk-ch">
-          <svg viewBox="0 0 200 50" preserveAspectRatio="none">
-            <path id="disk-r-area" fill="var(--warn)" opacity=".15"/>
-            <path id="disk-r-line" fill="none" stroke="var(--warn)" stroke-width="1.6" vector-effect="non-scaling-stroke"/>
-            <path id="disk-w-line" fill="none" stroke="var(--info)" stroke-width="1.2" stroke-dasharray="3 3" vector-effect="non-scaling-stroke"/>
-          </svg>
-        </div>
       </div>
     </div>
   </section>
@@ -1500,6 +1520,8 @@ let reqShowAll = false;
 let lastStatus = null;
 let hexMapKey = '';
 let sleepBusy = false;
+let activeModelName = null;
+let wasModelTransition = false;
 
 function pushArr(arr, v, cap = MAX_PTS) {
   arr.push(v == null || !Number.isFinite(v) ? 0 : v);
@@ -1589,16 +1611,38 @@ function renderExperts(d) {
     return;
   }
 
-  // loading: gpu bytes are buffers, not placed experts — no residency claims yet
+  // loading: show live loading progress + GPU VRAM fill instead of empty hex placeholders
   if (d && (d.status === 'loading' || (d.live && d.live.state === 'loading'))) {
-    $('exp-title').textContent = vram.active ? 'Experts' : 'Residency';
-    $('exp-sub').textContent = 'Loading…';
+    const ld = d.loading || {};
+    const stageLbl = ld.stage === 'text_model' ? 'weights' : ld.stage === 'spec_model' ? 'draft model' : ld.stage === 'mmproj_model' ? 'vision proj' : (ld.stage || 'model');
+    const pct = ld.progress != null ? Math.min(100, Math.max(0, Math.round(ld.progress * 100))) : null;
+    const gpus = (d && d.gpus) || [];
+    const totV = gpus.reduce((a, g) => a + (g.vram_total_bytes || 0), 0);
+    const useV = gpus.reduce((a, g) => a + (g.vram_used_bytes || 0), 0);
+    const vPct = totV > 0 ? Math.min(100, (100 * useV) / totV) : 0;
+    const loadFmt = (sec) => sec < 60 ? `${Math.round(sec)}s` : `${Math.floor(sec / 60)}m${Math.round(sec % 60)}s`;
+
+    $('exp-title').textContent = 'Residency';
+    $('exp-sub').textContent = pct != null ? (pct >= 100 ? 'Preparing context…' : `Loading ${stageLbl} · ${pct}%`) : `Loading ${stageLbl}…`;
     $('exp-sub').title = '';
-    leg.innerHTML = '';
-    foot.innerHTML = '<span>Model loading…</span>';
+    leg.innerHTML =
+      `<div><span><i style="--c:var(--info)"></i>Stage</span><b>${esc(pct != null && pct >= 100 ? 'Context init' : stageLbl)}</b></div>` +
+      (pct != null ? `<div><span>Progress</span><b>${pct}%</b></div>` : '') +
+      (totV > 0 ? `<div><span><i style="--c:var(--t-vram)"></i>VRAM</span><b>${gb(useV)} / ${gb(totV, 0)} GB</b></div>` : '');
+    hexMapKey = '';
+    mapEl.classList.remove('eased');
     mapEl.title = '';
-    const cls = Array(240).fill('off');
-    paintHexMap(cls, cls.map(() => ''));
+    mapEl.innerHTML = `<div class="res-view">
+      <div class="res-gpu">
+        <div class="res-gpu-hd"><span>Loading <b>${esc((d.model && (modelAliases[d.model.name] || d.model.name)) || 'model')}</b></span><span>${pct != null ? pct + '%' : '…'}${ld.elapsed_s != null ? ' · ' + loadFmt(ld.elapsed_s) : ''}</span></div>
+        <div class="res-bar"><i style="width:${pct != null ? pct : 15}%;background:var(--info)"></i></div>
+      </div>
+      ${totV > 0 ? `<div class="res-gpu">
+        <div class="res-gpu-hd"><span>GPU VRAM</span><span><b>${gb(useV)}</b> / ${gb(totV, 0)} GB (${vPct.toFixed(0)}%)</span></div>
+        <div class="res-bar"><i style="width:${vPct.toFixed(1)}%;background:var(--t-vram)"></i></div>
+      </div>` : ''}
+    </div>`;
+    foot.innerHTML = `<span>${pct != null && pct >= 100 ? 'Initializing KV cache & compute buffers…' : `Loading ${esc(stageLbl)} into memory…`}</span><span>Live telemetry</span>`;
     return;
   }
 
@@ -1678,12 +1722,40 @@ function renderExperts(d) {
       mapEl.title = `Teal: GPU VRAM (${gb(gpuUsed)} GB). Violet: Engram table (${(eng.resident_mib / 1024).toFixed(1)} / ${(eng.total_mib / 1024).toFixed(1)} GiB warm in ${eng.on_gpu ? 'VRAM' : 'RAM page cache'}).`;
     } else {
       const mmSwapped = !!(d && d.mmproj && d.mmproj.dense_swapped);
-      leg.innerHTML = `<div><span><i style="--c:var(--t-vram)"></i>GPU VRAM</span><b>${mmSwapped ? 'Swapped' : '100%'}</b></div>`;
-      const cls = Array(N).fill('t0 flat');
-      paintHexMap(cls, cls.map(() => ''));
+      const gpuTotal = gpus.reduce((a, g) => a + (g.vram_total_bytes || 0), 0);
+      const gpuFree  = Math.max(0, gpuTotal - gpuUsed);
+      const usedPct  = gpuTotal > 0 ? Math.min(100, (100 * gpuUsed) / gpuTotal) : 100;
+      const barCol   = mmSwapped ? 'var(--warn)' : 'var(--t-vram)';
+      const ram      = (d && d.ram) || {};
+
+      $('exp-title').textContent = 'VRAM Residency';
+      $('exp-sub').textContent = mmSwapped ? 'Swapped for mmproj' : 'Dense · 100% GPU';
+
+      leg.innerHTML =
+        `<div><span><i style="--c:${barCol}"></i>${mmSwapped ? 'Swapped' : 'Used'}</span><b>${usedPct.toFixed(0)}%</b></div>` +
+        (gpuTotal > 0 ? `<div><span><i style="--c:var(--raised)"></i>Free</span><b>${gb(gpuFree)} GB</b></div>` : '') +
+        (ram.process_rss_bytes > 0 ? `<div><span>Host RSS</span><b>${gb(ram.process_rss_bytes)} GB</b></div>` : '');
+
+      const gpuBars = gpus.map((g) => {
+        const gTot = g.vram_total_bytes || 0;
+        const gUse = g.vram_used_bytes || 0;
+        const gPct = gTot > 0 ? Math.min(100, (100 * gUse) / gTot) : 0;
+        const gLbl = gpus.length > 1 ? `GPU ${g.index}` : (g.name ? g.name.replace(/^NVIDIA\s+GeForce\s+/i, '') : 'GPU 0');
+        return `<div class="res-gpu">
+          <div class="res-gpu-hd"><span>${esc(gLbl)}</span><span><b>${gb(gUse)}</b> / ${gb(gTot, 0)} GB${gpus.length > 1 ? ` (${gPct.toFixed(0)}%)` : ''}</span></div>
+          <div class="res-bar"><i style="width:${gPct.toFixed(1)}%;background:${barCol}"></i></div>
+        </div>`;
+      }).join('');
+
+      hexMapKey = '';
+      mapEl.classList.remove('eased');
+      mapEl.innerHTML = `<div class="res-view">${gpuBars}</div>`;
+      mapEl.title = mmSwapped
+        ? 'Dense weights temporarily swapped out of VRAM while mmproj encodes.'
+        : `All model weights resident in GPU VRAM (${gb(gpuUsed)} / ${gb(gpuTotal, 0)} GB used, ${gb(gpuFree)} GB free).`;
       foot.innerHTML = mmSwapped
-        ? `<span>VRAM temporarily swapped for mmproj</span><span>Restores after encode</span>`
-        : `<span>All weights in VRAM (${gb(gpuUsed)} GB)</span><span>No host spill</span>`;
+        ? `<span>Weights temporarily swapped for mmproj</span><span>Restores after encode</span>`
+        : `<span>All weights resident on GPU</span><span>No host spill</span>`;
     }
   } else {
     leg.innerHTML = '';
@@ -1694,7 +1766,12 @@ function renderExperts(d) {
 }
 
 if (typeof ResizeObserver !== 'undefined') {
-  new ResizeObserver(() => { hexMapKey = ''; if (lastStatus) renderExperts(lastStatus); }).observe($('exp-map'));
+  new ResizeObserver(() => {
+    if ($('exp-map').querySelector('svg') && lastStatus) {
+      hexMapKey = '';
+      renderExperts(lastStatus);
+    }
+  }).observe($('exp-map'));
 }
 
 // ---------- Per-Slot Cards (MTP / Speculative + Context + Phase + Session Affinity) ----------
@@ -1734,20 +1811,25 @@ function renderSlots(d) {
   scEl.className = 'tab-cnt' + (activeCnt > 0 ? ' live' : '');
 
   if (!n) {
-    wrap.innerHTML = `<div class="muted small mono">${d.status === 'sleeping' ? 'Server is sleeping — KV cache preserved in RAM. Click Wake or POST /wake to resume.' : 'No active slots.'}</div>`;
-    return;
-  }
+    const emptyMsg = d.status === 'sleeping'
+      ? 'Server is sleeping — KV cache preserved in RAM. Click Wake or POST /wake to resume.'
+      : d.status === 'loading'
+      ? 'Loading model — slots will appear when ready.'
+      : d.status === 'unloaded'
+      ? 'No model loaded.'
+      : 'No active slots.';
+    wrap.innerHTML = `<div class="muted small mono">${emptyMsg}</div>`;
+  } else {
+    for (const s of details) {
+      if (!slotHist.has(s.id)) slotHist.set(s.id, { dec: [], pre: [], win: [] });
+      const sh = slotHist.get(s.id);
+      pushArr(sh.dec, s.state === 'generating' ? (s.decode_tps || 0) : 0, 80);
+      pushArr(sh.pre, s.state === 'reading' ? (s.prefill_tps || 0) : 0, 80);
+      const ah = Array.isArray(s.accept_hist) && s.accept_hist.length ? s.accept_hist[s.accept_hist.length - 1] : 0;
+      pushArr(sh.win, s.state === 'generating' ? ah : 0, 80);
+    }
 
-  for (const s of details) {
-    if (!slotHist.has(s.id)) slotHist.set(s.id, { dec: [], pre: [], win: [] });
-    const sh = slotHist.get(s.id);
-    pushArr(sh.dec, s.state === 'generating' ? (s.decode_tps || 0) : 0, 80);
-    pushArr(sh.pre, s.state === 'reading' ? (s.prefill_tps || 0) : 0, 80);
-    const ah = Array.isArray(s.accept_hist) && s.accept_hist.length ? s.accept_hist[s.accept_hist.length - 1] : 0;
-    pushArr(sh.win, s.state === 'generating' ? ah : 0, 80);
-  }
-
-  wrap.innerHTML = details.map((s) => {
+    wrap.innerHTML = details.map((s) => {
     const isBusy = s.state !== 'idle';
     const isGen  = s.state === 'generating';
     const isPre  = s.state === 'reading';
@@ -1819,8 +1901,6 @@ function renderSlots(d) {
         ${s.session_id ? `<span class="sess-pill pinned" title="Session KV affinity pinned to Slot ${s.id}: ${esc(s.session_id)}">affinity: ${esc(shortSess(s.session_id))}</span>` : ''}
         ${!isBusy && kvTok > 0 ? '<span class="phase-pill answering" title="Idle slot keeps its KV in VRAM — next request for this session resumes instantly">kv held</span>' : ''}
         ${!isBusy && kvTok === 0 && ckCnt === 0 && (s.prompt_total || 0) > 0 ? '<span class="phase-pill idle" title="KV evicted to the RAM prompt cache; restored on the next request">kv → ram</span>' : ''}
-        <span class="grow"></span>
-        <span>KV ${fmt(kvTok)} tok</span>
       </div>
       <div class="scard-secs">
         <div class="scard-sec">
@@ -1841,8 +1921,7 @@ function renderSlots(d) {
             ${isBusy
               ? `<div><dt>Cached</dt><dd><b>${fmt(cached)}</b></dd></div>
                  <div><dt>New / Gen</dt><dd>${fmt(read)} / ${fmt(gen)}</dd></div>`
-              : `<div><dt>Held KV</dt><dd><b>${fmt(kvTok)}</b> tok</dd></div>
-                 <div><dt>Affinity</dt><dd>${s.session_id ? `<b>${esc(shortSess(s.session_id))}</b>` : 'unassigned'}</dd></div>`}
+              : `<div><dt>Held KV</dt><dd><b>${fmt(kvTok)}</b> tok</dd></div>`}
             <div title="${esc(ckTitle)}"><dt>Checkpoints</dt><dd><b>${ckCnt}</b>${ckBytes > 0 ? ` (${mb(ckBytes, 0)} MiB)` : ''}</dd></div>
           </dl>
         </div>
@@ -1867,7 +1946,8 @@ function renderSlots(d) {
         </div>
       </div>
     </article>`;
-  }).join('');
+    }).join('');
+  }
 
   // Render KV & RAM Prompt Cache summary panel
   const kv = d.kv_cache || null;
@@ -1984,10 +2064,14 @@ function renderHardware(d) {
   const g0 = gpus[0];
   const anyThrottle = gpus.some((g) => Array.isArray(g.throttle_reasons) && g.throttle_reasons.length > 0);
   const hwCnt = $('tab-hw-cnt');
-  hwCnt.textContent = g0 && g0.temp_c >= 0 ? `${g0.temp_c}°C` : '';
+  hwCnt.textContent = g0 && g0.temp_c >= 0 ? `GPU ${g0.temp_c}°C` : '';
   hwCnt.className = 'tab-cnt' + (anyThrottle ? ' warn' : '');
 
-  if (activeTab !== 'hardware') return;
+  if (activeTab !== 'slots') return;
+
+  const hasExpertMap = !!(d.expert_map && Array.isArray(d.expert_map.tier) && d.expert_map.tier.length > 0);
+  const hasEngram = !!(d.engram_map && Array.isArray(d.engram_map.heat) && d.engram_map.heat.length > 0);
+  const showHwVramBar = hasExpertMap || hasEngram || gpus.length > 1;
 
   const gWrap = $('hw-gpus');
   gWrap.className = 'hw-gpus' + (gpus.length > 1 ? ' multi' : '');
@@ -2019,12 +2103,12 @@ function renderHardware(d) {
             ${thrHtml}
           </div>
           <div class="hw-gpu-meta">
-            <span>VRAM <b>${gb(g.vram_used_bytes)}</b> / ${gb(g.vram_total_bytes)} GB (${vPct.toFixed(0)}%)</span>
+            ${showHwVramBar ? `<span>VRAM <b>${gb(g.vram_used_bytes)}</b> / ${gb(g.vram_total_bytes)} GB (${vPct.toFixed(0)}%)</span>` : ''}
             ${g.driver_version ? `<span>Driver <b>${esc(g.driver_version)}</b></span>` : ''}
             ${g.cuda_version ? `<span>CUDA <b>${esc(g.cuda_version)}</b></span>` : ''}
           </div>
         </div>
-        <div class="sbar" style="height:6px"><i style="width:${vPct.toFixed(1)}%;background:var(--accent)"></i></div>
+        ${showHwVramBar ? `<div class="sbar" style="height:6px"><i style="width:${vPct.toFixed(1)}%;background:var(--accent)"></i></div>` : ''}
         <div class="hw-specs">
           <span>SM <b>${g.sm_clock_mhz > 0 ? g.sm_clock_mhz + ' MHz' : '–'}</b></span>
           <span>Mem <b>${g.mem_clock_mhz > 0 ? g.mem_clock_mhz + ' MHz' : '–'}</b></span>
@@ -2108,7 +2192,31 @@ function renderHardware(d) {
 }
 
 // ---------- Apply Status Snapshot (from SSE /api/state/stream or fallback /v1/status) ----------
+function resetModelScopedState(clearLogs = true) {
+  hist.dec.length = 0;
+  hist.pre.length = 0;
+  slotHist.clear();
+  reqShowAll = false;
+  reqList = [];
+  selectedReqId = null;
+  selectedDetail = null;
+  expandedTurns.clear();
+  hexMapKey = '';
+  $('vramMsg').textContent = '';
+  if (clearLogs) {
+    logSince = 0;
+    logEntries = [];
+    renderLogs();
+  }
+  renderReqList();
+  renderDetail();
+  refreshModelAliases();
+  pollRequests(true);
+  pollLogs();
+}
+
 function applyStatus(d) {
+  const prevStatus = lastStatus;
   lastStatus = d;
   const live   = d.live   || {};
   const model  = d.model  || {};
@@ -2123,6 +2231,28 @@ function applyStatus(d) {
 
   const isSleeping = d.status === 'sleeping' || !!sleep.sleeping;
   const isLoading  = d.status === 'loading' || live.state === 'loading';
+  const isUnloaded = d.status === 'unloaded';
+
+  // Detect model switch / unload / reload so stale charts, logs, and transcripts reset promptly
+  if (isUnloaded || isLoading) {
+    if (!wasModelTransition && activeModelName !== null) {
+      wasModelTransition = true;
+      resetModelScopedState(true);
+    } else {
+      wasModelTransition = true;
+      if (isLoading && prevStatus && prevStatus.status !== 'loading') {
+        refreshModelAliases();
+        pollLogs();
+      }
+    }
+  } else if (model.name) {
+    if (activeModelName !== model.name || wasModelTransition) {
+      const switched = activeModelName !== null || wasModelTransition;
+      activeModelName = model.name;
+      wasModelTransition = false;
+      if (switched) resetModelScopedState(true);
+    }
+  }
   const ld         = d.loading || {};
   const rawState = isLoading ? 'loading' : (isSleeping ? 'sleeping' : (d.status === 'unloaded' ? 'unloaded' : (live.state || 'idle')));
   const state = live.queued > 0 && rawState === 'idle' ? 'queued' : rawState;
@@ -2228,8 +2358,11 @@ function applyStatus(d) {
   preEl.innerHTML = prfVal == null ? '&ndash;' : `${fmt(prfVal)}<small>tok/s</small>`;
   const totVram = gpus.reduce((a, g) => a + (g.vram_total_bytes || 0), 0);
   const usedVram = gpus.reduce((a, g) => a + (g.vram_used_bytes || 0), 0);
-  const preTag = nPre > 1 ? `${nPre} slots \u00b7 total \u00b7 ` : (isPrefilling ? 'live \u00b7 ' : '');
-  $('pre-meta').textContent = preTag + (totVram ? `VRAM ${gb(usedVram)} / ${gb(totVram, 0)} GB` : '');
+  const denseResidency = !(d.expert_map && Array.isArray(d.expert_map.tier) && d.expert_map.tier.length > 0) &&
+                         !(d.engram_map && Array.isArray(d.engram_map.heat) && d.engram_map.heat.length > 0);
+  const preTag = nPre > 1 ? `${nPre} slots \u00b7 total` : (isPrefilling ? 'live' : '');
+  const preVram = (!denseResidency && totVram) ? `VRAM ${gb(usedVram)} / ${gb(totVram, 0)} GB` : '';
+  $('pre-meta').textContent = [preTag, preVram].filter(Boolean).join(' \u00b7 ');
 
   const preSubs = [];
   if (totals.prompt_tokens > 0) {
@@ -2344,15 +2477,17 @@ function applyStatus(d) {
 
 // ---------- Model display aliases (router /v1/models: id -> first ini alias) ----------
 const modelAliases = {};
-(async () => {
+async function refreshModelAliases() {
   try {
     const r = await fetch('/v1/models', { cache: 'no-store' });
+    if (!r.ok) return;
     const j = await r.json();
     for (const m of (j.data || [])) {
       if (m.id && Array.isArray(m.aliases) && m.aliases.length > 0) modelAliases[m.id] = m.aliases[0];
     }
   } catch (e) { /* header falls back to the full model name */ }
-})();
+}
+refreshModelAliases();
 
 // ---------- Single-Publisher SSE State Stream (/api/state/stream) with /v1/status fallback ----------
 let sseConnected = false;
@@ -2384,6 +2519,7 @@ function setSseBadge(on) {
 }
 
 async function connectStateStream() {
+  let cleanEnd = false;
   try {
     const resp = await fetch('/api/state/stream', {
       headers: { 'Accept': 'text/event-stream' },
@@ -2396,7 +2532,7 @@ async function connectStateStream() {
     let buf = '';
     while (true) {
       const { value, done } = await reader.read();
-      if (done) break;
+      if (done) { cleanEnd = true; break; }
       buf += dec.decode(value, { stream: true });
       let idx;
       while ((idx = buf.indexOf('\n\n')) !== -1) {
@@ -2413,7 +2549,13 @@ async function connectStateStream() {
     // fallback handled below
   }
   setSseBadge(false);
-  setTimeout(connectStateStream, 2000);
+  if (cleanEnd) {
+    // Server ended stream cleanly (e.g. model switch router <-> child): refresh and reattach quickly
+    pollOnce();
+    setTimeout(connectStateStream, 300);
+  } else {
+    setTimeout(connectStateStream, 2000);
+  }
 }
 
 // ---------- Sleep / Wake & Elastic VRAM Actions ----------
@@ -2471,7 +2613,7 @@ function switchTab(tab) {
   activeTab = tab;
   for (const b of document.querySelectorAll('.tab-btn')) b.classList.toggle('is-active', b.dataset.tab === tab);
   for (const p of document.querySelectorAll('.tab-panel')) p.classList.toggle('is-active', p.id === 'panel-' + tab);
-  if (tab === 'hardware' && lastStatus) renderHardware(lastStatus);
+  if (tab === 'slots' && lastStatus) renderHardware(lastStatus);
   if (tab === 'requests') pollRequests(true);
   if (tab === 'logs') { renderLogs(); if (logFollow) { const s = $('log-stream'); s.scrollTop = s.scrollHeight; } }
 }
@@ -2880,11 +3022,17 @@ function renderLogs() {
   if (logFollow) el.scrollTop = el.scrollHeight;
 }
 
-async function pollLogs() {
+async function pollLogs(retried = false) {
   try {
     const r = await fetch(`/v1/monitor/logs?since=${logSince}`, { cache: 'no-store' });
     if (!r.ok) return;
     const j = await r.json();
+    // Sequence moved backwards (router <-> child switch or new child process): reset cursor and pull fresh logs
+    if (!retried && logSince > 0 && j.next_seq != null && j.next_seq < logSince) {
+      logSince = 0;
+      logEntries = [];
+      return pollLogs(true);
+    }
     const added = j.entries || [];
     if (added.length) {
       for (const e of added) logEntries.push(e);

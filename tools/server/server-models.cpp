@@ -1368,12 +1368,14 @@ void server_models::load(const std::string & name, const load_options & opts) {
 
     // prepare new instance info
     instance_t inst;
-    inst.meta             = meta;
-    inst.meta.port        = common_http_get_free_port();
-    inst.meta.status      = SERVER_MODEL_STATUS_LOADING;
-    inst.meta.loaded_info = json{};
-    inst.meta.last_used   = ggml_time_ms();
-    inst.meta.evicted     = false;
+    inst.meta                    = meta;
+    inst.meta.port               = common_http_get_free_port();
+    inst.meta.status             = SERVER_MODEL_STATUS_LOADING;
+    inst.meta.loaded_info        = json{};
+    inst.meta.progress           = json{};
+    inst.meta.loading_started_ms = ggml_time_ms();
+    inst.meta.last_used          = inst.meta.loading_started_ms;
+    inst.meta.evicted            = false;
 
     if (inst.meta.port <= 0) {
         throw std::runtime_error("failed to get a port number");
@@ -1805,6 +1807,12 @@ void server_models::update_status(std::unique_lock<std::mutex> & lk, const std::
             if (meta.loaded_info.is_object()) {
                 meta.loaded_info.erase("progress");
             }
+            meta.progress           = json{};
+            meta.loading_started_ms = 0;
+        } else if (args.status == SERVER_MODEL_STATUS_LOADED || args.status == SERVER_MODEL_STATUS_SLEEPING) {
+            meta.loading_started_ms = 0;
+        } else if (args.status == SERVER_MODEL_STATUS_LOADING && meta.loading_started_ms == 0) {
+            meta.loading_started_ms = ggml_time_ms();
         }
         if (!args.loaded_info.is_null()) {
             meta.loaded_info = args.loaded_info;
@@ -2135,6 +2143,36 @@ std::unique_ptr<server_models::request_guard> server_models::acquire_request(con
         it->second.meta.last_used = ggml_time_ms();
     }
     return std::make_unique<request_guard>(*this, name, it->second, waited, count_busy);
+}
+
+std::unique_ptr<server_models::request_guard> server_models::try_acquire_ready(const std::string & name, bool count_busy) {
+    std::lock_guard<std::mutex> lk(mutex);
+    auto it = mapping.find(name);
+    if (it == mapping.end() || !it->second.subproc || !it->second.meta.is_ready_or_sleep() || stopping_models.count(name)) {
+        return nullptr;
+    }
+    return std::make_unique<request_guard>(*this, name, it->second, /* waited */ false, count_busy);
+}
+
+server_models::diag_target_info server_models::get_diag_target() {
+    std::lock_guard<std::mutex> lk(mutex);
+    diag_target_info info;
+    for (const auto & [name, inst] : mapping) {
+        if (stopping_models.count(name) || !inst.subproc) {
+            continue;
+        }
+        if (inst.meta.is_ready_or_sleep()) {
+            info.ready_models.push_back(name);
+        } else if (inst.meta.status == SERVER_MODEL_STATUS_LOADING && info.loading_model.empty()) {
+            info.loading_model      = name;
+            info.loading_progress   = inst.meta.progress;
+            info.loading_started_ms = inst.meta.loading_started_ms;
+        }
+    }
+    if (info.ready_models.size() == 1) {
+        info.single_ready = info.ready_models.front();
+    }
+    return info;
 }
 
 server_http_res_ptr server_models::proxy_request(const server_http_req & req, const std::string & method, std::unique_ptr<request_guard> guard, bool detached) {
@@ -2491,22 +2529,30 @@ static std::optional<server_model_meta> resolve_child_for_conv(
     return std::nullopt;
 }
 
-// the diagnostics page (/monitor) and its own polls carry no model name: if exactly one instance is
-// running, that can only be the target; with none or several, say so instead of guessing
-static std::optional<std::string> router_single_running_model(server_models & models) {
-    std::optional<std::string> name;
-
-    for (const auto & meta : models.get_all_meta()) {
-        if (!meta.is_running()) {
-            continue;
+// build router-level /monitor status payload when no single ready/sleeping instance can serve it
+// (unloaded, stopping, loading, or multi-model router state)
+static json router_diag_status_json(const server_models::diag_target_info & info) {
+    json st = server_context::monitor_unloaded_status_json(info.ready_models);
+    if (info.ready_models.empty() && !info.loading_model.empty()) {
+        st["status"]        = "loading";
+        st["model"]         = json { {"name", info.loading_model} };
+        st["live"]["state"] = "loading";
+        json ld             = json::object();
+        if (info.loading_progress.is_object()) {
+            if (info.loading_progress.contains("current") && info.loading_progress["current"].is_string()) {
+                ld["stage"] = info.loading_progress["current"];
+            }
+            if (info.loading_progress.contains("value") && info.loading_progress["value"].is_number()) {
+                ld["progress"] = info.loading_progress["value"];
+            }
         }
-        if (name.has_value()) {
-            return std::nullopt;
+        if (info.loading_started_ms > 0) {
+            const int64_t elapsed_ms = std::max<int64_t>(0, ggml_time_ms() - info.loading_started_ms);
+            ld["elapsed_s"] = (double) elapsed_ms / 1000.0;
         }
-        name = meta.name;
+        st["loading"] = std::move(ld);
     }
-
-    return name;
+    return st;
 }
 
 // parse an integer preset option, rejecting negative or out-of-range values and trailing characters that std::stoi would silently accept
@@ -2634,93 +2680,97 @@ void server_models_routes::init_routes() {
     };
 
     this->proxy_diag_get = [this](const server_http_req & req) {
+        // Diagnostic/telemetry GETs must never trigger model autoloading, queue a stopping model,
+        // or pin req_count against --models-max LRU eviction.
         std::string name = req.get_param("model");
-        bool autoload = is_autoload(params, req);
-
         auto error_res = std::make_unique<server_http_res>();
-        if (name.empty()) {
-            const auto single = router_single_running_model(models);
-            if (!single.has_value()) {
-                if (req.path == "/v1/status") {
-                    std::vector<std::string> running_names;
-                    for (const auto & meta : models.get_all_meta()) {
-                        if (meta.is_running()) {
-                            running_names.push_back(meta.name);
-                        }
-                    }
-                    auto res = std::make_unique<server_http_res>();
-                    res_ok(res, server_context::monitor_unloaded_status_json(running_names));
-                    return res;
-                }
-                if (req.path == "/api/state/stream") {
-                    auto res = std::make_unique<server_http_res>();
-                    res->status = 200;
-                    res->content_type = "text/event-stream; charset=utf-8";
-                    res->headers["Cache-Control"] = "no-cache";
-                    res->headers["Connection"]    = "keep-alive";
-                    auto should_stop = req.should_stop;
-                    auto first = std::make_shared<bool>(true);
-                    res->next = [this, should_stop, first](std::string & out) -> bool {
-                        if (should_stop && should_stop()) {
-                            return false;
-                        }
-                        if (!*first) {
-                            for (int i = 0; i < 4; ++i) {
-                                if (should_stop && should_stop()) return false;
-                                std::this_thread::sleep_for(std::chrono::milliseconds(250));
-                            }
-                        }
-                        *first = false;
-                        // If a single model came online while streaming unloaded telemetry, end stream so client reconnects to it.
-                        if (router_single_running_model(models).has_value()) {
-                            return false;
-                        }
-                        std::vector<std::string> running_names;
-                        for (const auto & meta : models.get_all_meta()) {
-                            if (meta.is_running()) {
-                                running_names.push_back(meta.name);
-                            }
-                        }
-                        out = "event: state\ndata: " + safe_json_to_str(server_context::monitor_unloaded_status_json(running_names)) + "\n\n";
-                        return true;
-                    };
-                    return res;
-                }
-                if (req.path == "/v1/monitor/requests") {
-                    auto res = std::make_unique<server_http_res>();
-                    res_ok(res, json{
-                        {"total",    0},
-                        {"active",   0},
-                        {"errors",   0},
-                        {"requests", json::array()},
-                    });
-                    return res;
-                }
-                if (req.path == "/v1/monitor/logs") {
-                    uint64_t since = 0;
-                    const std::string s = req.get_param("since");
-                    if (!s.empty()) {
-                        try { since = std::stoull(s); } catch (...) {}
-                    }
-                    auto res = std::make_unique<server_http_res>();
-                    res_ok(res, monitor_store::global_log_ring().snapshot_json(since));
-                    return res;
-                }
-                res_err(error_res, format_error_response(
-                        "model name is missing from the request and cannot be inferred from the running "
-                        "instances (pass ?model=<name>)", ERROR_TYPE_INVALID_REQUEST));
+
+        if (!name.empty()) {
+            auto meta = models.get_meta(name);
+            if (!meta.has_value()) {
+                res_err(error_res, format_error_response(string_format("model '%s' not found", name.c_str()), ERROR_TYPE_INVALID_REQUEST));
                 return error_res;
             }
-            name = *single;
+            auto guard = models.try_acquire_ready(meta->name, /* count_busy */ false);
+            if (!guard) {
+                res_err(error_res, format_error_response("model is not loaded", ERROR_TYPE_INVALID_REQUEST));
+                return error_res;
+            }
+            return models.proxy_request(req, "GET", std::move(guard));
         }
 
-        if (!router_validate_model(name, models, autoload, error_res)) {
-            return error_res;
+        auto info = models.get_diag_target();
+        if (info.single_ready.has_value()) {
+            auto guard = models.try_acquire_ready(*info.single_ready, /* count_busy */ false);
+            if (guard) {
+                return models.proxy_request(req, "GET", std::move(guard));
+            }
+            // Instance began stopping in the window after get_diag_target(); fall through to router view.
+            info = models.get_diag_target();
         }
 
-        // Diagnostic/telemetry GETs (including long-lived /api/state/stream SSE) must not pin req_count
-        // or block --models-max LRU eviction when another model is requested.
-        return models.proxy_request(req, "GET", models.acquire_request(name, autoload, false, req.should_stop, false));
+        if (req.path == "/v1/status") {
+            auto res = std::make_unique<server_http_res>();
+            res_ok(res, router_diag_status_json(info));
+            return res;
+        }
+        if (req.path == "/api/state/stream") {
+            auto res = std::make_unique<server_http_res>();
+            res->status = 200;
+            res->content_type = "text/event-stream; charset=utf-8";
+            res->headers["Cache-Control"] = "no-cache";
+            res->headers["Connection"]    = "keep-alive";
+            auto should_stop = req.should_stop;
+            auto first = std::make_shared<bool>(true);
+            res->next = [this, should_stop, first](std::string & out) -> bool {
+                if (this->stopping.load() || (should_stop && should_stop())) {
+                    return false;
+                }
+                if (!*first) {
+                    for (int i = 0; i < 2; ++i) {
+                        if (this->stopping.load() || (should_stop && should_stop())) return false;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                        // Wake promptly as soon as a single ready instance comes online.
+                        if (models.get_diag_target().single_ready.has_value()) {
+                            return false;
+                        }
+                    }
+                }
+                *first = false;
+                const auto cur = models.get_diag_target();
+                // If a single ready/sleeping model came online, end stream so client reconnects directly to it.
+                if (cur.single_ready.has_value()) {
+                    return false;
+                }
+                out = "event: state\ndata: " + safe_json_to_str(router_diag_status_json(cur)) + "\n\n";
+                return true;
+            };
+            return res;
+        }
+        if (req.path == "/v1/monitor/requests") {
+            auto res = std::make_unique<server_http_res>();
+            res_ok(res, json{
+                {"total",    0},
+                {"active",   0},
+                {"errors",   0},
+                {"requests", json::array()},
+            });
+            return res;
+        }
+        if (req.path == "/v1/monitor/logs") {
+            uint64_t since = 0;
+            const std::string s = req.get_param("since");
+            if (!s.empty()) {
+                try { since = std::stoull(s); } catch (...) {}
+            }
+            auto res = std::make_unique<server_http_res>();
+            res_ok(res, monitor_store::global_log_ring().snapshot_json(since));
+            return res;
+        }
+        res_err(error_res, format_error_response(
+                "model name is missing from the request and cannot be inferred from the running "
+                "instances (pass ?model=<name>)", ERROR_TYPE_INVALID_REQUEST));
+        return error_res;
     };
 
     this->proxy_diag_post = [this](const server_http_req & req) {
@@ -2732,25 +2782,32 @@ void server_models_routes::init_routes() {
         }
 
         std::string name = json_value(body, "model", std::string());
-        bool autoload = is_autoload(params, req);
-
         auto error_res = std::make_unique<server_http_res>();
         if (name.empty()) {
-            const auto single = router_single_running_model(models);
-            if (!single.has_value()) {
+            const auto info = models.get_diag_target();
+            if (!info.single_ready.has_value()) {
                 res_err(error_res, format_error_response(
                         "model name is missing from the request and cannot be inferred from the running "
                         "instances (add \"model\" to the body)", ERROR_TYPE_INVALID_REQUEST));
                 return error_res;
             }
-            name = *single;
+            name = *info.single_ready;
+        } else {
+            auto meta = models.get_meta(name);
+            if (!meta.has_value()) {
+                res_err(error_res, format_error_response(string_format("model '%s' not found", name.c_str()), ERROR_TYPE_INVALID_REQUEST));
+                return error_res;
+            }
+            name = meta->name;
         }
 
-        if (!router_validate_model(name, models, autoload, error_res)) {
+        auto guard = models.try_acquire_ready(name, /* count_busy */ true);
+        if (!guard) {
+            res_err(error_res, format_error_response("model is not loaded", ERROR_TYPE_INVALID_REQUEST));
             return error_res;
         }
 
-        return models.proxy_request(req, "POST", models.acquire_request(name, autoload, false, req.should_stop));
+        return models.proxy_request(req, "POST", std::move(guard));
     };
 
     this->proxy_ws = [this](const server_http_req & req, server_http_context::ws_conn & conn) {
