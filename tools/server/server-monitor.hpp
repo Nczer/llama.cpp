@@ -2050,7 +2050,7 @@ function renderSlots(d) {
       <div class="sbar" style="height:7px">${slotSegsHtml}${tierMark}</div>
       ${slotLegHtml ? `<div class="kv-slot-leg">${slotLegHtml}</div>` : ''}
       <dl class="kv-sm">
-        <div><dt>Mode</dt><dd>${kv.unified ? 'Unified' : 'Per-slot'}${kv.cache_idle_slots ? ' · cache-idle-slots' : ''}</dd></div>
+        <div><dt>Mode</dt><dd>${kv.unified ? 'Unified' : 'Per-slot'}${kv.cache_idle_slots_seconds > 0 ? ` · idle→RAM ${kv.cache_idle_slots_seconds}s` : (kv.cache_idle_slots ? ' · cache-idle-slots' : '')}</dd></div>
         ${hasTier ? `<div><dt>Physical KV tier</dt><dd><b>${ctxfmt(tierCur) || fmt(tierCur)}</b> / ${ctxfmt(tierMax) || fmt(tierMax)} (init ${ctxfmt(tierInit) || fmt(tierInit)})</dd></div>` : ''}
         <div><dt>Total KV+Ckpt RAM</dt><dd><b>${totKvRamMib >= 1024 ? (totKvRamMib / 1024).toFixed(2) + ' GiB' : fmt(totKvRamMib, 1) + ' MiB'}</b></dd></div>
       </dl>
@@ -2826,7 +2826,7 @@ function renderToolsPane(req) {
       </div>
       <div class="sbar" style="height:7px"><i style="width:${poolPct.toFixed(2)}%;background:var(--accent)"></i>${tierMark}</div>
       <dl class="kv-sm">
-        <div><dt>Mode</dt><dd>${kv.unified ? 'Unified' : 'Per-slot'}${kv.cache_idle_slots ? ' · cache-idle-slots' : ''}</dd></div>
+        <div><dt>Mode</dt><dd>${kv.unified ? 'Unified' : 'Per-slot'}${kv.cache_idle_slots_seconds > 0 ? ` · idle→RAM ${kv.cache_idle_slots_seconds}s` : (kv.cache_idle_slots ? ' · cache-idle-slots' : '')}</dd></div>
         ${hasTier ? `<div><dt>Physical KV tier</dt><dd><b>${ctxfmt(tierCur) || fmt(tierCur)}</b> / ${ctxfmt(tierMax) || fmt(tierMax)} (init ${ctxfmt(tierInit) || fmt(tierInit)})</dd></div>` : ''}
         <div><dt>Total KV+Ckpt RAM</dt><dd><b>${totKvRamMib >= 1024 ? (totKvRamMib / 1024).toFixed(2) + ' GiB' : fmt(totKvRamMib, 1) + ' MiB'}</b></dd></div>
       </dl>

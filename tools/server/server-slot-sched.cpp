@@ -7,8 +7,10 @@
 #include "log.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <ctime>
 #include <fstream>
 #include <iterator>
 #include <regex>
@@ -703,10 +705,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     if (limit_size > 0) {
         // make room before allocating the new vectors to avoid breaching the limit
         while (!states.empty() && size() + state_size_new > limit_size) {
-            SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
-                    states.front().size() / (1024.0 * 1024.0));
-
-            pop_oldest();
+            pop_victim();
         }
     }
 
@@ -739,6 +738,7 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         /*.prompt_preview =*/ {},
         /*.slot_id        =*/ -1,
         /*.t_saved_s      =*/ 0,
+        /*.t_last_used_s  =*/ 0,
     });
 
     return &states.back();
@@ -756,9 +756,45 @@ void server_prompt_cache::flush_to_disk() {
     }
 }
 
-void server_prompt_cache::pop_oldest() {
-    save_to_disk(states.front());
-    states.pop_front();
+// Time- and size-weighted retention score in log2 space:
+//   score = log2(max(1, tokens)) - age_s / half_life_s
+// Equivalent to maximizing tokens * 2^(-age_s / half_life_s) without underflow for very old entries.
+// With a 10-minute half-life:
+//   - an 80K prompt used 10m ago outranks a brand-new 2K judge prompt (higher prefill cost)
+//   - an 80K prompt used 30m ago loses to an active 20K prompt used 5m ago
+//   - an 80K prompt idle for >55m cleanly expires behind a fresh 2K prompt
+static double prompt_cache_retention_score(const server_prompt_cache_state & st, int64_t now_s) {
+    constexpr double half_life_s = 600.0; // 10 minutes
+    const double tokens = std::max<double>(1.0, (double) st.prompt.n_tokens());
+    const int64_t ref_s = st.t_last_used_s > 0 ? st.t_last_used_s : st.t_saved_s;
+    const double age_s  = ref_s > 0 ? std::max<double>(0.0, (double) (now_s - ref_s)) : 0.0;
+    return std::log2(tokens) - (age_s / half_life_s);
+}
+
+void server_prompt_cache::pop_victim() {
+    if (states.empty()) {
+        return;
+    }
+
+    const int64_t now_s = (int64_t) std::time(nullptr);
+    auto victim = states.begin();
+    double best_low = prompt_cache_retention_score(*victim, now_s);
+
+    for (auto it = std::next(states.begin()); it != states.end(); ++it) {
+        const double sc = prompt_cache_retention_score(*it, now_s);
+        if (sc < best_low) {
+            best_low = sc;
+            victim   = it;
+        }
+    }
+
+    const int64_t ref_s = victim->t_last_used_s > 0 ? victim->t_last_used_s : victim->t_saved_s;
+    const int64_t age_s = ref_s > 0 ? std::max<int64_t>(0, now_s - ref_s) : 0;
+    SRV_WRN(" - evicting prompt cache entry (%d tokens, age %" PRId64 "s, score %.2f, size = %.3f MiB)\n",
+            victim->prompt.n_tokens(), age_s, best_low, victim->size() / (1024.0 * 1024.0));
+
+    save_to_disk(*victim);
+    states.erase(victim);
 }
 
 std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, float & f_keep_best) const {
@@ -889,9 +925,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 void server_prompt_cache::update() {
     if (limit_size > 0) {
         while (!states.empty() && size() > limit_size) {
-            SRV_WRN(" - cache size limit reached, removing oldest entry (size = %.3f MiB)\n", states.front().size() / (1024.0 * 1024.0));
-
-            pop_oldest();
+            pop_victim();
         }
     }
 
@@ -903,10 +937,7 @@ void server_prompt_cache::update() {
 
     if (limit_tokens > 0) {
         while (!states.empty() && n_tokens() > limit_tokens_cur) {
-            SRV_WRN(" - cache token limit (%zu, est: %zu) reached, removing oldest entry (size = %.3f MiB)\n",
-                    limit_tokens, limit_tokens_cur, states.front().size() / (1024.0 * 1024.0));
-
-            pop_oldest();
+            pop_victim();
         }
     }
 

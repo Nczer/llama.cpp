@@ -564,6 +564,64 @@ static void test_server_prompt_cache_disk(testing & t) {
     fs::remove_all(dir);
 }
 
+static void test_server_prompt_cache_weighted_eviction(testing & t) {
+    const int64_t now_s = (int64_t) std::time(nullptr);
+
+    // 2 MiB budget: each entry is ~900 KiB, so 2 fit comfortably and inserting a 3rd evicts 1 entry
+    server_prompt_cache cache(/*limit_size_mib=*/ 2, /*limit_tokens=*/ 0);
+    constexpr size_t entry_bytes = 900 * 1024;
+
+    // Entry A: 80K tokens, used 5 minutes ago -> log2(80000) - 300/600 = 15.79
+    auto st_long = make_cache_state(80000, 1, entry_bytes);
+    auto * a = cache.alloc(st_long.prompt, st_long.data.main.size(), 0);
+    t.assert_true("alloc long", a != nullptr);
+    a->t_saved_s = now_s;
+    a->t_last_used_s = now_s - 300;
+
+    // Entry B: 2K tokens, used just now -> log2(2000) - 0 = 10.97 (should be evicted before A)
+    auto st_short = make_cache_state(2000, 2, entry_bytes);
+    auto * b = cache.alloc(st_short.prompt, st_short.data.main.size(), 0);
+    t.assert_true("alloc short", b != nullptr);
+    b->t_saved_s = now_s;
+    b->t_last_used_s = now_s;
+
+    // Entry C: 20K tokens, forces eviction -> short judge-like entry B should be evicted, long A stays
+    auto st_mid = make_cache_state(20000, 3, entry_bytes);
+    auto * c = cache.alloc(st_mid.prompt, st_mid.data.main.size(), 0);
+    t.assert_true("alloc mid", c != nullptr);
+    c->t_saved_s = now_s;
+    c->t_last_used_s = now_s;
+
+    t.assert_equal("two states remain after eviction", (size_t) 2, cache.states.size());
+    bool has_long = false, has_short = false, has_mid = false;
+    for (const auto & st : cache.states) {
+        if (st.prompt.n_tokens() == 80000) { has_long  = true; }
+        if (st.prompt.n_tokens() == 2000)  { has_short = true; }
+        if (st.prompt.n_tokens() == 20000) { has_mid   = true; }
+    }
+    t.assert_true("long 5m-old entry kept over fresh short entry", has_long && !has_short && has_mid);
+
+    // Now age entry A to 90 minutes old (log2(80000) - 5400/600 = 7.29 < fresh 2K at 10.97)
+    for (auto & st : cache.states) {
+        if (st.prompt.n_tokens() == 80000) {
+            st.t_last_used_s = now_s - 5400;
+        }
+    }
+    auto st_fresh_short = make_cache_state(2000, 4, entry_bytes);
+    auto * d = cache.alloc(st_fresh_short.prompt, st_fresh_short.data.main.size(), 0);
+    t.assert_true("alloc fresh short", d != nullptr);
+    d->t_saved_s = now_s;
+    d->t_last_used_s = now_s;
+
+    has_long = false;
+    bool has_fresh_short = false;
+    for (const auto & st : cache.states) {
+        if (st.prompt.n_tokens() == 80000) { has_long = true; }
+        if (st.prompt.n_tokens() == 2000)  { has_fresh_short = true; }
+    }
+    t.assert_true("stale 90m-old long entry evicted before active entries", !has_long && has_fresh_short);
+}
+
 static void test_server_tokens(testing & t) {
     t.test("basic",         test_server_tokens_basic);
     t.test("pos",           test_server_tokens_pos);
@@ -1894,6 +1952,7 @@ int main(int argc, char ** argv) {
     t.test("server_tokens",                   test_server_tokens);
     t.test("server_slot_sched",               test_server_slot_sched);
     t.test("server_prompt_cache_disk",        test_server_prompt_cache_disk);
+    t.test("server_prompt_cache_weighted",    test_server_prompt_cache_weighted_eviction);
     t.test("utf8",                            test_utf8);
     t.test("sse",                             test_sse);
     t.test("json_helpers",                    test_json_helpers);

@@ -83,8 +83,9 @@ struct server_prompt_cache_state {
     // metadata for monitoring / session affinity visibility
     std::string session_id;
     std::string prompt_preview;
-    int32_t     slot_id   = -1;
-    int64_t     t_saved_s = 0;
+    int32_t     slot_id       = -1;
+    int64_t     t_saved_s     = 0;
+    int64_t     t_last_used_s = 0;
 
     size_t size() const {
         size_t res = data.size();
@@ -217,7 +218,8 @@ struct server_prompt_cache {
 private:
     void save_to_disk(const server_prompt_cache_state & state);
 
-    void pop_oldest();
+    // evicts the lowest-weight entry (time- and token-length-weighted retention score)
+    void pop_victim();
 };
 
 // what the scheduler needs to know about a slot

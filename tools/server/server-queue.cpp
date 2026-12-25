@@ -434,6 +434,10 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
                 if (res && (!queue_tasks.empty() || !running)) {
                     break; // new task arrived or terminate
                 }
+                if (!res && callback_idle_tick && queue_tasks.empty() && queue_tasks_deferred.empty()) {
+                    lock.unlock();
+                    callback_idle_tick();
+                }
                 // otherwise, loop again to check sleeping condition
             }
         }

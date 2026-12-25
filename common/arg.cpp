@@ -1818,6 +1818,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_IDLE_SLOTS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--cache-idle-slots-seconds"}, "N",
+        "keep idle slots hot in VRAM across turns and spill them to the RAM prompt cache after N seconds idle (0 = disabled; when > 0, replaces eager --cache-idle-slots clear on new task; requires cache-ram)",
+        [](common_params & params, int value) {
+            params.cache_idle_slots_seconds = std::max(0, value);
+        }
+    ).set_env("LLAMA_ARG_CACHE_IDLE_SLOTS_SECONDS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--kv-unified-preempt"},
         {"--no-kv-unified-preempt"},
         string_format("when the unified KV cache is full, pause the newest request and recompute it later instead of failing (default: %s, requires unified KV)", params.kv_unified_preempt ? "enabled" : "disabled"),

@@ -390,6 +390,7 @@ struct server_slot {
 
     // used to determine the slot that has been used the longest
     int64_t t_last_used = -1;
+    bool    idle_spilled = false;
 
     // optional coding-agent / client session affinity tag
     std::string session_id;
@@ -471,10 +472,17 @@ struct server_slot {
             return false;
         }
 
+        const int64_t now_s = (int64_t) std::time(nullptr);
         cur->session_id     = session_id;
         cur->prompt_preview = prompt_preview;
         cur->slot_id        = id;
-        cur->t_saved_s      = (int64_t) std::time(nullptr);
+        cur->t_saved_s      = now_s;
+        if (t_last_used > 0) {
+            const int64_t idle_s = std::max<int64_t>(0, (ggml_time_us() - t_last_used) / 1000000LL);
+            cur->t_last_used_s = std::max<int64_t>(1, now_s - idle_s);
+        } else {
+            cur->t_last_used_s = now_s;
+        }
 
         SLT_TRC(*this, "prompt cache save took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
 
@@ -498,6 +506,7 @@ struct server_slot {
         prompt.clear();
 
         shares_cells = false;
+        idle_spilled = false;
     }
 
     std::vector<common_adapter_lora_info> lora;
@@ -797,7 +806,8 @@ struct server_slot {
 
             SLT_INF(*this, "stop processing: n_tokens = %d, truncated = %d\n", prompt.n_tokens(), truncated);
 
-            t_last_used = ggml_time_us();
+            t_last_used  = ggml_time_us();
+            idle_spilled = false;
 
             state = SLOT_STATE_IDLE;
 
@@ -1523,9 +1533,27 @@ private:
             t_kv_tier_idle_since_us = 0;
             return;
         }
+        for (const auto & slot : slots) {
+            if (slot.is_processing()) {
+                t_kv_tier_idle_since_us = 0;
+                return;
+            }
+        }
         const uint32_t used_tgt = llama_memory_kv_used_max_p1(ctx_tgt);
         const uint32_t used_dft = ctx_dft ? llama_memory_kv_used_max_p1(ctx_dft) : 0;
-        const uint32_t used_max = std::max(used_tgt, used_dft);
+        uint32_t used_max = std::max(used_tgt, used_dft);
+
+        // Protect recently-used RAM prompt cache entries (active within 60s, e.g. from --cache-idle-slots
+        // when a short judge/subagent turn runs) so we don't thrash shrink + regrow between turns.
+        if (prompt_cache) {
+            const int64_t now_s = (int64_t) std::time(nullptr);
+            for (const auto & st : prompt_cache->states) {
+                const int64_t ref_s = st.t_last_used_s > 0 ? st.t_last_used_s : st.t_saved_s;
+                if (ref_s > 0 && now_s - ref_s < 60) {
+                    used_max = std::max<uint32_t>(used_max, (uint32_t) st.prompt.tokens.size());
+                }
+            }
+        }
 
         uint32_t target = kv_tier_init_cells;
         while (target < used_max + 2048u && target < kv_tier_cur_cells) {
@@ -1536,17 +1564,15 @@ private:
             return;
         }
 
-        // Shrink immediately once active cells drop well below the target tier (e.g. a huge prompt was replaced
-        // by a normal chat), or after a 5s idle grace window when still moderately full.
+        // Always require a 15s idle grace window before shrinking so multi-turn agent/judge loops
+        // never pay a shrink+regrow stall between turns.
         const int64_t now = ggml_time_us();
-        if (used_max > target / 2u) {
-            if (t_kv_tier_idle_since_us == 0) {
-                t_kv_tier_idle_since_us = now;
-                return;
-            }
-            if (now - t_kv_tier_idle_since_us < 5000000LL) {
-                return;
-            }
+        if (t_kv_tier_idle_since_us == 0) {
+            t_kv_tier_idle_since_us = now;
+            return;
+        }
+        if (now - t_kv_tier_idle_since_us < 15000000LL) {
+            return;
         }
         t_kv_tier_idle_since_us = 0;
         resize_kv_tier(target);
@@ -2692,11 +2718,33 @@ private:
         queue_tasks.on_update_slots([this]() {
             update_slots();
         });
+        queue_tasks.on_idle_tick([this]() {
+            for (const auto & slot : slots) {
+                if (slot.is_processing()) {
+                    return;
+                }
+            }
+            maybe_unload_idle_mmproj();
+            maybe_evict_idle_slots();
+            maybe_shrink_kv_tier();
+        });
         queue_tasks.on_sleeping_state([this](bool sleeping) {
             handle_sleeping_state(sleeping);
         });
 
         metrics.init();
+
+        if (params_base.cache_idle_slots_seconds > 0) {
+            if (params_base.cache_ram_mib == 0) {
+                SRV_WRN("%s", "--cache-idle-slots-seconds requires --cache-ram, disabling\n");
+                params_base.cache_idle_slots_seconds = 0;
+            } else {
+                // Timed idle spill replaces eager per-task clear so alternating slots stay hot in VRAM
+                params_base.cache_idle_slots = false;
+                SRV_INF("idle slots will stay hot in VRAM and spill to RAM prompt cache after %ds idle\n",
+                        params_base.cache_idle_slots_seconds);
+            }
+        }
 
         if (params_base.cache_idle_slots) {
             if (params_base.cache_ram_mib == 0) {
@@ -2946,6 +2994,36 @@ private:
         }
     }
 
+    // timed idle-slot spill: keep slots hot in VRAM across turns, then spill to RAM prompt cache after N seconds idle
+    void maybe_evict_idle_slots() {
+        if (params_base.cache_idle_slots_seconds <= 0 || !prompt_cache || params_base.cache_ram_mib == 0) {
+            return;
+        }
+        const int64_t now_us = ggml_time_us();
+        const int64_t ttl_us = (int64_t) params_base.cache_idle_slots_seconds * 1000000LL;
+        for (auto & slot : slots) {
+            if (slot.is_processing() || slot.idle_spilled || slot.prompt.n_tokens() == 0 || slot.t_last_used <= 0) {
+                continue;
+            }
+            if (now_us - slot.t_last_used < ttl_us) {
+                continue;
+            }
+            SLT_INF(slot, "idle for %.1fs (>= %ds), spilling %d tokens to RAM prompt cache\n",
+                    (now_us - slot.t_last_used) / 1e6, params_base.cache_idle_slots_seconds, slot.prompt.n_tokens());
+            if (slot.prompt_save(*prompt_cache)) {
+                prompt_cache->update();
+                if (params_base.kv_unified) {
+                    slot.prompt_clear();
+                } else {
+                    slot.idle_spilled = true;
+                }
+            } else {
+                // Already cached or exceeds cache_ram limit: keep VRAM intact and don't re-attempt every tick
+                slot.idle_spilled = true;
+            }
+        }
+    }
+
     // save idle slots (except id_slot_keep) to the prompt cache; with a unified KV cache, also clear them
     void cache_idle_slots(int32_t id_slot_keep = -1) {
         if (!params_base.cache_idle_slots) {
@@ -2979,12 +3057,49 @@ private:
 
         const auto lora = get_task_lora(task);
 
-        if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+        // Proactively grow physical KV tier before restoring from RAM prompt cache so
+        // llama_state_seq_set_data_ext does not fail with "not enough cells in kv cache".
+        if (kv_tier_cur_cells > 0 && kv_tier_cur_cells < kv_tier_max_cells) {
+            int lcp = 0;
+            float f_keep = -1.0f;
+            const auto it_best = prompt_cache->find_better(slot.prompt, task.tokens, lora, lcp, f_keep);
+            if (it_best != prompt_cache->states.cend()) {
+                uint32_t live_other = 0;
+                if (params_base.kv_unified) {
+                    for (const auto & s : slots) {
+                        if (s.id != slot.id) {
+                            live_other += (uint32_t) s.prompt.n_tokens();
+                        }
+                    }
+                }
+                const uint32_t restore_cells = (uint32_t) it_best->prompt.tokens.size();
+                const uint32_t needed = std::min(kv_tier_max_cells, live_other + restore_cells + 1024u);
+                if (needed > kv_tier_cur_cells) {
+                    ensure_kv_tier_for_cells(needed);
+                }
+            }
+        }
+
+        bool loaded = slot.prompt_load(*prompt_cache, task.tokens, lora);
+        if (!loaded) {
             slot.prompt_clear();
 
-            // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
+            // Retry after growing physical KV tier if not yet at max (covers disk-cached entries or fragmentation)
+            if (kv_tier_cur_cells > 0 && kv_tier_cur_cells < kv_tier_max_cells) {
+                const uint32_t target = std::min(kv_tier_max_cells,
+                        std::max(kv_tier_cur_cells * 2u, (uint32_t) task.tokens.size() + 1024u));
+                if (ensure_kv_tier_for_cells(target)) {
+                    SLT_INF(slot, "%s", "retrying prompt restore after growing KV tier\n");
+                    loaded = slot.prompt_load(*prompt_cache, task.tokens, lora);
+                    if (!loaded) {
+                        slot.prompt_clear();
+                    }
+                }
+            }
+
+            // with a unified KV cache, the restore can still fail because idle slots hold the cells it needs
             // the cache entry is kept on failure, so free those slots and retry
-            if (params_base.kv_unified) {
+            if (!loaded && params_base.kv_unified) {
                 if (params_base.cache_idle_slots) {
                     cache_idle_slots(slot.id);
 
@@ -4827,6 +4942,8 @@ private:
                     }
                     if (slots_processing == 0) {
                         maybe_unload_idle_mmproj();
+                        maybe_evict_idle_slots();
+                        maybe_shrink_kv_tier();
                     }
 
                     const int32_t n_ctx_slot = !slots.empty() ? slots[0].n_ctx : (int32_t) params_base.n_ctx;
@@ -5111,8 +5228,9 @@ private:
                             {"kv_cache_mib",    pc_bytes / (1024.0 * 1024.0)},
                         }},
                         {"kv_cache", {
-                            {"unified",            params_base.kv_unified},
-                            {"cache_idle_slots",   params_base.cache_idle_slots},
+                            {"unified",                  params_base.kv_unified},
+                            {"cache_idle_slots",         params_base.cache_idle_slots},
+                            {"cache_idle_slots_seconds", params_base.cache_idle_slots_seconds},
                             {"pool_cells_used",    live_kv_cells},
                             {"pool_cells_total",   n_ctx_total},
                             {"tier_init_cells",    kv_tier_init_cells},
@@ -5387,6 +5505,7 @@ private:
                 SRV_TRC("%s", "all slots are idle\n");
 
                 maybe_unload_idle_mmproj();
+                maybe_evict_idle_slots();
                 maybe_shrink_kv_tier();
                 prune_vision_cache();
                 metrics_flush_idle();

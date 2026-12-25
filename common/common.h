@@ -693,6 +693,7 @@ struct common_params {
     int32_t n_cache_reuse       = 0;     // min chunk size to reuse from the cache via KV shifting
     bool    cache_prompt        = true;  // whether to enable prompt caching
     bool    cache_idle_slots    = true;  // save and clear idle slots upon starting a new task
+    int32_t cache_idle_slots_seconds = 0; // if > 0, keep idle slots in VRAM and spill to RAM prompt cache after N seconds idle
     bool    kv_unified_preempt  = true;  // preempt and recompute a request when the unified KV cache is full
     int32_t n_ctx_checkpoints   = 32;    // max number of context checkpoints per slot
     int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
