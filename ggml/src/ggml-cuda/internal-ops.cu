@@ -228,7 +228,7 @@ static __device__ int32_t cache_victim(const cache_state & st, const int il, con
 // one block, the list updates are serial
 static __global__ void cache_assign(
         const int32_t * ids_ptr, int32_t * dst_ptr, int32_t * carry, const cache_state st,
-        const int il, const int n_ids, const int n_tokens, const uint32_t share_q, const int n_zero) {
+        const int il, const int n_ids, const int n_tokens, const uint32_t share_q, const int n_zero, const int n_pinned) {
     const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
     int32_t       * GGML_CUDA_RESTRICT dst = dst_ptr;
 
@@ -305,33 +305,72 @@ static __global__ void cache_assign(
             }
         }
 
+        // Partition misses: experts >= pin_lim are unpinned and MUST run on the host (never UVA-filled by GPU)
+        const int32_t pin_lim = (carry != nullptr && n_pinned > 0 && n_pinned < st.n_expert) ? n_pinned : st.n_expert;
+        int n_forced = 0;
+        if (pin_lim < st.n_expert) {
+            for (int i = 0; i < n; ++i) {
+                if (s_uniq[s_miss[i]] >= pin_lim) {
+                    const int32_t t = s_miss[n_forced];
+                    s_miss[n_forced] = s_miss[i];
+                    s_miss[i] = t;
+                    n_forced++;
+                }
+            }
+        }
+
         // with a share, part of the misses is left to the host once the cache is full, the carry keeps the share right on average
-        int n_keep = 0;
+        int n_keep = n_forced;
         if (carry != nullptr) {
             const uint64_t acc = (uint64_t) n*(*st.n_filled == st.n_slots ? share_q : 0) + (uint32_t) carry[il];
             carry[il] = (int32_t) (acc & 0xffff);
-            n_keep    = (int) min(acc >> 16, (uint64_t) n);
+            const int n_share = (int) min(acc >> 16, (uint64_t) n);
+            n_keep = max(n_forced, n_share);
         }
         if (n_keep > 0) {
-            // the misses with the lowest CRF, all the misses are used at the same clock
-            const float * crf = st.crf + (int64_t) il*st.n_expert;
-            for (int i = 1; i < n; ++i) {
-                const int32_t k = s_miss[i];
-                const int32_t e = s_uniq[k];
-                int j = i;
-                for (; j > 0; --j) {
-                    const int32_t e_j = s_uniq[s_miss[j - 1]];
-                    if (!(crf[e_j] > crf[e] || (crf[e_j] == crf[e] && e_j > e))) {
-                        break;
+            // sort the pinned misses [n_forced .. n) by ascending CRF; forced unpinned misses stay in [0 .. n_forced)
+            if (n_keep > n_forced) {
+                const float * crf = st.crf + (int64_t) il*st.n_expert;
+                for (int i = n_forced + 1; i < n; ++i) {
+                    const int32_t k = s_miss[i];
+                    const int32_t e = s_uniq[k];
+                    int j = i;
+                    for (; j > n_forced; --j) {
+                        const int32_t e_j = s_uniq[s_miss[j - 1]];
+                        if (!(crf[e_j] > crf[e] || (crf[e_j] == crf[e] && e_j > e))) {
+                            break;
+                        }
+                        s_miss[j] = s_miss[j - 1];
                     }
-                    s_miss[j] = s_miss[j - 1];
+                    s_miss[j] = k;
                 }
-                s_miss[j] = k;
             }
-            // each gets one of the n_zero slots after the cached ones that its tokens do not use yet, a miss that gets none is copied
+            // each gets one of the n_zero slots after the cached ones that its tokens do not use yet;
+            // optional pinned misses that get none are copied, while forced unpinned misses always stay on host
             const int n_used = n_ids/n_tokens;
             uint64_t token_zero[CUDA_CACHE_SHARE_MAX_TOKENS] = { 0 };
-            for (int i = 0; i < n_keep; ) {
+            for (int i = 0; i < n_forced; ++i) {
+                const int32_t e = s_uniq[s_miss[i]];
+                uint64_t used = 0;
+                for (int k = 0; k < n_ids; ++k) {
+                    if (s_ids[k] == e) {
+                        used |= token_zero[k/n_used];
+                    }
+                }
+                const int z = used == ~0ull ? 64 : __ffsll((long long) ~used) - 1;
+                if (z < n_zero) {
+                    for (int k = 0; k < n_ids; ++k) {
+                        if (s_ids[k] == e) {
+                            token_zero[k/n_used] |= 1ull << z;
+                        }
+                    }
+                    s_slot[e] = st.n_slots + z;
+                } else {
+                    // two_pass skips all host misses (planes 2 & 3 = -1); sentinel >= n_slots prevents GPU fill
+                    s_slot[e] = st.n_slots;
+                }
+            }
+            for (int i = n_forced; i < n_keep; ) {
                 const int32_t e = s_uniq[s_miss[i]];
                 uint64_t used = 0;
                 for (int k = 0; k < n_ids; ++k) {
@@ -466,10 +505,12 @@ static bool ggml_cuda_internal_cache_assign_supported(const ggml_tensor * op) {
 
     const ggml_tensor * carry = op->src[7];
     if (carry != nullptr) {
-        const int64_t share_q = op->op_params[GGML_INTERNAL_OP_PARAMS + 3];
-        const int64_t n_zero  = op->op_params[GGML_INTERNAL_OP_PARAMS + 4];
+        const int64_t share_q  = op->op_params[GGML_INTERNAL_OP_PARAMS + 3];
+        const int64_t n_zero   = op->op_params[GGML_INTERNAL_OP_PARAMS + 4];
+        const int64_t n_pinned = op->op_params[GGML_INTERNAL_OP_PARAMS + 5];
         if (carry->type != GGML_TYPE_I32 || !ggml_is_contiguous(carry) || ggml_nelements(carry) != st.n_layer ||
-                share_q < 0 || share_q > 65536 || n_zero < 0 || n_zero > 64 || ggml_nrows(ids) > CUDA_CACHE_SHARE_MAX_TOKENS) {
+                share_q < 0 || share_q > 65536 || n_zero < 0 || n_zero > 64 ||
+                n_pinned < 0 || n_pinned > st.n_expert || ggml_nrows(ids) > CUDA_CACHE_SHARE_MAX_TOKENS) {
             return false;
         }
     }
@@ -491,7 +532,8 @@ static void ggml_cuda_internal_cache_assign(ggml_backend_cuda_context & ctx, ggm
     ggml_cuda_kernel_launch(cache_assign, launch_params,
         (const int32_t *) ids->data, (int32_t *) dst->data, carry ? (int32_t *) carry->data : nullptr, st, il,
         (int) ggml_nelements(ids), (int) ggml_nrows(ids),
-        (uint32_t) dst->op_params[GGML_INTERNAL_OP_PARAMS + 3], (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 4]);
+        (uint32_t) dst->op_params[GGML_INTERNAL_OP_PARAMS + 3], (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 4],
+        carry ? (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 5] : 0);
 }
 
 // few blocks: the source is read over the bus, more loads in flight do not make it faster

@@ -772,6 +772,7 @@ llama_model_loader::llama_model_loader(
         // Ashlar exclusive-blobs support: register strided [gate|up|down] MoE experts from model.experts.blobs
         bool ashlar_exclusive = false;
         get_key("ashlar.exclusive_blobs", ashlar_exclusive, false);
+        get_key("ashlar.experts_permuted", ashlar_experts_permuted, false);
         if (ashlar_exclusive) {
             std::string blobs_rel  = "model.experts.blobs";
             std::string layout_rel = "model.experts.layout";
@@ -790,6 +791,9 @@ llama_model_loader::llama_model_loader(
             std::string header;
             if (!std::getline(fl, header) || header.rfind("# ashlar experts v1:", 0) != 0) {
                 throw std::runtime_error(format("%s: unsupported Ashlar layout header in '%s'", __func__, layout_path.c_str()));
+            }
+            if (header.find("permuted=1") != std::string::npos) {
+                ashlar_experts_permuted = true;
             }
             int64_t n_expert_blob = 0;
             {

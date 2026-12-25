@@ -107,6 +107,7 @@ struct llama_model_loader {
     bool no_alloc;
     bool load_mtp;
     int32_t ashlar_blob_file_idx = -1;
+    bool    ashlar_experts_permuted = false;
 
     // handle TENSOR_READ_LAZY
     // use case: keep PLE / engrams embd tensors on disk, read them on demand

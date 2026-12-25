@@ -1214,6 +1214,23 @@ struct moe_cache_pins {
         }
     }
 
+    bool has_range(const void * ptr, size_t size) const {
+        if (pinned_ranges.empty() || ptr == nullptr || size == 0) {
+            return false;
+        }
+        const uintptr_t p = (uintptr_t) ptr;
+        const uintptr_t e = p + size;
+        if (e < p) {
+            return false;
+        }
+        for (const auto & [beg, end] : pinned_ranges) {
+            if (p >= beg && e <= end) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     bool has(const ggml_tensor * t) const {
         if (ptrs.empty() || t == nullptr || t->data == nullptr) {
             return false;
@@ -1232,6 +1249,193 @@ struct moe_cache_pins {
 
     bool empty() const {
         return ptrs.empty();
+    }
+
+    // Per-expert prefix pinning for Ashlar 1-DMA blob groups when full slabs exceed the pin budget:
+    // pins the first n_pinned_out experts [0 .. n_pinned_out - 1] of every layer in weights so all
+    // layers stay in-graph (unpinned misses >= n_pinned_out route to CPU serve()).
+    // Returns bytes newly pinned, or 0 if full slabs fit (caller should use pin()) or prefix pinning is inapplicable.
+    size_t pin_prefix(
+            const llama_model & model,
+            ggml_backend_reg_t reg,
+            const std::vector<const ggml_tensor *> & weights,
+            const std::vector<llama_model::mapping> & mappings,
+            size_t pin_mib,
+            size_t blob_bytes,
+            int32_t n_expert,
+            int32_t min_experts,
+            int32_t & n_pinned_out) {
+        n_pinned_out = 0;
+        if (model.load_mode() != LLAMA_LOAD_MODE_AUTO || model.no_host() || mappings.empty() ||
+                weights.empty() || blob_bytes == 0 || (blob_bytes % 4096) != 0 || n_expert <= 0) {
+            return 0;
+        }
+
+        auto * pin_fn   = (bool (*)(void *, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_register_host_buffer");
+        auto * unpin_fn = (void (*)(void *))         ggml_backend_reg_get_proc_address(reg, "ggml_backend_unregister_host_buffer");
+        if (pin_fn == nullptr || unpin_fn == nullptr) {
+            return 0;
+        }
+
+#ifdef __linux__
+        setenv("GGML_CUDA_REGISTER_HOST", "1", 0);
+#endif
+
+        table_t & tab = table();
+        std::lock_guard<std::mutex> lock(tab.mutex);
+
+        const size_t full_layer_bytes = (size_t) n_expert * blob_bytes;
+        struct item_t {
+            void * ptr;
+            size_t map_idx;
+            size_t file_off;
+        };
+        std::vector<item_t> items;
+        items.reserve(weights.size());
+        size_t reused_size = 0;
+        for (const ggml_tensor * t : weights) {
+            if (!t || !t->data) {
+                return 0;
+            }
+            const auto key = std::make_pair(reg, t->data);
+            const auto it  = tab.entries.find(key);
+            if (it != tab.entries.end()) {
+                if (reused_size == 0) {
+                    reused_size = it->second.size;
+                } else if (reused_size != it->second.size) {
+                    return 0;
+                }
+                continue;
+            }
+            const uintptr_t ptr = (uintptr_t) t->data;
+            bool found = false;
+            for (size_t mi = 0; mi < mappings.size(); ++mi) {
+                const auto & m = mappings[mi];
+                const uintptr_t base = (uintptr_t) m.addr;
+                if (ptr >= base && ptr + full_layer_bytes <= base + m.size) {
+                    items.push_back({ t->data, mi, (size_t) (ptr - base) });
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                return 0;
+            }
+        }
+        // If all layers were already prefix-pinned by another context, reuse them
+        if (items.empty() && reused_size > 0 && reused_size < full_layer_bytes && (reused_size % blob_bytes) == 0) {
+            for (const ggml_tensor * t : weights) {
+                if (ptrs.count(t->data)) {
+                    continue;
+                }
+                const auto key = std::make_pair(reg, t->data);
+                auto it = tab.entries.find(key);
+                if (it != tab.entries.end()) {
+                    it->second.refs++;
+                    handles.push_back(key);
+                    ptrs.insert(t->data);
+                    pinned_ranges.emplace_back((uintptr_t) t->data, (uintptr_t) t->data + it->second.size);
+                    pinned_bytes += it->second.size;
+                }
+            }
+            n_pinned_out = (int32_t) (reused_size / blob_bytes);
+            return 0;
+        }
+        if (items.size() != weights.size()) {
+            return 0;
+        }
+
+        size_t ram_free  = 0;
+        size_t ram_total = 0;
+        ggml_backend_dev_memory(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), &ram_free, &ram_total);
+        const size_t margin = 4ull*1024*1024*1024;
+        size_t budget = pin_mib > 0 ? (pin_mib > SIZE_MAX/(1024*1024) ? SIZE_MAX : pin_mib*1024*1024)
+                                    : (ram_total/2 > margin ? ram_total/2 - margin : 0);
+#ifdef _WIN32
+        size_t n_dev = 0;
+        for (const auto & d : model.devices) {
+            if (ggml_backend_dev_backend_reg(d.dev) == reg) {
+                n_dev++;
+            }
+        }
+        if (n_dev > 1) {
+            budget /= n_dev;
+        }
+#endif
+        const size_t rem_free = ram_free > margin ? ram_free - margin : 0;
+        const size_t rem      = std::min(budget > tab.total_bytes ? budget - tab.total_bytes : 0, rem_free);
+        const size_t total_need = items.size() * full_layer_bytes;
+        if (rem >= total_need) {
+            // Everything fits cleanly — let full pin() handle it
+            return 0;
+        }
+        const int32_t k_pin = (int32_t) std::min<size_t>((size_t) n_expert, (rem / items.size()) / blob_bytes);
+        if (k_pin < min_experts || k_pin >= n_expert) {
+            return 0;
+        }
+
+        const size_t prefix_bytes = (size_t) k_pin * blob_bytes;
+        LLAMA_LOG_INFO("%s: prefix-pinning %d/%d experts per layer (%.2f of %.2f MiB across %zu layers)...\n",
+            __func__, k_pin, n_expert, (items.size() * prefix_bytes)/1024.0/1024.0, total_need/1024.0/1024.0, items.size());
+
+#ifdef __linux__
+        std::vector<int> map_fds(mappings.size(), -1);
+        auto close_fds = [&]() {
+            for (int fd : map_fds) {
+                if (fd >= 0) {
+                    close(fd);
+                }
+            }
+        };
+#endif
+        std::vector<std::pair<ggml_backend_reg_t, void *>> local_keys;
+        local_keys.reserve(items.size());
+        size_t n_pinned = 0;
+        bool ok = true;
+        for (const auto & it : items) {
+            if (!pin_fn(it.ptr, prefix_bytes)) {
+                ok = false;
+                break;
+            }
+#ifdef __linux__
+            if (map_fds[it.map_idx] < 0 && !mappings[it.map_idx].path.empty()) {
+                map_fds[it.map_idx] = open(mappings[it.map_idx].path.c_str(), O_RDONLY);
+            }
+            if (map_fds[it.map_idx] >= 0) {
+                (void) posix_fadvise(map_fds[it.map_idx], (off_t) it.file_off, (off_t) prefix_bytes, POSIX_FADV_DONTNEED);
+            }
+#endif
+            const auto key = std::make_pair(reg, it.ptr);
+            tab.entries.emplace(key, entry{ prefix_bytes, 1, unpin_fn });
+            local_keys.push_back(key);
+            n_pinned += prefix_bytes;
+        }
+#ifdef __linux__
+        close_fds();
+#endif
+        if (!ok) {
+            // Roll back partial prefix pin so caller can fall back to standard per-layer pin()
+            for (const auto & key : local_keys) {
+                auto it = tab.entries.find(key);
+                if (it != tab.entries.end()) {
+                    it->second.unpin(key.second);
+                    tab.entries.erase(it);
+                }
+            }
+            return 0;
+        }
+
+        for (const auto & key : local_keys) {
+            handles.push_back(key);
+            ptrs.insert(key.second);
+            pinned_ranges.emplace_back((uintptr_t) key.second, (uintptr_t) key.second + prefix_bytes);
+        }
+        tab.total_bytes += n_pinned;
+        pinned_bytes    += n_pinned;
+        n_pinned_out     = k_pin;
+        LLAMA_LOG_INFO("%s: prefix-pinned %d/%d experts per layer (%.2f of %.2f MiB); unpinned tail runs on CPU pool\n",
+            __func__, k_pin, n_expert, n_pinned/1024.0/1024.0, total_need/1024.0/1024.0);
+        return n_pinned;
     }
 
     // with -lm auto (unless --no-host), page-lock the mmap'd data of these weights in place for faster uploads, up to half of the RAM minus 4 GiB (divided among GPUs on Windows)
@@ -1437,6 +1641,7 @@ struct llama_moe_cache::impl {
         size_t              blob_bytes = 0;
         std::vector<size_t> blob_sub_offs;
         ggml_tensor       * blob_bank  = nullptr;
+        int32_t             n_pinned   = 0; // 0 = all experts pinned (or unpinned group); >0 = prefix [0..n_pinned) pinned per layer
         std::vector<std::array<int64_t, LLAMA_MOE_CACHE_SCALE_COUNT>> scale_rows;
         std::vector<llama_moe_cache_scales> scale_banks;
         size_t n_scalar = 0; // per-tensor scales of all layers
@@ -1576,6 +1781,22 @@ struct llama_moe_cache::impl {
     std::vector<moe_cache_stager::range> staged_uploads;
     moe_cache_pins pins;
     std::vector<uint8_t> staging; // see read_upload
+
+    bool is_host_pinned_range(ggml_backend_t backend, const ggml_tensor * w, size_t offset, size_t size) const {
+        if (w == nullptr || w->data == nullptr || size == 0) {
+            return false;
+        }
+        if (pins.has_range((const uint8_t *) w->data + offset, size)) {
+            return true;
+        }
+        if (w->buffer != nullptr) {
+            ggml_backend_buffer_type_t buft_host = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend));
+            if (buft_host != nullptr && ggml_backend_buffer_get_type(w->buffer) == buft_host) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     bool is_host_pinned(ggml_backend_t backend, const ggml_tensor * w) const {
         if (w == nullptr) {
@@ -1906,6 +2127,124 @@ struct llama_moe_cache::impl {
         const char * env_in_graph = getenv("LLAMA_MOE_CACHE_IN_GRAPH");
         bool in_graph = trace == nullptr && model.hdmd.rot.empty() && (env_in_graph == nullptr || atoi(env_in_graph) != 0);
 
+        // Pin mmap'd host experts BEFORE VRAM slot allocation so partial pinning can either:
+        //  (1) prefix-pin [0..n_pinned) of every layer in Ashlar blob groups (when permuted or LLAMA_MOE_CACHE_PREFIX_PIN=1),
+        //      keeping ALL layers in-graph with unpinned misses routed to the CPU pool, OR
+        //  (2) split mixed pinned/unpinned layers into two groups so every pinned layer stays in-graph + AVX-512 CPU pool.
+        std::vector<llama_model::mapping> mappings;
+        size_t mem_before   = 0;
+        size_t newly_pinned = 0;
+        if (!no_alloc) {
+            mappings   = model.get_mappings();
+            mem_before = llama_moe_cache_mem_available();
+
+            const char * env_prefix = getenv("LLAMA_MOE_CACHE_PREFIX_PIN");
+            const bool want_prefix = (env_prefix != nullptr && *env_prefix != '\0')
+                ? (atoi(env_prefix) != 0)
+                : model.ashlar_experts_permuted;
+
+            std::vector<bool> group_prefix_pinned(groups.size(), false);
+            if (want_prefix && in_graph && cpu_share > 0.0f) {
+                for (size_t ig = 0; ig < groups.size(); ++ig) {
+                    group & g = groups[ig];
+                    if (!g.host || !g.is_blob || (g.blob_bytes % 4096) != 0 || g.layers.empty()) {
+                        continue;
+                    }
+                    if (std::any_of(g.scale_rows.begin(), g.scale_rows.end(), [](const auto & rows) { return rows[0] > 0 || rows[1] > 0; })) {
+                        continue;
+                    }
+                    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(devices[g.id].backend));
+                    std::vector<const ggml_tensor *> w0s;
+                    w0s.reserve(g.layers.size());
+                    for (int32_t il : g.layers) {
+                        auto exps = llama_moe_cache_layer_experts(model.layers[il]);
+                        if (!exps.empty()) {
+                            w0s.push_back(exps[0]);
+                        }
+                    }
+                    if (w0s.size() != g.layers.size()) {
+                        continue;
+                    }
+                    int32_t k_pin = 0;
+                    const size_t np = pins.pin_prefix(model, reg, w0s, mappings, pin_mib, g.blob_bytes, (int32_t) g.ref[0]->ne[2], n_expert_used, k_pin);
+                    if (k_pin > 0) {
+                        newly_pinned += np;
+                        g.n_pinned = k_pin;
+                        group_prefix_pinned[ig] = true;
+                    }
+                }
+            }
+
+            std::map<ggml_backend_reg_t, std::vector<const ggml_tensor *>> reg_experts;
+            for (size_t ig = 0; ig < groups.size(); ++ig) {
+                const group & g = groups[ig];
+                if (!g.host || group_prefix_pinned[ig]) {
+                    continue;
+                }
+                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(devices[g.id].backend));
+                auto & experts = reg_experts[reg];
+                for (int32_t il : g.layers) {
+                    auto exps = llama_moe_cache_layer_experts(model.layers[il]);
+                    if (g.is_blob && !exps.empty()) {
+                        experts.push_back(exps[0]);
+                    } else {
+                        experts.insert(experts.end(), exps.begin(), exps.end());
+                    }
+                }
+            }
+            for (const auto & [reg, experts] : reg_experts) {
+                newly_pinned += pins.pin(model, reg, experts, mappings, pin_mib);
+            }
+
+            // Split any full-layer group that is partially pinned into pinned + unpinned groups
+            // so the pinned layers keep in-graph lookup/fill, CUDA graphs, and the AVX-512 CPU pool.
+            const size_t n_orig_groups = groups.size();
+            for (size_t ig = 0; ig < n_orig_groups; ++ig) {
+                if (groups[ig].n_pinned > 0 || !groups[ig].host || groups[ig].layers.size() < 2) {
+                    continue;
+                }
+                std::vector<int32_t> pin_layers;
+                std::vector<int32_t> unpin_layers;
+                for (int32_t il : groups[ig].layers) {
+                    auto exps = llama_moe_cache_layer_experts(model.layers[il]);
+                    const bool all_pinned = !exps.empty() && std::all_of(exps.begin(), exps.end(), [&](const ggml_tensor * t) {
+                        return pins.has(t);
+                    });
+                    if (all_pinned) {
+                        pin_layers.push_back(il);
+                    } else {
+                        unpin_layers.push_back(il);
+                    }
+                }
+                if (pin_layers.empty() || unpin_layers.empty()) {
+                    continue;
+                }
+                const size_t total_l = groups[ig].layers.size();
+                const size_t total_hb = groups[ig].host_bytes;
+                const size_t per_l_hb = total_hb / total_l;
+
+                group gu;
+                gu.id            = groups[ig].id;
+                gu.ref           = groups[ig].ref;
+                gu.layers        = std::move(unpin_layers);
+                gu.is_blob       = groups[ig].is_blob;
+                gu.blob_bytes    = groups[ig].blob_bytes;
+                gu.blob_sub_offs = groups[ig].blob_sub_offs;
+                gu.scale_rows    = groups[ig].scale_rows;
+                gu.host          = groups[ig].host;
+                gu.host_bytes    = per_l_hb * gu.layers.size();
+                gu.n_scalar      = groups[ig].n_scalar * gu.layers.size() / total_l;
+
+                groups[ig].layers     = std::move(pin_layers);
+                groups[ig].host_bytes = total_hb - gu.host_bytes;
+                groups[ig].n_scalar  -= gu.n_scalar;
+
+                LLAMA_LOG_INFO("%s: split partially pinned group %zu -> %zu pinned layers (in-graph) + %zu unpinned layers\n",
+                    __func__, ig, groups[ig].layers.size(), gu.layers.size());
+                groups.push_back(std::move(gu));
+            }
+        }
+
         std::vector<size_t> n_tensors(devices.size(), 0);
         size_t n_tensors_host = 0;
         for (group & g : groups) {
@@ -2078,36 +2417,6 @@ struct llama_moe_cache::impl {
             }
         }
 
-        // Pin mmap'd host experts BEFORE init_dev() so supports_in_graph() sees pinned Ashlar blobs
-        // (registered with cudaHostRegisterMapped) as GPU-accessible for 1-DMA in-graph fills.
-        std::vector<llama_model::mapping> mappings;
-        size_t mem_before = 0;
-        size_t newly_pinned = 0;
-        if (!no_alloc) {
-            mappings = model.get_mappings();
-
-            std::map<ggml_backend_reg_t, std::vector<const ggml_tensor *>> reg_experts;
-            for (const group & g : groups) {
-                if (g.n_slots == 0 || !g.host) {
-                    continue;
-                }
-                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(devices[g.id].backend));
-                auto & experts = reg_experts[reg];
-                for (int32_t il : g.layers) {
-                    if (g.is_blob && !layers[il].experts.empty()) {
-                        // Ashlar blob projections overlap one contiguous slab per layer: pin once via experts[0]
-                        experts.push_back(layers[il].experts[0]);
-                    } else {
-                        experts.insert(experts.end(), layers[il].experts.begin(), layers[il].experts.end());
-                    }
-                }
-            }
-            mem_before = llama_moe_cache_mem_available();
-            for (const auto & [reg, experts] : reg_experts) {
-                newly_pinned += pins.pin(model, reg, experts, mappings, pin_mib);
-            }
-        }
-
         // with a CPU share, the device leaves misses to the host part
         if (in_graph && n_zero > 0) {
             in_graph = init_host_part(no_alloc);
@@ -2132,15 +2441,20 @@ struct llama_moe_cache::impl {
             size_t mapped = 0;
             for (const layer & l : layers) {
                 if (l.ig >= 0 && groups[l.ig].is_blob && !l.experts.empty()) {
+                    const group & g = groups[l.ig];
                     const ggml_tensor * t = l.experts[0];
-                    if (pins.has(t) || !ggml_backend_buffer_is_host(t->buffer)) {
+                    if (!ggml_backend_buffer_is_host(t->buffer)) {
                         continue;
                     }
-                    const size_t span = (size_t) t->ne[2] * groups[l.ig].blob_bytes;
+                    const size_t full_span = (size_t) t->ne[2] * g.blob_bytes;
+                    if (pins.has_range(t->data, full_span)) {
+                        continue;
+                    }
+                    const size_t pin_span = (g.n_pinned > 0 && g.n_pinned < t->ne[2]) ? (size_t) g.n_pinned * g.blob_bytes : 0;
                     const uint8_t * data = (const uint8_t *) t->data;
                     for (const auto & m : mappings) {
-                        if (data >= (const uint8_t *) m.addr && data + span <= (const uint8_t *) m.addr + m.size) {
-                            mapped += span;
+                        if (data >= (const uint8_t *) m.addr && data + full_span <= (const uint8_t *) m.addr + m.size) {
+                            mapped += (full_span - pin_span);
                             break;
                         }
                     }
@@ -2306,6 +2620,7 @@ struct llama_moe_cache::impl {
         if (share) {
             res->op_params[GGML_INTERNAL_OP_PARAMS + 3] = (int32_t) cpu_share_q;
             res->op_params[GGML_INTERNAL_OP_PARAMS + 4] = n_zero;
+            res->op_params[GGML_INTERNAL_OP_PARAMS + 5] = g.n_pinned;
         }
         return res;
     }
@@ -2766,10 +3081,18 @@ struct llama_moe_cache::impl {
         if (g.is_blob && probe_blob_bank == nullptr) {
             probe_blob_bank = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I8, (int64_t) (g.n_slots + n_zero + 1) * (int64_t) g.blob_bytes);
         }
+        const int32_t n_expert = (int32_t) g.ref[0]->ne[2];
+        const bool is_prefix_pinned = g.n_pinned > 0 && g.n_pinned < n_expert;
+        if (is_prefix_pinned && (!g.is_blob || g.dev.carry == nullptr)) {
+            return false;
+        }
         for (int32_t il : g.layers) {
             if (g.is_blob) {
                 const ggml_tensor * w0 = layers[il].experts[0];
-                const bool host_accessible = ggml_backend_buffer_get_type(w0->buffer) == buft_host || pins.has(w0);
+                const size_t need_bytes = (size_t) (is_prefix_pinned ? g.n_pinned : n_expert) * g.blob_bytes;
+                const bool host_accessible = ggml_backend_buffer_get_type(w0->buffer) == buft_host ||
+                    (w0->data == nullptr && !is_prefix_pinned) ||
+                    pins.has_range(w0->data, need_bytes);
                 if (!host_accessible || (g.blob_bytes % 16) != 0 ||
                         !ggml_backend_supports_op(backend, build_fill_blob(ctx.get(), g, w0, probe_blob_bank, assign))) {
                     return false;
@@ -3192,17 +3515,20 @@ struct llama_moe_cache::impl {
             const ggml_tensor * w0   = l.experts[0];
             ggml_tensor       * bank = g.blob_bank;
             const size_t expert_size = g.blob_bytes;
-            const bool use_reader    = reader && !pins.has(w0);
             for (size_t i = 0; i < fills.size();) {
+                const bool first_pinned = g.n_pinned > 0 && fills[i].expert < g.n_pinned;
                 size_t n = 1;
-                while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
+                while (i + n < fills.size()
+                        && fills[i + n].expert == fills[i].expert + (int32_t) n
+                        && fills[i + n].slot == fills[i].slot + (int32_t) n
+                        && (g.n_pinned <= 0 || (fills[i + n].expert < g.n_pinned) == first_pinned)) {
                     n++;
                 }
                 if (!g.host) {
                     read_upload(w0, fills[i].expert*expert_size, bank, fills[i].slot*expert_size, n*expert_size);
                 } else {
                     const uint8_t * src = (const uint8_t *) w0->data + fills[i].expert*expert_size;
-                    if (use_reader) {
+                    if (reader && !pins.has_range(src, n*expert_size)) {
                         uploads.push_back({ bank, fills[i].slot*expert_size, src, n*expert_size });
                     } else {
                         ggml_backend_tensor_set_async(backend, bank, src, fills[i].slot*expert_size, n*expert_size);
@@ -3228,8 +3554,12 @@ struct llama_moe_cache::impl {
                 const size_t expert_size = w->nb[2];
                 const bool use_reader    = reader && !pins.has(w);
                 for (size_t i = 0; i < fills.size();) {
+                    const bool first_pinned = g.n_pinned > 0 && fills[i].expert < g.n_pinned;
                     size_t n = 1;
-                    while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
+                    while (i + n < fills.size()
+                            && fills[i + n].expert == fills[i].expert + (int32_t) n
+                            && fills[i + n].slot == fills[i].slot + (int32_t) n
+                            && (g.n_pinned <= 0 || (fills[i + n].expert < g.n_pinned) == first_pinned)) {
                         n++;
                     }
                     if (!g.host) {
@@ -3401,6 +3731,7 @@ struct llama_moe_cache::impl {
         gb.is_blob       = gs.is_blob;
         gb.blob_bytes    = gs.blob_bytes;
         gb.blob_sub_offs = gs.blob_sub_offs;
+        gb.n_pinned      = gs.n_pinned;
         gb.scale_rows    = gs.scale_rows;
         gb.n_slots       = n_slots;
         // the large ubatches run the final layer only for their outputs, so the last layers cost them the least
@@ -3608,19 +3939,28 @@ struct llama_moe_cache::impl {
         const int32_t id = g.id;
         ggml_backend_t backend = devices[id].backend;
         const int32_t n_expert = g.ref[0]->ne[2];
+        const int32_t max_e    = (g.n_pinned > 0 && g.n_pinned < n_expert) ? g.n_pinned : n_expert;
+        const int32_t n_layers = (int32_t) g.layers.size();
+        const int32_t base_per = n_layers > 0 ? g.n_slots / n_layers : 0;
+        const int32_t rem_per  = n_layers > 0 ? g.n_slots % n_layers : 0;
         size_t group_bytes = 0;
         int32_t slot = 0;
-        for (int32_t il : g.layers) {
+        for (int32_t li = 0; li < n_layers; ++li) {
             if (slot >= g.n_slots) {
                 break;
             }
+            const int32_t il = g.layers[li];
             layer & l = layers[il];
-            const int32_t count = std::min<int32_t>(n_expert, g.n_slots - slot);
+            const int32_t target = base_per + (li < rem_per ? 1 : 0);
+            const int32_t count  = std::min<int32_t>({ max_e, target, g.n_slots - slot });
+            if (count <= 0) {
+                continue;
+            }
             if (g.is_blob && g.blob_bank != nullptr) {
                 const ggml_tensor * w0   = l.experts[0];
                 ggml_tensor       * bank = g.blob_bank;
                 const size_t expert_size = g.blob_bytes;
-                const bool use_reader = reader && !pins.has(w0);
+                const bool use_reader = reader && !pins.has_range(w0->data, (size_t) count*expert_size);
                 if (!g.host) {
                     read_upload(w0, 0, bank, (size_t) slot*expert_size, (size_t) count*expert_size);
                 } else if (use_reader) {
@@ -4263,12 +4603,13 @@ struct llama_moe_cache::impl {
             const int32_t n_exp = g.lru.n_expert;
             for (int32_t il : g.layers) {
                 const layer & l = layers[il];
-                const bool is_pinned = !l.experts.empty() && pins.has(l.experts[0]);
+                const bool layer_pinned = !l.experts.empty() && pins.has(l.experts[0]);
+                const int32_t pin_lim   = (g.n_pinned > 0 && g.n_pinned < n_exp) ? g.n_pinned : (layer_pinned ? n_exp : 0);
                 const int32_t * sm = (il >= 0 && il < (int32_t) g.lru.slot_map.size()) ? g.lru.slot_map[il] : nullptr;
                 const int64_t clk = (il >= 0 && il < (int32_t) g.lru.clock.size()) ? g.lru.clock[il] : 0;
                 for (int32_t e = 0; e < n_exp; ++e) {
                     const bool in_vram = sm != nullptr && sm[e] >= 0 && sm[e] < g.n_slots;
-                    const uint8_t tier = in_vram ? 0 : (is_pinned ? 1 : 2);
+                    const uint8_t tier = in_vram ? 0 : (e < pin_lim ? 1 : 2);
                     const int32_t key  = g.lru.make_key(il, e);
                     uint8_t heat = 0;
                     uint8_t miss = 0;
@@ -4374,19 +4715,22 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         return {};
     };
 
-    // the side that looks up the layers of the group in this graph, each graph that reads its experts sets it
-    const int32_t ig = il >= 0 && il < (int32_t) pimpl->layers.size() ? pimpl->layers[il].ig : -1;
-    const bool in_graph = ig >= 0 && pimpl->lookup_in_graph(g, ig);
-    if (ig >= 0 && pimpl->groups[ig].dev.ok) {
-        auto input = std::make_unique<impl::input>(pimpl.get(), ig, in_graph);
-        input->spare = impl::host_threads_spare(g.cparams, g.ubatch.n_tokens);
-        g.res->add_input(std::move(input));
-    }
-
     // part of the misses may be computed from the host experts, but not with weights before the FFN, LoRAs or rotated experts
     bool cpu_part = !layer.weight_before_ffn && g.loras->empty();
     for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
         cpu_part = cpu_part && !(w != nullptr && g.hdmd != nullptr && g.hdmd->rot.count(w) > 0);
+    }
+
+    // the side that looks up the layers of the group in this graph, each graph that reads its experts sets it
+    const int32_t ig = il >= 0 && il < (int32_t) pimpl->layers.size() ? pimpl->layers[il].ig : -1;
+    const bool two_pass_ok = !layer.biases && g.loras->empty();
+    const bool prefix_ok = ig < 0 || pimpl->groups[ig].n_pinned == 0 ||
+        (two_pass_ok && cpu_part && pimpl->groups[ig].dev.carry != nullptr);
+    const bool in_graph = ig >= 0 && prefix_ok && pimpl->lookup_in_graph(g, ig);
+    if (ig >= 0 && pimpl->groups[ig].dev.ok) {
+        auto input = std::make_unique<impl::input>(pimpl.get(), ig, in_graph);
+        input->spare = impl::host_threads_spare(g.cparams, g.ubatch.n_tokens);
+        g.res->add_input(std::move(input));
     }
 
     ggml_tensor * cpu_map  = cpu_part ? pimpl->get_cpu_map(il, selected_experts->ne[1]) : nullptr;
@@ -4607,7 +4951,7 @@ bool llama_moe_cache::upload_experts(ggml_backend_t backend, const ggml_tensor *
     if (w == nullptr || w->data == nullptr || size == 0) {
         return false;
     }
-    if (pimpl->is_host_pinned(backend, w)) {
+    if (pimpl->is_host_pinned_range(backend, w, offset, size)) {
         return false;
     }
     if (pimpl->reader) {
@@ -4630,10 +4974,12 @@ bool llama_moe_cache::upload_experts_strided(ggml_backend_t backend, const ggml_
         const char * e = std::getenv("LLAMA_MOE_CACHE_STAGE_ALL");
         return e != nullptr && *e != '\0' && std::atoi(e) != 0;
     }();
-    if (!stage_all && pimpl->is_host_pinned(backend, w)) {
+    const size_t src_span = (count - 1) * src_stride + width;
+    const bool range_pinned = pimpl->is_host_pinned_range(backend, w, src_offs, src_span);
+    if (!stage_all && range_pinned) {
         return false;
     }
-    if (pimpl->reader && !pimpl->is_host_pinned(backend, w)) {
+    if (pimpl->reader && !range_pinned) {
         for (size_t k = 0; k < count; ++k) {
             pimpl->uploads.push_back({ dst, dst_offs + k*dst_stride, (const uint8_t *) w->data + src_offs + k*src_stride, width });
         }

@@ -1029,6 +1029,7 @@ struct llama_model {
 
     int64_t t_load_us  = 0;
     int64_t t_start_us = 0;
+    bool    ashlar_experts_permuted = false;
 
     explicit llama_model(const llama_model_params & params);
     virtual ~llama_model();

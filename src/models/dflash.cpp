@@ -679,13 +679,13 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
     // DFlash2 feeds these logits to the selector, so they need the target's output
     // transforms; DFlash1 and DSpark read them through the sampler instead
     if (model.dflash_selector_hidden) {
-        if (hparams.f_logit_scale != 0.0f) {
-            cur = ggml_scale(ctx0, cur, hparams.f_logit_scale);
-        }
         if (hparams.f_final_logit_softcapping > 0.0f && !hparams.dflash_softcap_post) {
-            cur = ggml_scale(ctx0, cur, 1.0f / hparams.f_final_logit_softcapping);
+            const float pre_scale = (hparams.f_logit_scale != 0.0f ? hparams.f_logit_scale : 1.0f) / hparams.f_final_logit_softcapping;
+            cur = ggml_scale(ctx0, cur, pre_scale);
             cur = ggml_tanh(ctx0, cur);
             cur = ggml_scale(ctx0, cur, hparams.f_final_logit_softcapping);
+        } else if (hparams.f_logit_scale != 0.0f) {
+            cur = ggml_scale(ctx0, cur, hparams.f_logit_scale);
         }
     }
 

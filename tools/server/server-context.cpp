@@ -6274,8 +6274,19 @@ private:
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
+                    // When another slot is actively generating, cap mixed-batch prompt chunking to one
+                    // physical ubatch so decoding slots don't stall across multiple prefill ubatches.
+                    static const bool mixed_ubatch_cap = []() {
+                        const char * e = std::getenv("LLAMA_SERVER_MIXED_UBATCH");
+                        return e == nullptr || *e == '\0' || std::atoi(e) != 0;
+                    }();
+                    const int32_t n_batch_limit =
+                        (mixed_ubatch_cap && !generating.empty() && slot.can_split() && n_decision_first < 0)
+                            ? std::min(n_batch, n_ubatch)
+                            : n_batch;
+
                     // add prompt tokens for processing in the current batch
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch_limit) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {

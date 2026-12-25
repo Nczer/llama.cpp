@@ -169,14 +169,15 @@ def copy_metadata(writer: GGUFWriter, reader: GGUFReader, alignment: int) -> Non
 
 def is_permutable_expert_tensor(name: str, shape: Tuple[int, ...], n_expert: int) -> bool:
     """
-    True iff the tensor's outermost GGML dimension (shape[-1]) is the FFN expert axis.
-    Covers Qwen/DeepSeek/Mixtral/GLM/Llama4/GPT-OSS/Gemma4/Ling:
+    True iff the tensor's outermost non-unit GGML dimension is the FFN expert axis.
+    Covers Qwen/DeepSeek/Mixtral/GLM/Llama4/GPT-OSS/Gemma4/Ling/NemoChonk:
       - blk.L.ffn_*_exps.{weight,bias,scale} (including ffn_gate_up_exps, ffn_norm_exps)
       - blk.L.ffn_gate_inp.{weight,bias}     (skips ffn_gate_inp.scale of size d_model)
       - blk.L.exp_probs_b.bias, blk.L.exp_probs_b_vl.bias
     """
     m = BLK_RE.match(name)
-    if not m or len(shape) == 0 or shape[-1] != n_expert:
+    eff = [int(d) for d in shape if int(d) != 1]
+    if not m or len(eff) == 0 or eff[-1] != n_expert:
         return False
     suf = m.group(2)
     if suf.startswith("ffn_") and ("_exps." in suf or "_exps_" in suf):
@@ -334,7 +335,8 @@ def emit_ashlar_expert_blobs(
             layout_records.append((il, blob_bytes, layer_offset, proj_meta))
 
     with open(layout_path, "w", encoding="utf-8") as fl:
-        fl.write(f"# ashlar experts v1: n_expert={n_expert} total={offset}\n")
+        perm_tag = " permuted=1" if perms else ""
+        fl.write(f"# ashlar experts v1: n_expert={n_expert} total={offset}{perm_tag}\n")
         fl.write("# layer blob_bytes layer_offset n_projs [name type_id ne0 ne1 sub_offset proj_bytes]...\n")
         for il, blob_bytes, layer_offset, proj_meta in layout_records:
             parts = [str(il), str(blob_bytes), str(layer_offset), str(len(proj_meta))]
@@ -468,6 +470,8 @@ def main() -> None:
                 writer.add_bool("ashlar.exclusive_blobs", True)
                 writer.add_string("ashlar.blobs_file", "model.experts.blobs")
                 writer.add_string("ashlar.layout_file", "model.experts.layout")
+            if perms:
+                writer.add_bool("ashlar.experts_permuted", True)
         else:
             writer.add_custom_alignment(args.align)
 
