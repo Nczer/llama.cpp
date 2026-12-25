@@ -82,6 +82,7 @@ struct server_prompt_cache_state {
 
     // metadata for monitoring / session affinity visibility
     std::string session_id;
+    std::string prompt_preview;
     int32_t     slot_id   = -1;
     int64_t     t_saved_s = 0;
 

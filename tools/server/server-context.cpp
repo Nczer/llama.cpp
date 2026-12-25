@@ -393,6 +393,7 @@ struct server_slot {
 
     // optional coding-agent / client session affinity tag
     std::string session_id;
+    std::string prompt_preview;
 
     // generation props
     int32_t n_ctx   = 0;  // context size per slot
@@ -470,9 +471,10 @@ struct server_slot {
             return false;
         }
 
-        cur->session_id = session_id;
-        cur->slot_id    = id;
-        cur->t_saved_s  = (int64_t) std::time(nullptr);
+        cur->session_id     = session_id;
+        cur->prompt_preview = prompt_preview;
+        cur->slot_id        = id;
+        cur->t_saved_s      = (int64_t) std::time(nullptr);
 
         SLT_TRC(*this, "prompt cache save took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
 
@@ -3251,6 +3253,9 @@ private:
         if (!task.session_id.empty()) {
             slot.session_id = task.session_id;
         }
+        if (!task.prompt_preview.empty()) {
+            slot.prompt_preview = task.prompt_preview;
+        }
 
         slot.prompt.n_system = -1;
         slot.prompt.last_user_pos = task.params.message_spans.last_user_message_pos();
@@ -4639,6 +4644,7 @@ private:
                     } catch (const std::exception & err) {
                         slot->prompt_clear();
                         slot->session_id.clear();
+                        slot->prompt_preview.clear();
                         send_error(task, std::string("Unable to restore slot: ") + err.what(), ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
@@ -4680,6 +4686,7 @@ private:
 
                     slot->prompt_clear();
                     slot->session_id.clear();
+                    slot->prompt_preview.clear();
 
                     auto res = std::make_unique<server_task_result_slot_erase>();
                     res->id       = task.id;
@@ -4943,6 +4950,7 @@ private:
                         slot_details_json.push_back(json {
                             {"id",                slot.id},
                             {"session_id",        slot.session_id},
+                            {"preview",           slot.prompt_preview},
                             {"state",             s_state},
                             {"phase",             s_state},
                             {"n_ctx",             slot.n_ctx},
@@ -4989,6 +4997,7 @@ private:
                                 {"ckpt_bytes",  st_ckpt_bytes},
                                 {"bytes",       st.size()},
                                 {"session_id",  st.session_id},
+                                {"preview",     st.prompt_preview},
                                 {"slot_id",     st.slot_id},
                                 {"t_saved_s",   st.t_saved_s},
                             });
@@ -7759,6 +7768,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     task.session_id = std::move(pck);
                 }
             }
+            task.prompt_preview = monitor_store::transcript_store::make_session_preview(data);
             sse_ping_interval = task.params.sse_ping_interval;
 
             // OAI-compat

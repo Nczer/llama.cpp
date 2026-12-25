@@ -840,13 +840,13 @@ main {
 .res-bar i { display: block; height: 100%; transition: width .35s ease; }
 .hw-section {
   display: flex; flex-direction: column; gap: 20px;
-  padding-bottom: 20px; border-bottom: 1px solid var(--line-soft);
+  padding: 18px 0 18px; border-bottom: 1px solid var(--line-soft);
 }
 
 /* ---------- Basalt Underline Tab Bar ---------- */
 .tabs-bar {
   display: flex; align-items: center; gap: 12px;
-  border-bottom: 1px solid var(--line); margin-top: 6px;
+  border-bottom: 1px solid var(--line); margin-top: 0;
 }
 .tabs-list { display: flex; gap: 2px; }
 .tab-btn {
@@ -958,9 +958,16 @@ main {
 .kv-blk { display: flex; flex-direction: column; gap: 7px; min-width: 0; }
 .kv-states { display: flex; flex-direction: column; gap: 5px; margin-top: 4px; }
 .kv-state-row {
-  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
-  padding: 4px 8px; border-radius: 5px; background: var(--surface);
+  display: flex; flex-direction: column; gap: 2px;
+  padding: 5px 8px; border-radius: 5px; background: var(--surface);
   border: 1px solid var(--line-soft); font: 400 11px/1.3 var(--lm-mono); color: var(--fg-2);
+}
+.kv-state-top {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+}
+.kv-state-prev {
+  font: 400 11px/1.3 var(--lm-font); color: var(--fg-3);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .kv-state-row b { color: var(--fg); font-weight: 500; }
 .kv-state-row .kv-st-id { color: var(--fg-3); min-width: 18px; }
@@ -1335,6 +1342,32 @@ main {
     </div>
   </section>
 
+  <!-- Permanent Hardware Diagnostics (NVML GPUs + RAM Breakdown + CPU Cores + Disk I/O) -->
+  <section class="hw-section" id="panel-hardware" aria-label="Hardware telemetry">
+    <div class="hw-gpus" id="hw-gpus"></div>
+    <div class="hw-sys">
+      <div class="hw-col">
+        <div class="sec-hd"><h3>System RAM</h3><span id="hw-ram-sub">&ndash;</span></div>
+        <div class="sbar" id="hw-ram-bar" style="height:10px"></div>
+        <div class="ram-leg" id="hw-ram-leg"></div>
+      </div>
+      <div class="hw-col">
+        <div class="sec-hd"><h3>CPU</h3><span id="hw-cpu-sub">&ndash;</span></div>
+        <div class="cpu-cores" id="hw-cpu-cores"></div>
+      </div>
+      <div class="hw-col">
+        <div class="sec-hd"><h3>Disk I/O</h3><span id="hw-disk-sub">&ndash;</span></div>
+        <div class="hw-ch" id="hw-disk-ch">
+          <svg viewBox="0 0 200 50" preserveAspectRatio="none">
+            <path id="disk-r-area" fill="var(--warn)" opacity=".15"/>
+            <path id="disk-r-line" fill="none" stroke="var(--warn)" stroke-width="1.6" vector-effect="non-scaling-stroke"/>
+            <path id="disk-w-line" fill="none" stroke="var(--info)" stroke-width="1.2" stroke-dasharray="3 3" vector-effect="non-scaling-stroke"/>
+          </svg>
+        </div>
+      </div>
+    </div>
+  </section>
+
   <!-- Underline Tab Bar -->
   <nav class="tabs-bar" role="tablist" aria-label="Details">
     <div class="tabs-list">
@@ -1346,34 +1379,8 @@ main {
     <span class="small mono muted" id="mm-chip" title="KV-pruned vision embedding cache"></span>
   </nav>
 
-  <!-- Tab 1: Hardware + Per-Slot Cards + KV & Prompt Cache + Recent Requests -->
+  <!-- Tab 1: Per-Slot Cards + KV & Prompt Cache + Recent Requests -->
   <section class="tab-panel is-active" id="panel-slots">
-    <!-- Permanent Hardware Diagnostics (NVML GPUs + RAM Breakdown + CPU Cores + Disk I/O) -->
-    <div class="hw-section" id="panel-hardware">
-      <div class="hw-gpus" id="hw-gpus"></div>
-      <div class="hw-sys">
-        <div class="hw-col">
-          <div class="sec-hd"><h3>System RAM</h3><span id="hw-ram-sub">&ndash;</span></div>
-          <div class="sbar" id="hw-ram-bar" style="height:10px"></div>
-          <div class="ram-leg" id="hw-ram-leg"></div>
-        </div>
-        <div class="hw-col">
-          <div class="sec-hd"><h3>CPU</h3><span id="hw-cpu-sub">&ndash;</span></div>
-          <div class="cpu-cores" id="hw-cpu-cores"></div>
-        </div>
-        <div class="hw-col">
-          <div class="sec-hd"><h3>Disk I/O</h3><span id="hw-disk-sub">&ndash;</span></div>
-          <div class="hw-ch" id="hw-disk-ch">
-            <svg viewBox="0 0 200 50" preserveAspectRatio="none">
-              <path id="disk-r-area" fill="var(--warn)" opacity=".15"/>
-              <path id="disk-r-line" fill="none" stroke="var(--warn)" stroke-width="1.6" vector-effect="non-scaling-stroke"/>
-              <path id="disk-w-line" fill="none" stroke="var(--info)" stroke-width="1.2" stroke-dasharray="3 3" vector-effect="non-scaling-stroke"/>
-            </svg>
-          </div>
-        </div>
-      </div>
-    </div>
-
     <div class="scards" id="slot-cards"></div>
     <div class="kv-panel" id="kv-panel"></div>
 
@@ -1897,7 +1904,7 @@ function renderSlots(d) {
       <div class="scard-hd">
         <b>Slot ${s.id}</b>
         <span class="phase-pill ${pCls}">${isBusy ? '<i class="pdot"></i>' : ''}${esc(pLabel)}</span>
-        ${s.session_id ? `<span class="sess-pill pinned" title="Session KV affinity pinned to Slot ${s.id}: ${esc(s.session_id)}">affinity: ${esc(shortSess(s.session_id))}</span>` : ''}
+        ${s.session_id ? `<span class="sess-pill pinned" title="Session KV affinity pinned to Slot ${s.id}: ${esc(s.session_id)}${s.preview ? '\n' + esc(s.preview) : ''}">affinity: ${esc(shortSess(s.session_id))}</span>` : (s.preview && kvTok > 0 ? `<span class="sess-pill" title="${esc(s.preview)}">${esc(s.preview.length > 32 ? s.preview.slice(0, 32) + '…' : s.preview)}</span>` : '')}
         ${!isBusy && kvTok > 0 ? '<span class="phase-pill answering" title="Idle slot keeps its KV in VRAM — next request for this session resumes instantly">kv held</span>' : ''}
         ${!isBusy && kvTok === 0 && ckCnt === 0 && (s.prompt_total || 0) > 0 ? '<span class="phase-pill idle" title="KV evicted to the RAM prompt cache; restored on the next request">kv → ram</span>' : ''}
       </div>
@@ -1984,25 +1991,37 @@ function renderSlots(d) {
   const slotLegHtml = details.map((s, idx) => {
     const col = slotPalette[idx % slotPalette.length];
     const tokStr = (s.kv_tokens || 0) > 0 ? (ctxfmt(s.kv_tokens) || fmt(s.kv_tokens)) : '0';
-    const affStr = s.session_id ? ` · ${esc(shortSess(s.session_id))}` : '';
-    return `<span title="Slot ${s.id}: ${fmt(s.kv_tokens || 0)} tok${s.session_id ? ' · affinity ' + esc(s.session_id) : ' · no session affinity'}"><i style="background:${col}"></i>S${s.id} <b>${tokStr}</b>${affStr}</span>`;
+    const tagStr = s.session_id ? ` · ${esc(shortSess(s.session_id))}` : (s.preview && (s.kv_tokens || 0) > 0 ? ` · “${esc(s.preview.length > 22 ? s.preview.slice(0, 22) + '…' : s.preview)}”` : '');
+    const tipParts = [`Slot ${s.id}: ${fmt(s.kv_tokens || 0)} tok`];
+    if (s.session_id) tipParts.push(`affinity ${s.session_id}`);
+    if (s.preview) tipParts.push(s.preview);
+    return `<span title="${esc(tipParts.join(' · '))}"><i style="background:${col}"></i>S${s.id} <b>${tokStr}</b>${tagStr}</span>`;
   }).join('');
 
   const statesHtml = states.length
-    ? `<div class="kv-states">${states.slice(0, 6).map((st, idx) => {
+    ? `<div class="kv-states">${states.slice(0, 8).map((st, idx) => {
         const aff = st.session_id
           ? `<span class="kv-st-aff" title="Session affinity: ${esc(st.session_id)}">${esc(shortSess(st.session_id))}</span>`
           : (st.slot_id >= 0 ? `<span class="kv-st-slot" title="Saved from Slot ${st.slot_id}">S${st.slot_id}</span>` : '');
         const age = st.t_saved_s ? `<span class="kv-st-age">${ageFmt(st.t_saved_s)}</span>` : '';
-        return `<div class="kv-state-row" title="KV ${mb(st.data_bytes || 0, 1)} MiB + Checkpoints ${mb(st.ckpt_bytes || 0, 1)} MiB">
-          <span class="kv-st-id">#${idx + 1}</span>
-          <b>${ctxfmt(st.tokens) || fmt(st.tokens)}</b>
-          <span>${mb(st.bytes || 0, 0)} MiB</span>
-          <span>${st.checkpoints} ckpt</span>
-          ${aff}
-          ${age}
+        const prev = st.preview ? `<div class="kv-state-prev">${esc(st.preview)}</div>` : '';
+        const tip = [
+          `KV ${mb(st.data_bytes || 0, 1)} MiB + Checkpoints ${mb(st.ckpt_bytes || 0, 1)} MiB`,
+          st.session_id ? `affinity: ${st.session_id}` : '',
+          st.preview || ''
+        ].filter(Boolean).join('\n');
+        return `<div class="kv-state-row" title="${esc(tip)}">
+          <div class="kv-state-top">
+            <span class="kv-st-id">#${idx + 1}</span>
+            <b>${ctxfmt(st.tokens) || fmt(st.tokens)}</b>
+            <span>${mb(st.bytes || 0, 0)} MiB</span>
+            <span>${st.checkpoints} ckpt</span>
+            ${aff}
+            ${age}
+          </div>
+          ${prev}
         </div>`;
-      }).join('')}${states.length > 6 ? `<div class="muted small mono">+${states.length - 6} more in RAM</div>` : ''}</div>`
+      }).join('')}${states.length > 8 ? `<div class="muted small mono">+${states.length - 8} more in RAM</div>` : ''}</div>`
     : `<div class="muted small mono">No evicted KV states in RAM</div>`;
 
   kvEl.innerHTML = `
@@ -2059,8 +2078,6 @@ function renderHardware(d) {
   }
   pushArr(hist.diskR, disk.read_mb_s >= 0 ? disk.read_mb_s : 0);
   pushArr(hist.diskW, disk.write_mb_s >= 0 ? disk.write_mb_s : 0);
-
-  if (activeTab !== 'slots') return;
 
   const hasExpertMap = !!(d.expert_map && Array.isArray(d.expert_map.tier) && d.expert_map.tier.length > 0);
   const hasEngram = !!(d.engram_map && Array.isArray(d.engram_map.heat) && d.engram_map.heat.length > 0);
@@ -2794,9 +2811,12 @@ function renderToolsPane(req) {
       <dl class="kv-sm">
         <div><dt>Saved states</dt><dd><b>${fmt(kv.ram_states || 0)}</b> (${fmt(kv.ram_tokens || 0)} tok)</dd></div>
       </dl>
-      ${states.length ? `<div class="kv-states">${states.slice(0, 6).map((st, idx) =>
-        `<span class="kv-chip" title="KV ${mb(st.data_bytes || 0, 1)} MiB + Ckpts ${mb(st.ckpt_bytes || 0, 1)} MiB">#${idx + 1} <b>${ctxfmt(st.tokens) || fmt(st.tokens)}</b> · ${st.checkpoints} ckpt · ${mb(st.bytes || 0, 0)} MiB</span>`
-      ).join('')}</div>` : ''}
+      ${states.length ? `<div class="kv-states">${states.slice(0, 8).map((st, idx) => {
+        const aff = st.session_id ? `<span class="kv-st-aff">${esc(shortSess(st.session_id))}</span>` : (st.slot_id >= 0 ? `<span class="kv-st-slot">S${st.slot_id}</span>` : '');
+        const prev = st.preview ? `<div class="kv-state-prev">${esc(st.preview)}</div>` : '';
+        const tip = [`KV ${mb(st.data_bytes || 0, 1)} MiB + Ckpts ${mb(st.ckpt_bytes || 0, 1)} MiB`, st.session_id ? `affinity: ${st.session_id}` : '', st.preview || ''].filter(Boolean).join('\n');
+        return `<div class="kv-state-row" title="${esc(tip)}"><div class="kv-state-top"><span class="kv-st-id">#${idx + 1}</span><b>${ctxfmt(st.tokens) || fmt(st.tokens)}</b><span>${mb(st.bytes || 0, 0)} MiB</span><span>${st.checkpoints} ckpt</span>${aff}</div>${prev}</div>`;
+      }).join('')}</div>` : ''}
     </div>
     <div class="kv-blk">
       <div class="sec-hd" style="margin:0">

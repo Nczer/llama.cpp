@@ -185,6 +185,8 @@ struct server_task {
 
     // optional coding-agent / client session affinity tag (from X-Session-Id etc.)
     std::string session_id;
+    // short human-readable prompt snippet for monitor KV / RAM prompt-cache visibility
+    std::string prompt_preview;
 
     // used by parallel sampling (multiple completions from same prompt)
     int id_parent  = -1;

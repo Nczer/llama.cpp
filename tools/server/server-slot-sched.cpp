@@ -735,9 +735,10 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
             /*.main =*/ std::move(state_data_tgt),
             /*.drft =*/ std::move(state_data_dft),
         },
-        /*.session_id =*/ {},
-        /*.slot_id    =*/ -1,
-        /*.t_saved_s  =*/ 0,
+        /*.session_id     =*/ {},
+        /*.prompt_preview =*/ {},
+        /*.slot_id        =*/ -1,
+        /*.t_saved_s      =*/ 0,
     });
 
     return &states.back();

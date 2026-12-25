@@ -316,6 +316,49 @@ class transcript_store {
         return clean;
     }
 
+public:
+    static std::string make_session_preview(const json & req) {
+        auto clean_str = [](const std::string & s, size_t max_len) {
+            std::string out;
+            out.reserve(std::min<size_t>(s.size(), max_len + 8));
+            bool prev_sp = false;
+            for (char c : s) {
+                if (c == '\n' || c == '\r' || c == '\t' || c == ' ') {
+                    if (!prev_sp && !out.empty()) {
+                        out.push_back(' ');
+                        prev_sp = true;
+                    }
+                } else {
+                    out.push_back(c);
+                    prev_sp = false;
+                }
+                if (out.size() >= max_len) break;
+            }
+            while (!out.empty() && out.back() == ' ') out.pop_back();
+            return out;
+        };
+
+        std::string last_user;
+        std::string first_user;
+        if (req.is_object() && req.contains("messages") && req.at("messages").is_array()) {
+            const json & msgs = req.at("messages");
+            for (const auto & m : msgs) {
+                if (m.is_object() && m.value("role", "") == "user" && m.contains("content")) {
+                    std::string t = clean_str(extract_text_from_content(m.at("content")), 80);
+                    if (!t.empty()) {
+                        if (first_user.empty()) first_user = t;
+                        last_user = std::move(t);
+                    }
+                }
+            }
+            if (last_user.size() >= 20) return last_user;
+            if (!first_user.empty()) return first_user;
+            if (!last_user.empty()) return last_user;
+        }
+        return clean_str(make_preview(req), 80);
+    }
+
+private:
     transcript_entry * find_by_id(uint64_t id) {
         for (auto & e : entries_) {
             if (e.id == id) return &e;
