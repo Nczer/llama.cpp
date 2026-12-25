@@ -8,12 +8,17 @@
 #include "llama-impl.h"
 #include "llama-memory.h"
 #include "llama-moe-cache.h"
+#include "llama-moe-cpu-mxfp4.h"
 
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
 
 #include <array>
+#include <atomic>
+#include <condition_variable>
 #include <map>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 struct llama_model;
@@ -499,6 +504,186 @@ private:
     };
 
     copy_experts_info copy_experts;
+
+    // Hybrid CPU-GPU prefill offload for low-token uncached MXFP4 tail experts
+    struct prefill_tail_state {
+        using gather_rows_f32_fn = void (*)(
+            ggml_backend_t, const ggml_tensor *, const int32_t *, float *, int32_t, int32_t);
+
+        struct slot_t {
+            ggml_backend_buffer_ptr buf_tok;
+            ggml_backend_buffer_ptr buf_cur;
+            ggml_backend_buffer_ptr buf_out;
+            int32_t *               tok_idx = nullptr;
+            float   *               cur_buf = nullptr;
+            float   *               out_buf = nullptr;
+            int32_t                 cap_tok = 0;
+            int32_t                 n_embd  = 0;
+            int32_t                 n_sel   = 0;
+            ggml_backend_event_ptr  ev_done;
+            bool                    ev_pending = false;
+        };
+
+        bool                       ok          = false;
+        ggml_backend_t             primary_gpu = nullptr;
+        ggml_backend_buffer_type_t host_buft   = nullptr;
+        gather_rows_f32_fn         gather_fn   = nullptr;
+        slot_t                     slots[2];
+        uint32_t                   next_slot   = 0;
+        int32_t                    active_il   = -1;
+        int32_t                    active_slot = -1;
+
+        std::vector<int32_t>              counts;
+        std::vector<uint8_t>              is_cpu;
+        std::vector<int32_t>              tok_map;
+        std::vector<int32_t>              tok_list;
+        std::vector<int32_t>              pair_orig_idx;
+        std::vector<float>                w_data;
+        std::vector<llama_moe_mxfp4_pair> pairs;
+
+        llama_moe_mxfp4_pool         pool;
+        std::thread                  worker;
+        std::mutex                   mtx;
+        std::condition_variable      cv_job;
+        std::condition_variable      cv_done;
+        llama_moe_mxfp4_weighted_spec cur_spec;
+        int32_t                      cur_threads = 1;
+        uint64_t                     job_epoch   = 0;
+        bool                         job_busy    = false;
+        bool                         stop        = false;
+
+        int64_t prof_experts   = 0;
+        int64_t prof_unpinned  = 0;
+        int64_t prof_pairs     = 0;
+        int64_t prof_toks      = 0;
+        int64_t prof_gather_us = 0;
+        int64_t prof_wait_us   = 0;
+        int64_t prof_cpu_us    = 0;
+
+        ~prefill_tail_state() {
+            wait_job();
+            if (worker.joinable()) {
+                {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    stop = true;
+                }
+                cv_job.notify_all();
+                worker.join();
+            }
+            for (slot_t & s : slots) {
+                if (s.ev_pending && s.ev_done) {
+                    ggml_backend_event_synchronize(s.ev_done.get());
+                    s.ev_pending = false;
+                }
+            }
+        }
+
+        void ensure_worker() {
+            if (worker.joinable()) {
+                return;
+            }
+            worker = std::thread([this]() {
+                uint64_t seen = 0;
+                for (;;) {
+                    llama_moe_mxfp4_weighted_spec spec;
+                    int32_t nt = 1;
+                    {
+                        std::unique_lock<std::mutex> lk(mtx);
+                        cv_job.wait(lk, [&]() { return stop || job_epoch != seen; });
+                        if (stop) {
+                            return;
+                        }
+                        seen = job_epoch;
+                        spec = cur_spec;
+                        nt   = cur_threads;
+                    }
+                    const int64_t t0 = ggml_time_us();
+                    pool.run_weighted(spec, nt);
+                    const int64_t dt = ggml_time_us() - t0;
+                    {
+                        std::lock_guard<std::mutex> lk(mtx);
+                        prof_cpu_us += dt;
+                        job_busy = false;
+                    }
+                    cv_done.notify_one();
+                }
+            });
+        }
+
+        void launch_job(const llama_moe_mxfp4_weighted_spec & spec, int32_t n_threads) {
+            ensure_worker();
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                cur_spec    = spec;
+                cur_threads = n_threads;
+                job_busy    = true;
+                ++job_epoch;
+            }
+            cv_job.notify_one();
+        }
+
+        void wait_job() {
+            std::unique_lock<std::mutex> lk(mtx);
+            if (!job_busy) {
+                return;
+            }
+            cv_done.wait(lk, [&]() { return !job_busy; });
+        }
+
+        bool ensure_slot(int32_t idx, int32_t need_tok, int32_t n_embd) {
+            slot_t & s = slots[idx];
+            if (s.ev_pending && s.ev_done) {
+                ggml_backend_event_synchronize(s.ev_done.get());
+                s.ev_pending = false;
+            }
+            if (s.cap_tok >= need_tok && s.n_embd == n_embd) {
+                return true;
+            }
+            int32_t cap = std::max<int32_t>(512, s.cap_tok);
+            while (cap < need_tok) {
+                cap *= 2;
+            }
+            const size_t sz_tok = (size_t) cap * sizeof(int32_t);
+            const size_t sz_vec = (size_t) cap * (size_t) n_embd * sizeof(float);
+            s.buf_tok.reset(ggml_backend_buft_alloc_buffer(host_buft, sz_tok));
+            s.buf_cur.reset(ggml_backend_buft_alloc_buffer(host_buft, sz_vec));
+            s.buf_out.reset(ggml_backend_buft_alloc_buffer(host_buft, sz_vec));
+            if (!s.buf_tok || !s.buf_cur || !s.buf_out) {
+                s.buf_tok.reset();
+                s.buf_cur.reset();
+                s.buf_out.reset();
+                s.tok_idx = nullptr;
+                s.cur_buf = nullptr;
+                s.out_buf = nullptr;
+                s.cap_tok = 0;
+                return false;
+            }
+            s.tok_idx = (int32_t *) ggml_backend_buffer_get_base(s.buf_tok.get());
+            s.cur_buf = (float   *) ggml_backend_buffer_get_base(s.buf_cur.get());
+            s.out_buf = (float   *) ggml_backend_buffer_get_base(s.buf_out.get());
+            s.cap_tok = cap;
+            s.n_embd  = n_embd;
+            return true;
+        }
+
+        void reset_graph() {
+            wait_job();
+            active_il      = -1;
+            active_slot    = -1;
+            prof_experts   = 0;
+            prof_unpinned  = 0;
+            prof_pairs     = 0;
+            prof_toks      = 0;
+            prof_gather_us = 0;
+            prof_wait_us   = 0;
+            prof_cpu_us    = 0;
+        }
+    };
+
+    prefill_tail_state prefill_tail;
+
+    static bool prefill_tail_acquire_cb(void * user, int32_t il, llm_prefill_tail_slot * out_slot);
+    static void prefill_tail_release_cb(void * user, int32_t il);
 
     // graph reallocations during inference where the backend assignments did not change, split by whether the
     // graph size is the same as the previously scheduled one (unexpected) or different

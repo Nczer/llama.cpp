@@ -683,6 +683,44 @@ llama_context::llama_context(
             throw std::runtime_error("the experts that are not in host memory need a MoE cache (moe_cache_size > 0)");
         }
 
+        // Probe hybrid CPU-GPU prefill tail offload capability (AVX-512 MXFP4 pool + CUDA gather/scatter-add)
+        if (!model.no_alloc() && moe_cache && llama_moe_mxfp4_pool::supported() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
+            for (ggml_backend_t b : backend_ptrs) {
+                ggml_backend_dev_t dev = ggml_backend_get_device(b);
+                if (dev == nullptr || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+                    continue;
+                }
+                ggml_backend_buffer_type_t hbuft = ggml_backend_dev_host_buffer_type(dev);
+                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+                auto gfn = reg ? (prefill_tail_state::gather_rows_f32_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_ashlar_gather_rows_f32_async") : nullptr;
+                if (hbuft == nullptr || gfn == nullptr) {
+                    continue;
+                }
+                ggml_init_params gp = { 4 * ggml_tensor_overhead(), nullptr, true };
+                ggml_context_ptr pctx(ggml_init(gp));
+                ggml_tensor * dummy = pctx ? ggml_new_tensor_2d(pctx.get(), GGML_TYPE_F32, 64, 1) : nullptr;
+                ggml_tensor * probe = dummy ? ggml_custom_inplace(pctx.get(), dummy, nullptr, 0, nullptr, 1,
+                        const_cast<char *>("ggml_internal_prefill_tail_add")) : nullptr;
+                if (probe != nullptr) {
+                    const int64_t acq_addr = (intptr_t) &prefill_tail_acquire_cb;
+                    memcpy(&probe->op_params[GGML_INTERNAL_OP_PARAMS + 0], &acq_addr, sizeof(acq_addr));
+                }
+                if (probe != nullptr && ggml_backend_supports_op(b, probe)) {
+                    prefill_tail.slots[0].ev_done.reset(ggml_backend_event_new(dev));
+                    prefill_tail.slots[1].ev_done.reset(ggml_backend_event_new(dev));
+                    if (prefill_tail.slots[0].ev_done && prefill_tail.slots[1].ev_done) {
+                        prefill_tail.primary_gpu = b;
+                        prefill_tail.host_buft   = hbuft;
+                        prefill_tail.gather_fn   = gfn;
+                        prefill_tail.ok          = true;
+                        LLAMA_LOG_INFO("%s: hybrid CPU-GPU MXFP4 prefill tail offload enabled on %s\n",
+                            __func__, ggml_backend_name(b));
+                        break;
+                    }
+                }
+            }
+        }
+
         sched_reserve();
 
         if (!cparams.flash_attn) {
@@ -711,6 +749,7 @@ llama_context::llama_context(
 llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+    prefill_tail.reset_graph();
 
     // the MoE cache reads its counters from the devices
     moe_cache.reset();
@@ -3638,6 +3677,9 @@ llm_graph_params llama_context::graph_params(
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
+        /*.prefill_tail_acquire =*/ prefill_tail.ok ? &prefill_tail_acquire_cb : nullptr,
+        /*.prefill_tail_release =*/ prefill_tail.ok ? &prefill_tail_release_cb : nullptr,
+        /*.prefill_tail_user    =*/ prefill_tail.ok ? const_cast<llama_context *>(this) : nullptr,
         /*.layer_inp_dev =*/ layer_inp_dev,
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
@@ -3692,6 +3734,7 @@ ggml_status llama_context::graph_compute(
     }
 
     copy_experts.reset();
+    prefill_tail.reset_graph();
 
     static const bool prefill_profile = []() {
         const char * e = std::getenv("LLAMA_PREFILL_PROFILE");
@@ -3710,9 +3753,12 @@ ggml_status llama_context::graph_compute(
         const double cb_ms  = copy_experts.prof_cb_us / 1000.0;
         const double ids_ms = copy_experts.prof_ids_us / 1000.0;
         const double fl_ms  = copy_experts.prof_flush_us / 1000.0;
-        LLAMA_LOG_INFO("[prefill-prof] total=%.1fms copy_cb=%.1fms (ids_sync=%.1fms flush_stage=%.1fms) calls=%d d2d=%lld pinned=%lld staged=%lld\n",
+        LLAMA_LOG_INFO("[prefill-prof] total=%.1fms copy_cb=%.1fms (ids_sync=%.1fms flush_stage=%.1fms) calls=%d d2d=%lld pinned=%lld staged=%lld tail_cpu=%lld(unpin=%lld pairs=%lld toks=%lld gather=%.1fms cpu=%.1fms wait=%.1fms)\n",
             tot_ms, cb_ms, ids_ms, fl_ms, copy_experts.prof_calls,
-            (long long) copy_experts.prof_d2d, (long long) copy_experts.prof_pinned, (long long) copy_experts.prof_staged);
+            (long long) copy_experts.prof_d2d, (long long) copy_experts.prof_pinned, (long long) copy_experts.prof_staged,
+            (long long) prefill_tail.prof_experts, (long long) prefill_tail.prof_unpinned,
+            (long long) prefill_tail.prof_pairs, (long long) prefill_tail.prof_toks,
+            prefill_tail.prof_gather_us / 1000.0, prefill_tail.prof_cpu_us / 1000.0, prefill_tail.prof_wait_us / 1000.0);
     }
 
     // stop polling while the other backends wrap up
@@ -3723,6 +3769,38 @@ ggml_status llama_context::graph_compute(
     // fprintf(stderr, "splits: %d\n", ggml_backend_sched_get_n_splits(sched));
 
     return status;
+}
+
+bool llama_context::prefill_tail_acquire_cb(void * user, int32_t il, llm_prefill_tail_slot * out_slot) {
+    auto * lctx = static_cast<llama_context *>(user);
+    auto & pt = lctx->prefill_tail;
+    if (pt.active_il != il || pt.active_slot < 0) {
+        return false;
+    }
+    const int64_t tw0 = ggml_time_us();
+    pt.wait_job();
+    pt.prof_wait_us += ggml_time_us() - tw0;
+    const auto & s = pt.slots[pt.active_slot];
+    out_slot->tok_idx = s.tok_idx;
+    out_slot->rows    = s.out_buf;
+    out_slot->n_sel   = s.n_sel;
+    out_slot->n_embd  = s.n_embd;
+    return true;
+}
+
+void llama_context::prefill_tail_release_cb(void * user, int32_t il) {
+    auto * lctx = static_cast<llama_context *>(user);
+    auto & pt = lctx->prefill_tail;
+    if (pt.active_il != il || pt.active_slot < 0) {
+        return;
+    }
+    auto & s = pt.slots[pt.active_slot];
+    if (s.ev_done && pt.primary_gpu != nullptr) {
+        ggml_backend_event_record(s.ev_done.get(), pt.primary_gpu);
+        s.ev_pending = true;
+    }
+    pt.active_il   = -1;
+    pt.active_slot = -1;
 }
 
 bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
@@ -3932,6 +4010,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         } else {
             const int64_t t_id0 = prefill_profile ? ggml_time_us() : 0;
             st.used.assign(n_expert, false);
+            auto & pt = lctx->prefill_tail;
+            pt.counts.assign(n_expert, 0);
             auto read_ids = [&](const ggml_tensor * id_t) {
                 st.ids_data.resize(ggml_nbytes(id_t)/sizeof(int32_t));
                 ggml_backend_tensor_get_async(backend, id_t, st.ids_data.data(), 0, ggml_nbytes(id_t));
@@ -3939,8 +4019,12 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                 for (int64_t i1 = 0; i1 < id_t->ne[1]; i1++) {
                     for (int64_t i0 = 0; i0 < id_t->ne[0]; i0++) {
                         const int32_t id = st.ids_data[i1*id_t->nb[1]/sizeof(int32_t) + i0*id_t->nb[0]/sizeof(int32_t)];
-                        GGML_ASSERT(id >= 0 && id < n_expert);
+                        if (id < 0) {
+                            continue;
+                        }
+                        GGML_ASSERT(id < n_expert);
                         st.used[id] = true;
+                        pt.counts[id]++;
                     }
                 }
             };
@@ -3953,6 +4037,167 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             }
             if (prefill_profile) {
                 st.prof_ids_us += ggml_time_us() - t_id0;
+            }
+
+            // Hybrid CPU-GPU prefill tail offload: route low-token uncached MXFP4 experts to the AVX-512 CPU pool
+            // in parallel with GPU PCIe uploads and MUL_MAT_ID so cold tail experts never cross PCIe.
+            if (single_ids_source && pt.ok && lctx->moe_cache && lctx->gf_res_prev_active != nullptr) {
+                const auto it_tl = lctx->gf_res_prev_active->prefill_tail_layers.find(ids);
+                if (it_tl != lctx->gf_res_prev_active->prefill_tail_layers.end()) {
+                    const llm_prefill_tail_layer & tl = it_tl->second;
+                    static const int32_t max_unpin = []() -> int32_t {
+                        const char * e = std::getenv("LLAMA_MOE_PREFILL_TAIL_MAX_UNPINNED");
+                        return (e && *e) ? std::max(0, std::atoi(e)) : 64;
+                    }();
+                    static const int32_t max_pin = []() -> int32_t {
+                        const char * e = std::getenv("LLAMA_MOE_PREFILL_TAIL_MAX_PINNED");
+                        return (e && *e) ? std::max(0, std::atoi(e)) : 12;
+                    }();
+                    static const int32_t max_exp = []() -> int32_t {
+                        const char * e = std::getenv("LLAMA_MOE_PREFILL_TAIL_MAX_EXPERTS");
+                        return (e && *e) ? std::max(0, std::atoi(e)) : 128;
+                    }();
+                    static const int32_t max_tok = []() -> int32_t {
+                        const char * e = std::getenv("LLAMA_MOE_PREFILL_TAIL_MAX_TOKENS");
+                        return (e && *e) ? std::max(0, std::atoi(e)) : 2048;
+                    }();
+
+                    if (max_exp > 0 && max_tok > 0 && (max_unpin > 0 || max_pin > 0) &&
+                            tl.ids_base == ids && tl.up_exps != nullptr && tl.down_exps != nullptr &&
+                            tl.cur_base != nullptr && tl.w_base != nullptr &&
+                            ggml_is_contiguous(ids) && ggml_is_contiguous(tl.cur_base) && ggml_is_contiguous(tl.w_base)) {
+                        struct cand_t { int32_t e; int32_t cnt; bool unpin; };
+                        std::vector<cand_t> cands;
+                        for (int64_t e = 0; e < n_expert; ++e) {
+                            const int32_t c = pt.counts[e];
+                            if (c <= 0) {
+                                continue;
+                            }
+                            const bool unpin = pin_lim > 0 && e >= pin_lim;
+                            const int32_t lim = unpin ? max_unpin : max_pin;
+                            if (c > lim) {
+                                continue;
+                            }
+                            if (lctx->moe_cache->is_expert_cached(backend, src, e)) {
+                                continue;
+                            }
+                            cands.push_back({ (int32_t) e, c, unpin });
+                        }
+                        if (!cands.empty()) {
+                            std::sort(cands.begin(), cands.end(), [](const cand_t & a, const cand_t & b) {
+                                if (a.unpin != b.unpin) return a.unpin > b.unpin;
+                                if (a.cnt != b.cnt) return a.cnt < b.cnt;
+                                return a.e < b.e;
+                            });
+                            pt.is_cpu.assign(n_expert, 0);
+                            int32_t n_cpu_exp   = 0;
+                            int32_t n_cpu_unpin = 0;
+                            int32_t sum_pairs   = 0;
+                            for (const auto & cd : cands) {
+                                if (n_cpu_exp >= max_exp || sum_pairs + cd.cnt > max_tok) {
+                                    break;
+                                }
+                                pt.is_cpu[cd.e] = 1;
+                                st.used[cd.e]   = false;
+                                n_cpu_exp++;
+                                if (cd.unpin) {
+                                    n_cpu_unpin++;
+                                }
+                                sum_pairs += cd.cnt;
+                            }
+                            if (n_cpu_exp > 0) {
+                                const int64_t tg0 = prefill_profile ? ggml_time_us() : 0;
+                                const int32_t n_used   = (int32_t) ids->ne[0];
+                                const int32_t n_tokens = (int32_t) ids->ne[1];
+                                const int32_t n_embd   = (int32_t) tl.cur_base->ne[0];
+
+                                pt.tok_map.assign(n_tokens, -1);
+                                pt.tok_list.clear();
+                                pt.pairs.clear();
+                                pt.pair_orig_idx.clear();
+                                pt.pairs.reserve(sum_pairs);
+                                pt.pair_orig_idx.reserve(sum_pairs);
+
+                                for (int32_t t = 0; t < n_tokens; ++t) {
+                                    for (int32_t k = 0; k < n_used; ++k) {
+                                        const int32_t idx = t * n_used + k;
+                                        const int32_t e   = st.ids_data[idx];
+                                        if (e >= 0 && pt.is_cpu[e]) {
+                                            int32_t lt = pt.tok_map[t];
+                                            if (lt < 0) {
+                                                lt = (int32_t) pt.tok_list.size();
+                                                pt.tok_map[t] = lt;
+                                                pt.tok_list.push_back(t);
+                                            }
+                                            pt.pairs.push_back({ e, lt, 0.0f });
+                                            pt.pair_orig_idx.push_back(idx);
+                                            st.ids_data[idx] = -1;
+                                        }
+                                    }
+                                }
+
+                                const int32_t n_sel = (int32_t) pt.tok_list.size();
+                                // wait for any prior unconsumed CPU job before reusing worker state
+                                pt.wait_job();
+                                const int32_t sidx = (int32_t) ((pt.next_slot++) & 1u);
+                                if (n_sel > 0 && pt.ensure_slot(sidx, n_sel, n_embd)) {
+                                    auto & sl = pt.slots[sidx];
+                                    sl.n_sel = n_sel;
+                                    memcpy(sl.tok_idx, pt.tok_list.data(), (size_t) n_sel * sizeof(int32_t));
+
+                                    // Write masked ids back to GPU so MUL_MAT_ID skips CPU-offloaded tail experts
+                                    ggml_backend_tensor_set_async(backend, tl.ids_base, st.ids_data.data(), 0, ggml_nbytes(tl.ids_base));
+
+                                    // Gather only touched token rows from cur_base into mapped pinned host memory
+                                    pt.gather_fn(backend, tl.cur_base, sl.tok_idx, sl.cur_buf, n_sel, n_embd);
+
+                                    // Read compact router weights [1, n_used, n_tokens]
+                                    pt.w_data.resize(ggml_nelements(tl.w_base));
+                                    ggml_backend_tensor_get_async(backend, tl.w_base, pt.w_data.data(), 0, ggml_nbytes(tl.w_base));
+                                    ggml_backend_synchronize(backend);
+
+                                    for (size_t pi = 0; pi < pt.pairs.size(); ++pi) {
+                                        pt.pairs[pi].weight = pt.w_data[pt.pair_orig_idx[pi]];
+                                    }
+                                    std::sort(pt.pairs.begin(), pt.pairs.end(), [](const llama_moe_mxfp4_pair & a, const llama_moe_mxfp4_pair & b) {
+                                        if (a.expert_id != b.expert_id) return a.expert_id < b.expert_id;
+                                        return a.local_tok < b.local_tok;
+                                    });
+
+                                    llama_moe_mxfp4_weighted_spec wspec;
+                                    wspec.w_up       = tl.up_exps;
+                                    wspec.w_down     = tl.down_exps;
+                                    wspec.input      = sl.cur_buf;
+                                    wspec.pairs      = pt.pairs.data();
+                                    wspec.n_pairs    = (int32_t) pt.pairs.size();
+                                    wspec.output     = sl.out_buf;
+                                    wspec.n_in       = (int32_t) tl.up_exps->ne[0];
+                                    wspec.n_ff       = (int32_t) tl.up_exps->ne[1];
+                                    wspec.n_out      = (int32_t) tl.down_exps->ne[1];
+                                    wspec.n_tok      = n_sel;
+                                    wspec.relu_clamp = tl.relu_clamp;
+
+                                    pt.active_il   = tl.il;
+                                    pt.active_slot = sidx;
+                                    pt.prof_experts  += n_cpu_exp;
+                                    pt.prof_unpinned += n_cpu_unpin;
+                                    pt.prof_pairs    += (int64_t) pt.pairs.size();
+                                    pt.prof_toks     += n_sel;
+                                    if (prefill_profile) {
+                                        pt.prof_gather_us += ggml_time_us() - tg0;
+                                    }
+                                    pt.launch_job(wspec, std::max(1, lctx->cparams.n_threads_batch));
+                                } else {
+                                    // Allocation fallback: restore GPU routing
+                                    for (size_t pi = 0; pi < pt.pairs.size(); ++pi) {
+                                        st.ids_data[pt.pair_orig_idx[pi]] = pt.pairs[pi].expert_id;
+                                        st.used[pt.pairs[pi].expert_id] = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 

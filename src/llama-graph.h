@@ -910,6 +910,26 @@ public:
 // callback that allows us to apply custom logic to each tensor (e.g. ggml-alloc, offloading, etc.)
 using llm_graph_cb = std::function<void(const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il)>;
 
+struct llm_prefill_tail_slot {
+    const int32_t * tok_idx;
+    const float   * rows;
+    int32_t         n_sel;
+    int32_t         n_embd;
+};
+
+using llm_prefill_tail_acquire_fn = bool (*)(void * user, int32_t il, llm_prefill_tail_slot * out_slot);
+using llm_prefill_tail_release_fn = void (*)(void * user, int32_t il);
+
+struct llm_prefill_tail_layer {
+    int32_t             il         = -1;
+    const ggml_tensor * up_exps    = nullptr;
+    const ggml_tensor * down_exps  = nullptr;
+    const ggml_tensor * cur_base   = nullptr;
+    ggml_tensor       * ids_base   = nullptr;
+    const ggml_tensor * w_base     = nullptr;
+    float               relu_clamp = 0.0f;
+};
+
 class llm_graph_result;
 
 struct llm_graph_params {
@@ -929,6 +949,10 @@ struct llm_graph_params {
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
+
+    llm_prefill_tail_acquire_fn prefill_tail_acquire = nullptr;
+    llm_prefill_tail_release_fn prefill_tail_release = nullptr;
+    void *                      prefill_tail_user    = nullptr;
 
     ggml_tensor * layer_inp_dev = nullptr; // own layer input device buffer (write)
     ggml_tensor * layer_inp_src = nullptr; // ctx_other's layer input device buffer (read)
@@ -1118,6 +1142,8 @@ public:
 
     std::map<std::pair<const ggml_tensor *, const ggml_tensor *>, ggml_tensor *> hdmd_inputs;
 
+    std::unordered_map<const ggml_tensor *, llm_prefill_tail_layer> prefill_tail_layers;
+
     ggml_context_ptr ctx_compute;
 
     // memory buffers used to evaluate the model
@@ -1206,6 +1232,10 @@ struct llm_graph_context {
     const llama_memory_context_i * mctx;
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
+
+    llm_prefill_tail_acquire_fn prefill_tail_acquire = nullptr;
+    llm_prefill_tail_release_fn prefill_tail_release = nullptr;
+    void *                      prefill_tail_user    = nullptr;
 
     const llama_hadamard * hdmd;
 

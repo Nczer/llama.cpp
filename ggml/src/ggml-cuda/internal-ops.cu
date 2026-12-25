@@ -1603,6 +1603,73 @@ static void ggml_cuda_internal_hc_write(ggml_backend_cuda_context & ctx, ggml_te
         n_elem);
 }
 
+static __global__ void prefill_tail_scatter_add_f32_kernel(
+              float   * __restrict__ dst,
+        const int32_t * __restrict__ tok_idx,
+        const float   * __restrict__ rows,
+        const int32_t n_embd) {
+    const int32_t s = blockIdx.x;
+    const int32_t tok = tok_idx[s];
+    float       * d = dst  + (int64_t) tok * n_embd;
+    const float * r = rows + (int64_t) s   * n_embd;
+    if ((n_embd & 3) == 0 && ((((uintptr_t) d | (uintptr_t) r) & 15) == 0)) {
+        const int32_t n4 = n_embd >> 2;
+        float4       * d4 = (float4 *) d;
+        const float4 * r4 = (const float4 *) r;
+        for (int32_t i = threadIdx.x; i < n4; i += blockDim.x) {
+            float4 a = d4[i];
+            const float4 b = r4[i];
+            a.x += b.x; a.y += b.y; a.z += b.z; a.w += b.w;
+            d4[i] = a;
+        }
+    } else {
+        for (int32_t i = threadIdx.x; i < n_embd; i += blockDim.x) {
+            d[i] += r[i];
+        }
+    }
+}
+
+struct ggml_prefill_tail_slot {
+    const int32_t * tok_idx;
+    const float   * rows;
+    int32_t         n_sel;
+    int32_t         n_embd;
+};
+
+using ggml_prefill_tail_acquire_fn = bool (*)(void * user, int32_t il, ggml_prefill_tail_slot * out_slot);
+using ggml_prefill_tail_release_fn = void (*)(void * user, int32_t il);
+
+static bool ggml_cuda_internal_prefill_tail_add_supported(const ggml_tensor * op) {
+    int64_t acq = 0;
+    memcpy(&acq, &op->op_params[GGML_INTERNAL_OP_PARAMS + 0], sizeof(acq));
+    return op->type == GGML_TYPE_F32 && ggml_is_contiguous(op) && acq != 0;
+}
+
+static void ggml_cuda_internal_prefill_tail_add(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    int64_t p_acq = 0, p_rel = 0, p_usr = 0;
+    memcpy(&p_acq, &dst->op_params[GGML_INTERNAL_OP_PARAMS + 0], sizeof(p_acq));
+    memcpy(&p_rel, &dst->op_params[GGML_INTERNAL_OP_PARAMS + 2], sizeof(p_rel));
+    memcpy(&p_usr, &dst->op_params[GGML_INTERNAL_OP_PARAMS + 4], sizeof(p_usr));
+    const int32_t il = dst->op_params[GGML_INTERNAL_OP_PARAMS + 6];
+
+    auto acquire = (ggml_prefill_tail_acquire_fn) (intptr_t) p_acq;
+    auto release = (ggml_prefill_tail_release_fn) (intptr_t) p_rel;
+    void * user  = (void *) (intptr_t) p_usr;
+    if (acquire == nullptr) {
+        return;
+    }
+    ggml_prefill_tail_slot slot = {};
+    if (acquire(user, il, &slot)) {
+        if (slot.n_sel > 0 && slot.n_embd > 0 && slot.tok_idx != nullptr && slot.rows != nullptr) {
+            prefill_tail_scatter_add_f32_kernel<<<(unsigned int) slot.n_sel, 256, 0, ctx.stream()>>>(
+                (float *) dst->data, slot.tok_idx, slot.rows, slot.n_embd);
+        }
+        if (release != nullptr) {
+            release(user, il);
+        }
+    }
+}
+
 static bool ggml_cuda_internal_noop_supported(const ggml_tensor * op) {
     GGML_UNUSED(op);
     return true;
@@ -1633,6 +1700,7 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_hc_read",          ggml_cuda_internal_hc_read_supported,          ggml_cuda_internal_hc_read          },
     { "ggml_internal_hc_write",         ggml_cuda_internal_hc_write_supported,         ggml_cuda_internal_hc_write         },
     { "ggml_internal_noop",             ggml_cuda_internal_noop_supported,             ggml_cuda_internal_noop             },
+    { "ggml_internal_prefill_tail_add", ggml_cuda_internal_prefill_tail_add_supported, ggml_cuda_internal_prefill_tail_add },
 #ifdef GGML_CUDA_INTERNAL_CACHE_OPS
     { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
     { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book   },

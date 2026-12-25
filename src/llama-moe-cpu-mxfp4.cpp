@@ -302,6 +302,7 @@ struct ExpertGroup {
     int32_t nt        = 0;
     int32_t tok[kMaxTokens];
     int32_t slot[kMaxTokens];
+    float   weight[kMaxTokens];
 };
 
 } // namespace
@@ -324,8 +325,12 @@ struct llama_moe_mxfp4_pool::impl {
     // Per-call shared state (written by caller before publishing epoch)
     llama_moe_mxfp4_spec          spec;
     std::vector<ExpertGroup>      groups;
+    std::vector<ExpertGroup>      all_groups;
     std::vector<block_q8_0_local> in_q8;  // [n_tokens * (n_in / 32)]
     std::vector<block_q8_0_local> hid_q8; // [groups.size() * kMaxTokens * (n_ff / 32)]
+    std::vector<float>            tmp_out;
+    const float                 * quant_src = nullptr;
+    int32_t                       quant_n_tok = 0;
     int32_t up_tiles_per_exp   = 0;
     int32_t down_tiles_per_exp = 0;
     int32_t in_blocks          = 0;
@@ -371,6 +376,12 @@ struct llama_moe_mxfp4_pool::impl {
 
     void do_task(int32_t ph, int32_t idx) {
 #if LLAMA_MOE_MXFP4_AVX512
+        if (ph == 3) {
+            if (idx < quant_n_tok) {
+                quantize_row_q8_0(quant_src + (size_t) idx * spec.n_in, in_q8.data() + (size_t) idx * in_blocks, spec.n_in);
+            }
+            return;
+        }
         if (ph == 1) {
             const int32_t g_idx = idx / up_tiles_per_exp;
             const int32_t tile  = idx % up_tiles_per_exp;
@@ -538,6 +549,111 @@ struct llama_moe_mxfp4_pool::impl {
         (void) n_threads;
 #endif
     }
+
+    void run_weighted(const llama_moe_mxfp4_weighted_spec & ws, int32_t n_threads) {
+#if LLAMA_MOE_MXFP4_AVX512
+        if (ws.n_pairs <= 0 || ws.n_tok <= 0) {
+            return;
+        }
+        std::memset(ws.output, 0, (size_t) ws.n_tok * (size_t) ws.n_out * sizeof(float));
+
+        spec.w_up       = ws.w_up;
+        spec.w_down     = ws.w_down;
+        spec.input      = ws.input;
+        spec.ids        = nullptr;
+        spec.output     = nullptr;
+        spec.n_in       = ws.n_in;
+        spec.n_ff       = ws.n_ff;
+        spec.n_out      = ws.n_out;
+        spec.n_used     = 0;
+        spec.n_tokens   = ws.n_tok;
+        spec.relu_clamp = ws.relu_clamp;
+
+        in_blocks = ws.n_in / 32;
+        ff_blocks = ws.n_ff / 32;
+        if ((int32_t) in_q8.size() < ws.n_tok * in_blocks) {
+            in_q8.resize((size_t) ws.n_tok * in_blocks);
+        }
+
+        ensure_workers(std::max(0, n_threads - 1));
+
+        // Quantize gathered input tokens in parallel
+        if (ws.n_tok >= 16 && n_workers > 0) {
+            quant_src   = ws.input;
+            quant_n_tok = ws.n_tok;
+            dispatch_phase(3, ws.n_tok);
+        } else {
+            for (int32_t t = 0; t < ws.n_tok; ++t) {
+                quantize_row_q8_0(ws.input + (size_t) t * ws.n_in, in_q8.data() + (size_t) t * in_blocks, ws.n_in);
+            }
+        }
+
+        // Pack sorted pairs into <= kMaxTokens expert groups
+        all_groups.clear();
+        for (int32_t p = 0; p < ws.n_pairs; ++p) {
+            const auto & pr = ws.pairs[p];
+            if (all_groups.empty() || all_groups.back().expert_id != pr.expert_id || all_groups.back().nt >= kMaxTokens) {
+                ExpertGroup g;
+                g.expert_id = pr.expert_id;
+                g.nt = 0;
+                all_groups.push_back(g);
+            }
+            ExpertGroup & g = all_groups.back();
+            g.tok[g.nt]    = pr.local_tok;
+            g.weight[g.nt] = pr.weight;
+            g.nt++;
+        }
+
+        up_tiles_per_exp   = (ws.n_ff  + kUpRowTile   - 1) / kUpRowTile;
+        down_tiles_per_exp = (ws.n_out + kDownRowTile - 1) / kDownRowTile;
+
+        constexpr size_t kBatchGroups = 64;
+        const size_t max_b = std::min(kBatchGroups, all_groups.size());
+        const size_t need_hid = max_b * kMaxTokens * (size_t) ff_blocks;
+        if (hid_q8.size() < need_hid) {
+            hid_q8.resize(need_hid);
+        }
+        const size_t need_tmp = max_b * kMaxTokens * (size_t) ws.n_out;
+        if (tmp_out.size() < need_tmp) {
+            tmp_out.resize(need_tmp);
+        }
+        spec.output = tmp_out.data();
+
+        for (size_t g0 = 0; g0 < all_groups.size(); g0 += kBatchGroups) {
+            const size_t ng = std::min(kBatchGroups, all_groups.size() - g0);
+            groups.assign(all_groups.begin() + g0, all_groups.begin() + g0 + ng);
+            for (size_t gi = 0; gi < ng; ++gi) {
+                for (int t = 0; t < groups[gi].nt; ++t) {
+                    groups[gi].slot[t] = (int32_t) (gi * kMaxTokens + (size_t) t);
+                }
+            }
+            dispatch_phase(1, (int32_t) ng * up_tiles_per_exp);
+            dispatch_phase(2, (int32_t) ng * down_tiles_per_exp);
+
+            for (size_t gi = 0; gi < ng; ++gi) {
+                const ExpertGroup & g = groups[gi];
+                for (int t = 0; t < g.nt; ++t) {
+                    const float   w   = g.weight[t];
+                    const float * src = tmp_out.data() + (size_t) g.slot[t] * (size_t) ws.n_out;
+                    float       * dst = ws.output + (size_t) g.tok[t] * (size_t) ws.n_out;
+                    const __m512 vw = _mm512_set1_ps(w);
+                    int r = 0;
+                    for (; r + 15 < ws.n_out; r += 16) {
+                        const __m512 a = _mm512_loadu_ps(dst + r);
+                        const __m512 b = _mm512_loadu_ps(src + r);
+                        _mm512_storeu_ps(dst + r, _mm512_fmadd_ps(vw, b, a));
+                    }
+                    for (; r < ws.n_out; ++r) {
+                        dst[r] += w * src[r];
+                    }
+                }
+            }
+        }
+#else
+        (void) ws;
+        (void) n_threads;
+#endif
+    }
 };
 
 llama_moe_mxfp4_pool::llama_moe_mxfp4_pool() : pimpl(std::make_unique<impl>()) {}
@@ -557,4 +673,8 @@ bool llama_moe_mxfp4_pool::supported() {
 
 void llama_moe_mxfp4_pool::run(const llama_moe_mxfp4_spec & spec, int32_t n_threads) {
     pimpl->run(spec, n_threads);
+}
+
+void llama_moe_mxfp4_pool::run_weighted(const llama_moe_mxfp4_weighted_spec & spec, int32_t n_threads) {
+    pimpl->run_weighted(spec, n_threads);
 }

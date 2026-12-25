@@ -98,6 +98,9 @@ public:
     // returns the prefix-pinned expert boundary [0..limit) for w, or 0 if not prefix-pinned
     int64_t pinned_expert_limit(const ggml_tensor * w) const;
 
+    // true if expert e of w is currently resident in VRAM cache (permanent or surviving borrowed slot)
+    bool is_expert_cached(ggml_backend_t backend, const ggml_tensor * w, int64_t e);
+
     // for large batches: queue an upload of size bytes at offset of the host experts w to the copy dst of w
     // via direct I/O or a pinned staging ring when w is not in device-pinned memory
     // returns false if the caller should upload directly

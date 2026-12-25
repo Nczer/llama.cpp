@@ -3472,6 +3472,37 @@ struct llama_moe_cache::impl {
         return b.scales[kind];
     }
 
+    bool is_expert_cached(ggml_backend_t backend, const ggml_tensor * w, int64_t e) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        const auto it_dev = std::find_if(devices.begin(), devices.end(), [&](const device & d) {
+            return d.backend == backend || (dev != nullptr && ggml_backend_get_device(d.backend) == dev);
+        });
+        if (it_dev == devices.end()) {
+            return false;
+        }
+        const binding * pb = find_binding_dev(w, (int32_t) (it_dev - devices.begin()));
+        if (pb == nullptr) {
+            return false;
+        }
+        const binding & b = *pb;
+        const int32_t ig = layers[b.il].ig;
+        group & g = groups[ig];
+        const bool borrowed = is_borrowed(ig);
+        if (borrowed) {
+            const auto & br = it_dev->borrow;
+            if (!borrow_preserve || br.buf == nullptr || br.clobbered_slots >= g.n_slots) {
+                return false;
+            }
+        }
+        if (g.dev.dev_newer) {
+            download(g);
+        }
+        const int32_t pil = layers[b.il].phys_il >= 0 ? layers[b.il].phys_il : b.il;
+        const int32_t * slots = g.lru.slot_map[pil];
+        const int32_t min_slot = borrowed ? it_dev->borrow.clobbered_slots : 0;
+        return slots != nullptr && e >= 0 && e < g.lru.n_expert && slots[e] >= min_slot && slots[e] < g.n_slots;
+    }
+
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
         ggml_backend_dev_t dev = ggml_backend_get_device(backend);
         const auto it_dev = std::find_if(devices.begin(), devices.end(), [&](const device & d) {
@@ -5221,6 +5252,10 @@ int64_t llama_moe_cache::pinned_expert_limit(const ggml_tensor * w) const {
         return 0;
     }
     return pimpl->groups[ig].n_pinned;
+}
+
+bool llama_moe_cache::is_expert_cached(ggml_backend_t backend, const ggml_tensor * w, int64_t e) {
+    return pimpl->is_expert_cached(backend, w, e);
 }
 
 bool llama_moe_cache::upload_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size) {

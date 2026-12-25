@@ -4447,6 +4447,42 @@ static void ggml_backend_cuda_ashlar_copy_2d_async(
         cuda_ctx->stream()));
 }
 
+static __global__ void ashlar_gather_rows_f32_kernel(
+        const float   * __restrict__ src,
+        const int32_t * __restrict__ tok_idx,
+              float   * __restrict__ dst,
+        const int32_t n_embd) {
+    const int32_t s   = blockIdx.x;
+    const int32_t tok = tok_idx[s];
+    const float * r = src + (int64_t) tok * n_embd;
+    float       * d = dst + (int64_t) s   * n_embd;
+    if ((n_embd & 3) == 0 && ((((uintptr_t) r | (uintptr_t) d) & 15) == 0)) {
+        const int32_t n4 = n_embd >> 2;
+        const float4 * r4 = (const float4 *) r;
+        float4       * d4 = (float4 *) d;
+        for (int32_t i = threadIdx.x; i < n4; i += blockDim.x) {
+            d4[i] = r4[i];
+        }
+    } else {
+        for (int32_t i = threadIdx.x; i < n_embd; i += blockDim.x) {
+            d[i] = r[i];
+        }
+    }
+}
+
+static void ggml_backend_cuda_ashlar_gather_rows_f32_async(
+        ggml_backend_t backend, const ggml_tensor * src,
+        const int32_t * tok_idx_host_mapped, float * dst_host_mapped,
+        int32_t n_sel, int32_t n_embd) {
+    if (n_sel <= 0 || n_embd <= 0 || src == nullptr || src->data == nullptr || tok_idx_host_mapped == nullptr || dst_host_mapped == nullptr) {
+        return;
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+    ashlar_gather_rows_f32_kernel<<<(unsigned int) n_sel, 256, 0, cuda_ctx->stream()>>>(
+        (const float *) src->data, tok_idx_host_mapped, dst_host_mapped, n_embd);
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
@@ -4474,6 +4510,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_ashlar_copy_2d_async") == 0) {
         return (void *)ggml_backend_cuda_ashlar_copy_2d_async;
+    }
+    if (strcmp(name, "ggml_backend_ashlar_gather_rows_f32_async") == 0) {
+        return (void *)ggml_backend_cuda_ashlar_gather_rows_f32_async;
     }
     return nullptr;
 }

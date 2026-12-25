@@ -1667,6 +1667,7 @@ void llm_graph_result::reset() {
     inputs.clear();
     fused_nodes.clear();
     hdmd_inputs.clear();
+    prefill_tail_layers.clear();
 
     const size_t meta_size = ggml_tensor_overhead()*max_nodes + ggml_graph_overhead_custom(max_nodes, false);
     if (meta_size != buf_compute_meta_size) {
@@ -1822,6 +1823,9 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     mctx             (params.mctx),
     cross            (params.cross),
     moe_cache        (params.moe_cache),
+    prefill_tail_acquire(params.prefill_tail_acquire),
+    prefill_tail_release(params.prefill_tail_release),
+    prefill_tail_user   (params.prefill_tail_user),
     hdmd             (model.hdmd.rot.empty() ? nullptr : &model.hdmd),
     layer_inp_dev    (params.layer_inp_dev),
     layer_inp_src    (params.layer_inp_src),
@@ -2854,6 +2858,37 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         ? moe_prefill_chunk_env
         : 4096;
     const bool down_is_host = down_exps != nullptr && down_exps->buffer != nullptr && ggml_backend_buffer_is_host(down_exps->buffer);
+    static const bool prefill_tail_en = []() -> bool {
+        const char * e = std::getenv("LLAMA_MOE_PREFILL_TAIL_CPU");
+        return e == nullptr || *e == '\0' || std::atoi(e) != 0;
+    }();
+    const bool use_prefill_tail = prefill_tail_en &&
+            prefill_tail_acquire != nullptr && prefill_tail_user != nullptr &&
+            cache.slots == nullptr && down_is_host &&
+            up_exps != nullptr && gate_exps == nullptr && gate_up_exps == nullptr &&
+            up_exps->type == GGML_TYPE_MXFP4 && down_exps->type == GGML_TYPE_MXFP4 &&
+            type_op == LLM_FFN_RELU_SQR &&
+            !weight_before_ffn && !post_exp_norm &&
+            !up_exps_b && !down_exps_b &&
+            loras->empty() && selected_experts_in == nullptr &&
+            n_tokens > 32 &&
+            cur->ne[1] == 1 && cur->ne[2] == n_tokens &&
+            selected_experts->ne[1] == n_tokens && weights->ne[2] == n_tokens &&
+            up_exps->ne[0] % 64 == 0 && up_exps->ne[1] % 64 == 0 && down_exps->ne[1] % 32 == 0;
+    auto attach_prefill_tail = [&](ggml_tensor * moe_out, ggml_tensor * cur_b, ggml_tensor * ids_b, ggml_tensor * w_b) -> ggml_tensor * {
+        res->prefill_tail_layers[ids_b] = { il, up_exps, down_exps, cur_b, ids_b, w_b, hparams.relu_clamp };
+        ggml_tensor * targs[] = { cur_b, ids_b, w_b };
+        ggml_tensor * tail_node = ggml_custom_inplace(ctx0, moe_out, targs, 3, nullptr, 1,
+                const_cast<char *>("ggml_internal_prefill_tail_add"));
+        const int64_t addrs[3] = {
+            (intptr_t) prefill_tail_acquire,
+            (intptr_t) prefill_tail_release,
+            (intptr_t) prefill_tail_user,
+        };
+        memcpy(&tail_node->op_params[GGML_INTERNAL_OP_PARAMS + 0], addrs, sizeof(addrs));
+        tail_node->op_params[GGML_INTERNAL_OP_PARAMS + 6] = il;
+        return tail_node;
+    };
     auto emit_host_weight_pin = [&]() {
         ggml_tensor * pin_args[3];
         int n_pin = 0;
@@ -2932,12 +2967,29 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             chunks = std::move(next);
         }
         ggml_tensor * moe_out = chunks[0];
+        if (use_prefill_tail) {
+            moe_out = attach_prefill_tail(moe_out, cur_base, ids_base, w_base);
+        }
         cb(moe_out, "ffn_moe_out", il);
         return moe_out;
     }
 
+    ggml_tensor * tail_cur_base = nullptr;
+    ggml_tensor * tail_ids_base = nullptr;
+    ggml_tensor * tail_w_base   = nullptr;
     ggml_tensor * experts = nullptr;
     if (cache.slots == nullptr) {
+        if (use_prefill_tail) {
+            tail_cur_base = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);
+            tail_ids_base = ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(ctx0, selected_experts);
+            tail_w_base   = ggml_is_contiguous(weights) ? weights : ggml_cont(ctx0, weights);
+            cur              = tail_cur_base;
+            selected_experts = tail_ids_base;
+            weights          = tail_w_base;
+            ggml_build_forward_expand(gf, tail_cur_base);
+            ggml_build_forward_expand(gf, tail_ids_base);
+            ggml_build_forward_expand(gf, tail_w_base);
+        }
         if (moe_overlap) {
             if (down_is_host && n_tokens > 1024) {
                 ggml_build_forward_expand(gf, cur);
@@ -3016,6 +3068,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     if (n_expert_used_il == 1) {
         // avoid returning a non-contiguous tensor
         moe_out = ggml_cont(ctx0, moe_out);
+    }
+
+    if (use_prefill_tail && tail_ids_base != nullptr) {
+        moe_out = attach_prefill_tail(moe_out, tail_cur_base, tail_ids_base, tail_w_base);
     }
 
     cb(moe_out, "ffn_moe_out", il);
