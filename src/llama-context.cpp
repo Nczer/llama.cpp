@@ -250,7 +250,8 @@ llama_context::llama_context(
     cparams.cb_eval           = params.cb_eval;
     cparams.cb_eval_user_data = params.cb_eval_user_data;
 
-    cparams.ctx_other = nullptr;
+    cparams.ctx_other  = nullptr;
+    cparams.ctx_parent = params.ctx_other;
 
     // kept for every architecture, cparams.ctx_other only for the ones that read the parent's state
     ctx_parent = params.ctx_other;
@@ -416,6 +417,7 @@ llama_context::llama_context(
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
     cparams.moe_cache_pin_mib   = params.moe_cache_pin_mib;
+    cparams.kv_tier_init        = params.kv_tier_init;
 
     if (params.kv_offload_dir != nullptr && params.kv_offload_dir[0] != '\0') {
 #if !defined(__linux__) && !defined(__APPLE__)
@@ -1162,8 +1164,9 @@ void llama_context::sched_reserve() {
     }
 
     // fill the MoE cache after borrowing, before the first graph; no_alloc probes skip it
-    if (sched_created && !sched_child && moe_cache && memory &&
-            cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && !cparams.training && !model.no_alloc()) {
+    if (sched_created && moe_cache && memory &&
+            ((!sched_child && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) || cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) &&
+            !cparams.training && !model.no_alloc()) {
         moe_cache->warmup();
     }
 
@@ -1355,6 +1358,30 @@ bool llama_context::moe_cache_vram_get_status(llama_moe_cache_vram_status & stat
         return false;
     }
     return moe_cache->vram_get_status(status);
+}
+
+uint32_t llama_context::memory_kv_size() const {
+    return memory ? memory->get_kv_size() : 0;
+}
+
+uint32_t llama_context::memory_kv_used_max_p1() const {
+    return memory ? memory->get_kv_used_max_p1() : 0;
+}
+
+size_t llama_context::memory_kv_bytes_for_size(uint32_t kv_size) const {
+    return memory ? memory->kv_bytes_for_size(kv_size) : 0;
+}
+
+bool llama_context::memory_kv_resize(uint32_t new_kv_size) {
+    if (!memory) {
+        return false;
+    }
+    synchronize();
+    if (!memory->resize_kv(new_kv_size)) {
+        return false;
+    }
+    invalidate_graphs();
+    return true;
 }
 
 bool llama_context::moe_cache_sample_map(llama_moe_cache_expert_map & out_map, int32_t max_cells) const {
@@ -5155,6 +5182,7 @@ llama_context_params llama_context_default_params() {
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
         /*.moe_cache_pin_mib           =*/ 0,
+        /*.kv_tier_init                =*/ 0,
         /*.kv_offload_dir              =*/ nullptr,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
@@ -5728,6 +5756,22 @@ void llama_context_invalidate_graphs(struct llama_context * ctx) {
     if (ctx) {
         ctx->invalidate_graphs();
     }
+}
+
+uint32_t llama_memory_kv_size(struct llama_context * ctx) {
+    return ctx ? ctx->memory_kv_size() : 0;
+}
+
+uint32_t llama_memory_kv_used_max_p1(struct llama_context * ctx) {
+    return ctx ? ctx->memory_kv_used_max_p1() : 0;
+}
+
+size_t llama_memory_kv_bytes_for_size(struct llama_context * ctx, uint32_t kv_size) {
+    return ctx ? ctx->memory_kv_bytes_for_size(kv_size) : 0;
+}
+
+bool llama_memory_kv_resize(struct llama_context * ctx, uint32_t new_kv_size) {
+    return ctx ? ctx->memory_kv_resize(new_kv_size) : false;
 }
 
 size_t llama_context_release_sched(struct llama_context * ctx) {

@@ -3413,6 +3413,17 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
             /* filter_recr       */ std::move(layers.recr));
     }
 
+    const auto resolve_kv_init = [&]() -> uint32_t {
+        if (cparams.kv_tier_init == 0 || !cparams.flash_attn || !cparams.kv_offload_dir.empty() ||
+                hparams.swa_type != LLAMA_SWA_TYPE_NONE || hparams.indexer_kpool > 0 ||
+                cparams.kv_tier_init >= cparams.n_ctx_seq) {
+            return cparams.n_ctx_seq;
+        }
+        const uint32_t min_cells = std::max<uint32_t>(4096u, cparams.n_ubatch * 2u);
+        const uint32_t clamped   = std::min<uint32_t>(cparams.n_ctx_seq, std::max<uint32_t>(cparams.kv_tier_init, min_cells));
+        return std::min<uint32_t>(cparams.n_ctx_seq, (uint32_t) GGML_PAD(clamped, 256));
+    };
+
     if (layers.use_idx) {
         llama_memory_i::layer_filter_cb filter_attn_mmap = nullptr;
         if (arch == LLM_ARCH_QWEN4EXP) {
@@ -3428,7 +3439,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
             /* attn_type_k       */ params.type_k,
             /* attn_type_v       */ params.type_v,
             /* attn_v_trans      */ !cparams.flash_attn,
-            /* attn_kv_size      */ cparams.n_ctx_seq,
+            /* attn_kv_size      */ resolve_kv_init(),
             /* attn_n_swa        */ hparams.n_swa,
             /* attn_swa_type     */ hparams.swa_type,
             /* recurrent_type_k  */ GGML_TYPE_F32,
@@ -3452,7 +3463,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
         /* attn_type_k       */ params.type_k,
         /* attn_type_v       */ params.type_v,
         /* attn_v_trans      */ !cparams.flash_attn,
-        /* attn_kv_size      */ cparams.n_ctx_seq,
+        /* attn_kv_size      */ resolve_kv_init(),
         /* attn_n_swa        */ hparams.n_swa,
         /* attn_swa_type     */ hparams.swa_type,
         /* recurrent_type_k  */ GGML_TYPE_F32,
@@ -3509,6 +3520,13 @@ llama_memory_i * llama_model::create_memory_attn(const llama_memory_params & par
 
     GGML_ASSERT(!hparams.is_swa_any());
 
+    uint32_t kv_init = cparams.n_ctx_seq;
+    if (cparams.kv_tier_init > 0 && cparams.flash_attn && cparams.kv_offload_dir.empty() && cparams.kv_tier_init < cparams.n_ctx_seq) {
+        const uint32_t min_cells = std::max<uint32_t>(4096u, cparams.n_ubatch * 2u);
+        const uint32_t clamped   = std::min<uint32_t>(cparams.n_ctx_seq, std::max<uint32_t>(cparams.kv_tier_init, min_cells));
+        kv_init = std::min<uint32_t>(cparams.n_ctx_seq, (uint32_t) GGML_PAD(clamped, 256));
+    }
+
     return new llama_kv_cache(
             *this,
             params.no_alloc,
@@ -3518,7 +3536,7 @@ llama_memory_i * llama_model::create_memory_attn(const llama_memory_params & par
             !cparams.flash_attn,
             cparams.offload_kqv,
             cparams.kv_unified,
-            cparams.n_ctx_seq,
+            kv_init,
             cparams.n_seq_max,
             hparams.n_swa,
             hparams.swa_type,

@@ -192,6 +192,22 @@ uint32_t llama_memory_hybrid::n_layers_in_file() const {
     return mem_attn->n_layers_in_file();
 }
 
+uint32_t llama_memory_hybrid::get_kv_size() const {
+    return mem_attn->get_kv_size();
+}
+
+uint32_t llama_memory_hybrid::get_kv_used_max_p1() const {
+    return mem_attn->get_kv_used_max_p1();
+}
+
+size_t llama_memory_hybrid::kv_bytes_for_size(uint32_t kv_size) const {
+    return mem_attn->kv_bytes_for_size(kv_size);
+}
+
+bool llama_memory_hybrid::resize_kv(uint32_t new_kv_size) {
+    return mem_attn->resize_kv(new_kv_size);
+}
+
 std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> mb = mem_attn->memory_breakdown();
     for (const auto & buft_size : mem_recr->memory_breakdown()) {

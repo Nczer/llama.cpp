@@ -3220,14 +3220,76 @@ const std::vector<double> & common_speculative_get_synth_probs(const common_spec
     return spec->synth_probs;
 }
 
+struct gguf_mtp_probe {
+    std::string arch;
+    size_t      output_bytes   = 0;
+    size_t      moe_exps_bytes = 0;
+};
+
+static gguf_mtp_probe probe_gguf_mtp(const std::string & path) {
+    gguf_mtp_probe info;
+    if (path.empty()) {
+        return info;
+    }
+    gguf_init_params gp = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+    gguf_context_ptr gctx(gguf_init_from_file(path.c_str(), gp));
+    if (!gctx) {
+        return info;
+    }
+    const int64_t arch_kid = gguf_find_key(gctx.get(), "general.architecture");
+    if (arch_kid >= 0 && gguf_get_kv_type(gctx.get(), arch_kid) == GGUF_TYPE_STRING) {
+        info.arch = gguf_get_val_str(gctx.get(), arch_kid);
+    }
+    const int64_t out_tid = gguf_find_tensor(gctx.get(), "output.weight");
+    if (out_tid >= 0) {
+        info.output_bytes = gguf_get_tensor_size(gctx.get(), out_tid);
+    }
+    const int64_t n_tensors = gguf_get_n_tensors(gctx.get());
+    for (int64_t i = 0; i < n_tensors; ++i) {
+        const char * name = gguf_get_tensor_name(gctx.get(), i);
+        if (name != nullptr && std::strstr(name, "ffn_") != nullptr && std::strstr(name, "_exps.weight") != nullptr) {
+            info.moe_exps_bytes += gguf_get_tensor_size(gctx.get(), i);
+        }
+    }
+    return info;
+}
+
+static bool arch_supports_mtp_shared_output(const std::string & arch) {
+    return arch == "nemochonk" || arch == "qwen35" || arch == "qwen35moe" ||
+           arch == "qwen4exp"  || arch == "glm5_next";
+}
+
+static void append_tbo_unique(
+        std::vector<llama_model_tensor_buft_override> & tbo,
+        const llama_model_tensor_buft_override & ov) {
+    auto end_it = tbo.begin();
+    while (end_it != tbo.end() && end_it->pattern != nullptr) {
+        if (std::strcmp(end_it->pattern, ov.pattern) == 0) {
+            return;
+        }
+        ++end_it;
+    }
+    tbo.insert(end_it, ov);
+    if (tbo.back().pattern != nullptr) {
+        tbo.push_back({ nullptr, nullptr });
+    }
+}
+
 common_params common_base_params_to_speculative(const common_params & params) {
     const bool has_draft = params.speculative.has_dft();
+    const bool spec_mtp  = std::find(params.speculative.types.begin(),
+                                     params.speculative.types.end(),
+                                     COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
 
     const auto & params_spec = params.speculative.draft;
     common_params result = params;
 
     result.embedding    = false;
     result.pooling_type = LLAMA_POOLING_TYPE_UNSPECIFIED;
+
+    // by default the MoE cache is only used by the target context (may be enabled below for MoE MTP drafters)
+    result.moe_cache_size = 0;
+    result.moe_cache_fit  = false;
 
     if (has_draft) {
         // default to global devices value
@@ -3252,6 +3314,48 @@ common_params common_base_params_to_speculative(const common_params & params) {
             result.cpuparams.n_threads       = params_spec.cpuparams.n_threads;
             result.cpuparams_batch.n_threads = params_spec.cpuparams_batch.n_threads;
         }
+
+        if (spec_mtp) {
+            const gguf_mtp_probe dft_info = probe_gguf_mtp(params_spec.mparams.path);
+            const gguf_mtp_probe tgt_info = probe_gguf_mtp(params.model.path);
+
+            // 1) Deduplicate external MTP output.weight by sharing target's output.weight when draft's
+            //    is not a smaller quantized screening head (< 75% of target output.weight bytes).
+            if (params_spec.share_output && arch_supports_mtp_shared_output(dft_info.arch) &&
+                dft_info.output_bytes > 0 && tgt_info.output_bytes > 0 &&
+                dft_info.output_bytes * 4 >= tgt_info.output_bytes * 3) {
+                append_tbo_unique(result.tensor_buft_overrides, { "^output\\.weight$", ggml_backend_cpu_buffer_type() });
+            }
+
+            // 2) Offload large external MoE MTP routed experts to CPU + small GPU MoE cache so the main
+            //    model's multi-layer MoE cache receives the reclaimed VRAM.
+            bool main_moe_offload = params.moe_cache_fit || params.moe_cache_size > 0;
+            for (const auto & ov : params.tensor_buft_overrides) {
+                if (ov.pattern == nullptr) {
+                    break;
+                }
+                if (std::strstr(ov.pattern, "exps") != nullptr && ov.buft != nullptr && ggml_backend_buft_is_host(ov.buft)) {
+                    main_moe_offload = true;
+                    break;
+                }
+            }
+
+            const size_t auto_threshold = (size_t) 512 * 1024 * 1024;
+            int32_t dft_cache_mib = 0;
+            if (params_spec.moe_cache_mib > 0) {
+                dft_cache_mib = params_spec.moe_cache_mib;
+            } else if (params_spec.moe_cache_mib < 0 && main_moe_offload && dft_info.moe_exps_bytes >= auto_threshold) {
+                dft_cache_mib = 256;
+            }
+
+            if (dft_cache_mib > 0 && dft_info.moe_exps_bytes > 0) {
+                append_tbo_unique(result.tensor_buft_overrides, llm_ffn_exps_cpu_override());
+                result.moe_cache_size      = (size_t) dft_cache_mib * 1024 * 1024;
+                result.moe_cache_cpu_share = params.moe_cache_cpu_share > 0.0f ? params.moe_cache_cpu_share : 0.75f;
+                result.moe_cache_pin_mib   = 0; // pin the draft layer's experts (~1.6 GiB) automatically
+                result.load_mode           = LLAMA_LOAD_MODE_AUTO;
+            }
+        }
     }
 
     result.cache_type_k     = params_spec.cache_type_k;
@@ -3264,10 +3368,6 @@ common_params common_base_params_to_speculative(const common_params & params) {
     if (params_spec.n_ubatch > 0) {
         result.n_ubatch = params_spec.n_ubatch;
     }
-
-    // the MoE cache is only used by the target context
-    result.moe_cache_size = 0;
-    result.moe_cache_fit  = false;
 
     // dflash/dspark decode the whole noise block in a single pass and sample every block position on the backend
     // TODO: refactor such properties to be announced by the speculative types
@@ -3329,7 +3429,11 @@ common_speculative_init_result::common_speculative_init_result(
     std::string model_path;
     if (has_draft) {
         model_path = params.speculative.draft.mparams.path;
-        LOG_INF("%s: loading draft model '%s'\n", __func__, model_path.c_str());
+        LOG_INF("%s: loading draft model '%s'%s%s\n", __func__, model_path.c_str(),
+                (spec_mtp && params.moe_cache_size > 0) ? string_format(" (MTP MoE cache = %zu MiB, cpu_share = %.2f)", params.moe_cache_size / (1024 * 1024), (double) params.moe_cache_cpu_share).c_str() : "",
+                (spec_mtp && std::any_of(params.tensor_buft_overrides.begin(), params.tensor_buft_overrides.end(),
+                    [](const auto & ov) { return ov.pattern != nullptr && std::strcmp(ov.pattern, "^output\\.weight$") == 0; }))
+                    ? " (sharing target output.weight)" : "");
 
         llama_model * model_dft = common_model_load(params.speculative.draft.mparams.get_paths(), mparams);
         if (model_dft == NULL) {

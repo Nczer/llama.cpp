@@ -233,6 +233,12 @@ struct llama_context {
     size_t release_sched();
     bool   restore_sched();
 
+    // coarse tiered KV cache resize
+    uint32_t memory_kv_size() const;
+    uint32_t memory_kv_used_max_p1() const;
+    size_t   memory_kv_bytes_for_size(uint32_t kv_size) const;
+    bool     memory_kv_resize(uint32_t new_kv_size);
+
     //
     // training
     //

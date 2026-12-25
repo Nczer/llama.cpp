@@ -1384,8 +1384,151 @@ private:
     size_t               mmproj_gpu_mem_bytes  = 0;
     std::atomic<int64_t> active_vram_reserve_mib {0};
     std::atomic<int64_t> mmproj_vram_held_mib    {0};
-    std::atomic<int64_t> t_mmproj_last_used_us {0};
-    std::atomic<int32_t> mmproj_in_flight      {0};
+    std::atomic<int64_t> kv_vram_extra_mib       {0};
+    std::atomic<int64_t> t_mmproj_last_used_us   {0};
+    std::atomic<int32_t> mmproj_in_flight        {0};
+    uint32_t             kv_tier_init_cells      = 0;
+    uint32_t             kv_tier_cur_cells       = 0;
+    uint32_t             kv_tier_max_cells       = 0;
+    size_t               kv_tier_init_bytes      = 0;
+    int64_t              t_kv_tier_idle_since_us = 0;
+
+    int64_t base_vram_reserve_mib() const {
+        return active_vram_reserve_mib.load(std::memory_order_acquire) +
+               kv_vram_extra_mib.load(std::memory_order_acquire);
+    }
+
+    bool resize_kv_tier(uint32_t target_cells) {
+        if (ctx_tgt == nullptr || kv_tier_cur_cells == 0 || target_cells == kv_tier_cur_cells) {
+            return true;
+        }
+        target_cells = std::clamp(target_cells, kv_tier_init_cells, kv_tier_max_cells);
+        if (target_cells == kv_tier_cur_cells) {
+            return true;
+        }
+
+        const int64_t t0 = ggml_time_us();
+        const uint32_t old_cells = kv_tier_cur_cells;
+        const size_t old_tgt_b   = llama_memory_kv_bytes_for_size(ctx_tgt, old_cells);
+        const size_t old_dft_b   = ctx_dft ? llama_memory_kv_bytes_for_size(ctx_dft, old_cells) : 0;
+        const size_t new_tgt_b   = llama_memory_kv_bytes_for_size(ctx_tgt, target_cells);
+        const size_t new_dft_b   = ctx_dft ? llama_memory_kv_bytes_for_size(ctx_dft, target_cells) : 0;
+        const size_t new_total_b = new_tgt_b + new_dft_b;
+
+        const int64_t new_extra_mib = new_total_b > kv_tier_init_bytes
+            ? (int64_t) ((new_total_b - kv_tier_init_bytes + (1ULL << 20) - 1) >> 20) + 64
+            : 0;
+        const int64_t user_res = active_vram_reserve_mib.load(std::memory_order_acquire);
+        const int64_t mm_hold  = mmproj_vram_held_mib.load(std::memory_order_acquire);
+        const bool    growing  = target_cells > old_cells;
+
+        // While copying old -> new KV, old and new buffers coexist briefly on GPU.
+        // Only pre-shrink MoE cache for peak overlap when current free VRAM cannot absorb it;
+        // otherwise a single resize directly to steady-state avoids a second MoE cache realloc.
+        const int64_t peak_pad_mib = (int64_t) ((std::max(old_tgt_b, old_dft_b) + (1ULL << 20) - 1) >> 20) + 64;
+        const int64_t prev_extra   = kv_vram_extra_mib.load(std::memory_order_acquire);
+        const int64_t steady_res   = user_res + mm_hold + new_extra_mib;
+        int64_t cur_free_mib = 0;
+        {
+            llama_moe_cache_vram_status st = {};
+            if (llama_moe_cache_vram_get_status(ctx_tgt, &st) && st.active) {
+                cur_free_mib = (int64_t) (st.vram_free_bytes >> 20);
+            }
+        }
+        const int64_t net_grow_mib = std::max<int64_t>(0, new_extra_mib - prev_extra);
+        const bool need_two_step = (cur_free_mib + net_grow_mib < peak_pad_mib + 128);
+        const int64_t pre_res_mib = need_two_step
+            ? (user_res + mm_hold + std::max(prev_extra, new_extra_mib) + peak_pad_mib)
+            : steady_res;
+
+        if (growing || need_two_step) {
+            llama_moe_cache_vram_resize(ctx_tgt, -1, pre_res_mib);
+            if (ctx_dft != nullptr) {
+                llama_context_invalidate_graphs(ctx_dft);
+            }
+        }
+
+        const bool ok_tgt = llama_memory_kv_resize(ctx_tgt, target_cells);
+        bool ok_dft = true;
+        if (ok_tgt && ctx_dft != nullptr && llama_memory_kv_size(ctx_dft) > 0) {
+            ok_dft = llama_memory_kv_resize(ctx_dft, target_cells);
+            if (!ok_dft) {
+                llama_memory_kv_resize(ctx_tgt, old_cells);
+            }
+        }
+
+        if (!ok_tgt || !ok_dft) {
+            SRV_WRN("[kv-tier] failed to resize KV %u -> %u cells; keeping %u\n", old_cells, target_cells, old_cells);
+            llama_moe_cache_vram_resize(ctx_tgt, -1, user_res + mm_hold + prev_extra);
+            if (ctx_dft != nullptr) {
+                llama_context_invalidate_graphs(ctx_dft);
+            }
+            return false;
+        }
+
+        kv_tier_cur_cells = target_cells;
+        kv_vram_extra_mib.store(new_extra_mib, std::memory_order_release);
+
+        // Settle MoE cache to exact steady-state reserve when shrinking or after a two-step peak shrink
+        if (!growing || need_two_step) {
+            llama_moe_cache_vram_resize(ctx_tgt, -1, steady_res);
+            if (ctx_dft != nullptr) {
+                llama_context_invalidate_graphs(ctx_dft);
+            }
+        }
+
+        SRV_INF("[kv-tier] resized KV %u -> %u cells (KV %.1f MiB, MoE reserve delta %+" PRId64 " MiB) in %.1f ms\n",
+                old_cells, target_cells, new_total_b / (1024.0 * 1024.0),
+                new_extra_mib - prev_extra, (ggml_time_us() - t0) / 1000.0);
+        return true;
+    }
+
+    bool ensure_kv_tier_for_cells(uint32_t needed_cells) {
+        if (kv_tier_cur_cells == 0 || kv_tier_cur_cells >= kv_tier_max_cells || needed_cells <= kv_tier_cur_cells) {
+            return false;
+        }
+        uint32_t target = kv_tier_cur_cells;
+        while (target < needed_cells && target < kv_tier_max_cells) {
+            target = std::min(kv_tier_max_cells, target * 2u);
+        }
+        t_kv_tier_idle_since_us = 0;
+        return resize_kv_tier(target);
+    }
+
+    void maybe_shrink_kv_tier() {
+        if (ctx_tgt == nullptr || kv_tier_cur_cells <= kv_tier_init_cells ||
+                mmproj_vram_held_mib.load(std::memory_order_acquire) > 0) {
+            t_kv_tier_idle_since_us = 0;
+            return;
+        }
+        const uint32_t used_tgt = llama_memory_kv_used_max_p1(ctx_tgt);
+        const uint32_t used_dft = ctx_dft ? llama_memory_kv_used_max_p1(ctx_dft) : 0;
+        const uint32_t used_max = std::max(used_tgt, used_dft);
+
+        uint32_t target = kv_tier_init_cells;
+        while (target < used_max + 2048u && target < kv_tier_cur_cells) {
+            target = std::min(kv_tier_cur_cells, target * 2u);
+        }
+        if (target >= kv_tier_cur_cells) {
+            t_kv_tier_idle_since_us = 0;
+            return;
+        }
+
+        // Shrink immediately once active cells drop well below the target tier (e.g. a huge prompt was replaced
+        // by a normal chat), or after a 5s idle grace window when still moderately full.
+        const int64_t now = ggml_time_us();
+        if (used_max > target / 2u) {
+            if (t_kv_tier_idle_since_us == 0) {
+                t_kv_tier_idle_since_us = now;
+                return;
+            }
+            if (now - t_kv_tier_idle_since_us < 5000000LL) {
+                return;
+            }
+        }
+        t_kv_tier_idle_since_us = 0;
+        resize_kv_tier(target);
+    }
     std::mutex           mtx_mmproj;
     std::shared_mutex    mtx_mmproj_use; // shared: HTTP tokenization using mctx; unique: freeing mctx
 
@@ -1519,10 +1662,10 @@ private:
                 const int64_t cur_free_mib = (int64_t) (st_before.vram_free_bytes / (1024ULL * 1024ULL));
                 if (cur_free_mib < target_free_mib) {
                     const int64_t delta_mib = round_up_64(target_free_mib - cur_free_mib);
-                    const int64_t user_res  = active_vram_reserve_mib.load(std::memory_order_acquire);
+                    const int64_t base_res  = base_vram_reserve_mib();
                     SRV_INF("[mmproj-on-demand] GPU free %" PRId64 " MiB < target %" PRId64 " MiB (measured mmproj %" PRId64 " MiB + 512 MiB safety); shrinking MoE cache by %" PRId64 " MiB\n",
                             cur_free_mib, target_free_mib, measured_mib, delta_mib);
-                    if (resize_moe_cache(user_res + delta_mib) == 0) {
+                    if (resize_moe_cache(base_res + delta_mib) == 0) {
                         held_mib = delta_mib;
                         mmproj_vram_held_mib.store(held_mib, std::memory_order_release);
                     }
@@ -1539,7 +1682,7 @@ private:
                                 post_free_mib, min_required);
                         if (held_mib > 0) {
                             mmproj_vram_held_mib.store(0, std::memory_order_release);
-                            resize_moe_cache(active_vram_reserve_mib.load(std::memory_order_acquire));
+                            resize_moe_cache(base_vram_reserve_mib());
                             held_mib = 0;
                         }
                         allow_gpu = false;
@@ -1611,7 +1754,7 @@ private:
         if (mctx == nullptr && want_gpu) {
             if (held_mib > 0 && ctx_tgt != nullptr) {
                 mmproj_vram_held_mib.store(0, std::memory_order_release);
-                resize_moe_cache(active_vram_reserve_mib.load(std::memory_order_acquire));
+                resize_moe_cache(base_vram_reserve_mib());
                 held_mib = 0;
             }
             restore_dense_vram_locked();
@@ -1654,10 +1797,10 @@ private:
         }
         const int64_t prev_held = mmproj_vram_held_mib.exchange(0, std::memory_order_acq_rel);
         if (prev_held > 0 && ctx_tgt != nullptr) {
-            const int64_t user_res = active_vram_reserve_mib.load(std::memory_order_acquire);
-            SRV_INF("[mmproj-swap] restoring MoE cache after mmproj unload (released %" PRId64 " MiB hold -> user reserve %" PRId64 " MiB)\n",
-                    prev_held, user_res);
-            llama_moe_cache_vram_resize(ctx_tgt, -1, user_res);
+            const int64_t base_res = base_vram_reserve_mib();
+            SRV_INF("[mmproj-swap] restoring MoE cache after mmproj unload (released %" PRId64 " MiB hold -> reserve %" PRId64 " MiB)\n",
+                    prev_held, base_res);
+            llama_moe_cache_vram_resize(ctx_tgt, -1, base_res);
             if (ctx_dft != nullptr) {
                 llama_context_invalidate_graphs(ctx_dft);
             }
@@ -1723,10 +1866,10 @@ private:
         }
         const int64_t prev_held = mmproj_vram_held_mib.exchange(0, std::memory_order_acq_rel);
         if (prev_held > 0 && ctx_tgt != nullptr) {
-            const int64_t user_res = active_vram_reserve_mib.load(std::memory_order_acquire);
-            SRV_INF("[mmproj-on-demand] restoring MoE cache after idle mmproj unload (released %" PRId64 " MiB hold -> user reserve %" PRId64 " MiB)\n",
-                    prev_held, user_res);
-            llama_moe_cache_vram_resize(ctx_tgt, -1, user_res);
+            const int64_t base_res = base_vram_reserve_mib();
+            SRV_INF("[mmproj-on-demand] restoring MoE cache after idle mmproj unload (released %" PRId64 " MiB hold -> reserve %" PRId64 " MiB)\n",
+                    prev_held, base_res);
+            llama_moe_cache_vram_resize(ctx_tgt, -1, base_res);
             if (ctx_dft != nullptr) {
                 llama_context_invalidate_graphs(ctx_dft);
             }
@@ -2264,6 +2407,31 @@ private:
 
         if (ctx_dft) {
             ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft);
+        }
+
+        // Initialize coarse tiered KV <-> MoE VRAM sharing state when physical KV < n_ctx_slot
+        kv_tier_init_cells      = 0;
+        kv_tier_cur_cells       = 0;
+        kv_tier_max_cells       = 0;
+        kv_tier_init_bytes      = 0;
+        kv_vram_extra_mib.store(0, std::memory_order_release);
+        t_kv_tier_idle_since_us = 0;
+        {
+            const uint32_t phys_kv = llama_memory_kv_size(ctx_tgt);
+            const uint32_t max_kv  = (uint32_t) n_ctx_slot();
+            if (phys_kv > 0 && phys_kv < max_kv) {
+                kv_tier_init_cells = phys_kv;
+                kv_tier_cur_cells  = phys_kv;
+                kv_tier_max_cells  = max_kv;
+                kv_tier_init_bytes = llama_memory_kv_bytes_for_size(ctx_tgt, phys_kv) +
+                    (ctx_dft ? llama_memory_kv_bytes_for_size(ctx_dft, phys_kv) : 0);
+                const size_t full_bytes = llama_memory_kv_bytes_for_size(ctx_tgt, max_kv) +
+                    (ctx_dft ? llama_memory_kv_bytes_for_size(ctx_dft, max_kv) : 0);
+                SRV_INF("[kv-tier] enabled: init=%u cells (%.1f MiB), max=%u cells (%.1f MiB), saving %.1f MiB VRAM for MoE cache at startup\n",
+                        kv_tier_init_cells, kv_tier_init_bytes / (1024.0 * 1024.0),
+                        kv_tier_max_cells, full_bytes / (1024.0 * 1024.0),
+                        (full_bytes > kv_tier_init_bytes ? (full_bytes - kv_tier_init_bytes) : 0) / (1024.0 * 1024.0));
+            }
         }
 
         if (spec) {
@@ -4567,7 +4735,8 @@ private:
                     }
                     const int64_t req_user_res = task.vram_reserve_mib < 0 ? 0 : task.vram_reserve_mib;
                     const int64_t mm_hold      = mmproj_vram_held_mib.load(std::memory_order_acquire);
-                    const int64_t eff_res      = req_user_res + mm_hold;
+                    const int64_t kv_extra     = kv_vram_extra_mib.load(std::memory_order_acquire);
+                    const int64_t eff_res      = req_user_res + mm_hold + kv_extra;
                     const int32_t rc = llama_moe_cache_vram_resize(ctx_tgt, task.vram_device_idx, eff_res);
                     if (ctx_dft != nullptr) {
                         llama_context_invalidate_graphs(ctx_dft);
@@ -5143,6 +5312,7 @@ private:
                 SRV_TRC("%s", "all slots are idle\n");
 
                 maybe_unload_idle_mmproj();
+                maybe_shrink_kv_tier();
                 prune_vision_cache();
                 metrics_flush_idle();
 
@@ -6671,6 +6841,15 @@ private:
             unload_mmproj_and_restore_vram();
         }
 
+        // Proactively grow coarse KV tier before decode if occupied cells + batch approach physical KV size
+        if (kv_tier_cur_cells > 0 && kv_tier_cur_cells < kv_tier_max_cells) {
+            const uint32_t used_max = llama_memory_kv_used_max_p1(ctx_tgt);
+            const uint32_t needed   = used_max + (uint32_t) batch.view.size() + 1024u;
+            if (needed > kv_tier_cur_cells) {
+                ensure_kv_tier_for_cells(needed);
+            }
+        }
+
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
@@ -6682,6 +6861,12 @@ private:
         });
 
         if (ret != 0) {
+            // If physical KV tier is below max context, grow to next tier and retry before preempting
+            if (ret == 1 && kv_tier_cur_cells > 0 && kv_tier_cur_cells < kv_tier_max_cells) {
+                if (ensure_kv_tier_for_cells(kv_tier_cur_cells + (uint32_t) batch.view.size() + 1024u)) {
+                    return false; // retry with larger KV tier
+                }
+            }
             // a failing batch is retried in halves, so with a single token the one at `off` is the one that cannot
             // get a cell and no smaller batch can fit: make room by pausing a request.
             // A smaller batch splits the drafts of a slot, which is not supported, so with speculative decoding

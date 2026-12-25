@@ -155,6 +155,12 @@ struct llama_memory_i {
     // number of layers whose K/V are in the --kv-offload-dir file
     virtual uint32_t n_layers_in_file() const { return 0; }
 
+    // coarse tiered KV cache resize (default unsupported)
+    virtual uint32_t get_kv_size() const { return 0; }
+    virtual uint32_t get_kv_used_max_p1() const { return 0; }
+    virtual size_t   kv_bytes_for_size(uint32_t /*kv_size*/) const { return 0; }
+    virtual bool     resize_kv(uint32_t /*new_kv_size*/) { return false; }
+
     //
     // state write/read
     //

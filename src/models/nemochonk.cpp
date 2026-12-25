@@ -90,12 +90,12 @@ void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {
 
     const int64_t n_stream = hparams.dsv4_hc_mult;
 
-    tok_embd     = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,   "weight"), {n_embd, n_vocab}, 0);
-    output       = create_tensor(tn(LLM_TENSOR_OUTPUT,       "weight"), {n_embd, n_vocab}, 0);
     const auto nf = nextn_flags(ml);
     if (nf.trunk && !ml.load_mtp) {
         throw std::runtime_error("load the NemoChonk MTP head as a draft model");
     }
+    tok_embd     = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,   "weight"), {n_embd, n_vocab}, nf.trunk);
+    output       = create_tensor(tn(LLM_TENSOR_OUTPUT,       "weight"), {n_embd, n_vocab}, nf.trunk);
     if (!nf.trunk) {
         output_norm  = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM,  "weight"), {n_embd}, 0);
         hc_head_read = create_tensor(tn(LLM_TENSOR_HC_HEAD_READ, "weight"), {n_stream}, 0);
@@ -262,7 +262,8 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
     }
     cb(x, "result_norm", -1);
     res->t_embd = x;
-    res->t_logits = build_lora_mm(model.output, x);
+    ggml_tensor * out_w = draft ? get_mtp_output(model.output) : model.output;
+    res->t_logits = build_lora_mm(out_w, x);
     cb(res->t_logits, "result_output", -1);
 }
 
@@ -355,7 +356,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_mtp(
     ggml_set_input(input->tokens);
     ggml_set_input(input->embd);
     input->h = build_inp_embd_state(input.get(), n_embd);
-    auto * e = ubatch.token ? ggml_get_rows(ctx0, model.tok_embd, input->tokens) : input->embd;
+    auto * e = ubatch.token ? ggml_get_rows(ctx0, get_mtp_tok_embd(model.tok_embd), input->tokens) : input->embd;
     auto * h = input->h;
     res->add_input(std::move(input));
 

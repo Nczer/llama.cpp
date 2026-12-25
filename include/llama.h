@@ -413,6 +413,7 @@ extern "C" {
         size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
         float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
         size_t moe_cache_pin_mib;   // absolute pin budget in MiB for mmap'd host experts, 0 = up to half of the RAM minus 4 GiB [EXPERIMENTAL]
+        uint32_t kv_tier_init;      // initial physical KV cache size in cells for tiered KV<->MoE VRAM sharing, 0 = full n_ctx upfront [EXPERIMENTAL]
 
         // directory for a file that holds the K/V of the sparse attention layers, mapped to host memory, nullptr = off
         // Linux and macOS only [EXPERIMENTAL]
@@ -908,10 +909,16 @@ extern "C" {
         uint8_t  miss[LLAMA_MOE_CACHE_MAP_MAX_CELLS]; // 1 if recently missed (last 2 tokens & not in VRAM)
     };
 
-    LLAMA_API int32_t llama_moe_cache_vram_resize(struct llama_context * ctx, int32_t device_idx, int64_t reserve_mib);
-    LLAMA_API bool    llama_moe_cache_vram_get_status(struct llama_context * ctx, struct llama_moe_cache_vram_status * status);
-    LLAMA_API bool    llama_moe_cache_sample_map(struct llama_context * ctx, struct llama_moe_cache_expert_map * out_map, int32_t max_cells);
-    LLAMA_API void    llama_context_invalidate_graphs(struct llama_context * ctx);
+    LLAMA_API int32_t  llama_moe_cache_vram_resize(struct llama_context * ctx, int32_t device_idx, int64_t reserve_mib);
+    LLAMA_API bool     llama_moe_cache_vram_get_status(struct llama_context * ctx, struct llama_moe_cache_vram_status * status);
+    LLAMA_API bool     llama_moe_cache_sample_map(struct llama_context * ctx, struct llama_moe_cache_expert_map * out_map, int32_t max_cells);
+    LLAMA_API void     llama_context_invalidate_graphs(struct llama_context * ctx);
+
+    // Coarse tiered KV cache resize API (for KV <-> MoE VRAM sharing)
+    LLAMA_API uint32_t llama_memory_kv_size(struct llama_context * ctx);
+    LLAMA_API uint32_t llama_memory_kv_used_max_p1(struct llama_context * ctx);
+    LLAMA_API size_t   llama_memory_kv_bytes_for_size(struct llama_context * ctx, uint32_t kv_size);
+    LLAMA_API bool     llama_memory_kv_resize(struct llama_context * ctx, uint32_t new_kv_size);
 
     // Temporarily release/restore context compute scheduler buffers (and child schedulers) to free VRAM
     LLAMA_API size_t  llama_context_release_sched(struct llama_context * ctx);

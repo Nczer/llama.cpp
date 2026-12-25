@@ -120,6 +120,38 @@ public:
         reset();
     }
 
+    // resize while preserving all live cells [0..used_max_p1())
+    bool resize_preserve(uint32_t n) {
+        const uint32_t old_n = pos.size();
+        if (n == old_n) {
+            return true;
+        }
+        if (n < used_max_p1()) {
+            return false;
+        }
+
+        pos.resize(n);
+        ext.resize(n);
+        shift.resize(n);
+        seq.resize(n);
+
+        for (uint32_t i = old_n; i < n; ++i) {
+            pos[i]   = -1;
+            ext[i].reset();
+            shift[i] =  0;
+            seq[i].reset();
+        }
+
+        const size_t n_words = (n + 63) / 64;
+        for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
+            if (!seq_bits[s].empty()) {
+                seq_bits[s].resize(n_words, 0);
+            }
+        }
+
+        return true;
+    }
+
     bool is_empty(uint32_t i) const {
         assert(i < pos.size());
         assert((pos[i] < 0 && pos[i] == -1) || pos[i] >= 0);

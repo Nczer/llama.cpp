@@ -258,6 +258,37 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_bre
     return mb;
 }
 
+uint32_t llama_memory_hybrid_idx::get_kv_used_max_p1() const {
+    uint32_t mx = llama_memory_hybrid::get_kv_used_max_p1();
+    if (mem_idx) {
+        mx = std::max(mx, mem_idx->get_kv_used_max_p1());
+    }
+    return mx;
+}
+
+size_t llama_memory_hybrid_idx::kv_bytes_for_size(uint32_t kv_size) const {
+    size_t total = llama_memory_hybrid::kv_bytes_for_size(kv_size);
+    if (mem_idx) {
+        total += mem_idx->kv_bytes_for_size(kv_size);
+    }
+    return total;
+}
+
+bool llama_memory_hybrid_idx::resize_kv(uint32_t new_kv_size) {
+    if (hparams_idx.indexer_kpool > 0) {
+        return false;
+    }
+    const uint32_t old_size = get_kv_size();
+    if (!llama_memory_hybrid::resize_kv(new_kv_size)) {
+        return false;
+    }
+    if (mem_idx && !mem_idx->resize_kv(new_kv_size)) {
+        llama_memory_hybrid::resize_kv(old_size);
+        return false;
+    }
+    return true;
+}
+
 void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     llama_memory_hybrid::state_write(io, seq_id, flags);
 

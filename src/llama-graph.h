@@ -1256,6 +1256,11 @@ struct llm_graph_context {
     ggml_tensor * get_weight_scale(const ggml_tensor * w) const;
     ggml_tensor * get_input_scale(const ggml_tensor * w) const;
 
+    // for external MTP drafters: share target model's output / tok_embd when own weight is absent or host-offloaded
+    // (a smaller GPU-resident quantized output.weight in the drafter is kept as a lightweight screening head)
+    ggml_tensor * get_mtp_output(ggml_tensor * own_output) const;
+    ggml_tensor * get_mtp_tok_embd(ggml_tensor * own_tok_embd) const;
+
     // do mat_mul, while optionally apply lora and the weight scale
     ggml_tensor * build_lora_mm(
               ggml_tensor * w,

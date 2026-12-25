@@ -63,9 +63,10 @@ struct llama_cparams {
     bool training;           // set by llama_opt_init()
     bool moe_random_routing; // benchmark only: random expert ids in the MoE GEMMs
 
-    size_t moe_cache_size;
-    float  moe_cache_cpu_share;
-    size_t moe_cache_pin_mib;
+    size_t   moe_cache_size;
+    float    moe_cache_cpu_share;
+    size_t   moe_cache_pin_mib;
+    uint32_t kv_tier_init;
 
     std::string kv_offload_dir; // K/V of the sparse attention layers in a mapped file in this dir, empty = off
 
@@ -82,6 +83,7 @@ struct llama_cparams {
     void * cb_eval_user_data;
 
     llama_context * ctx_other;
+    llama_context * ctx_parent;
 
     // context whose h_nextn device buffer holds the state rows of a batch, see llama_set_ctx_state_src()
     llama_context * ctx_state_src;

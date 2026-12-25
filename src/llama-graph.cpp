@@ -1935,6 +1935,39 @@ ggml_tensor * llm_graph_context::get_input_scale(const ggml_tensor * w) const {
     return s;
 }
 
+ggml_tensor * llm_graph_context::get_mtp_output(ggml_tensor * own_output) const {
+    const llama_context * parent = cparams.ctx_other != nullptr ? cparams.ctx_other : cparams.ctx_parent;
+    if (parent != nullptr) {
+        const auto * model_other = llama_get_model(parent);
+        if (model_other != nullptr && model_other->output != nullptr) {
+            const bool same_shape = own_output == nullptr ||
+                (own_output->ne[0] == model_other->output->ne[0] && own_output->ne[1] == model_other->output->ne[1]);
+            const bool own_on_host = own_output == nullptr ||
+                (own_output->buffer != nullptr && ggml_backend_buffer_is_host(own_output->buffer));
+            const bool other_on_dev = model_other->output->buffer != nullptr &&
+                !ggml_backend_buffer_is_host(model_other->output->buffer);
+            if (same_shape && (own_output == nullptr || (own_on_host && other_on_dev))) {
+                return model_other->output;
+            }
+        }
+    }
+    return own_output;
+}
+
+ggml_tensor * llm_graph_context::get_mtp_tok_embd(ggml_tensor * own_tok_embd) const {
+    const llama_context * parent = cparams.ctx_other != nullptr ? cparams.ctx_other : cparams.ctx_parent;
+    if (parent != nullptr) {
+        const auto * model_other = llama_get_model(parent);
+        if (model_other != nullptr && model_other->tok_embd != nullptr) {
+            if (own_tok_embd == nullptr ||
+                (own_tok_embd->ne[0] == model_other->tok_embd->ne[0] && own_tok_embd->ne[1] == model_other->tok_embd->ne[1])) {
+                return model_other->tok_embd;
+            }
+        }
+    }
+    return own_tok_embd;
+}
+
 ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
           ggml_tensor * cur) const {

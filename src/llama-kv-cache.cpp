@@ -542,6 +542,170 @@ uint32_t llama_kv_cache::n_layers_in_file() const {
     return kv_file_layers.size();
 }
 
+uint32_t llama_kv_cache::get_kv_size() const {
+    return get_size();
+}
+
+uint32_t llama_kv_cache::get_kv_used_max_p1() const {
+    uint32_t mx = 0;
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        mx = std::max(mx, v_cells[s].used_max_p1());
+    }
+    return mx;
+}
+
+size_t llama_kv_cache::kv_bytes_for_size(uint32_t kv_size) const {
+    size_t total = 0;
+    for (const auto & layer : layers) {
+        if (layer.k && layer.k->buffer && !ggml_backend_buffer_is_host(layer.k->buffer)) {
+            total += ggml_row_size(layer.k->type, layer.k->ne[0]) * (size_t) kv_size * (size_t) n_stream;
+        }
+        if (layer.v && layer.v->buffer && !ggml_backend_buffer_is_host(layer.v->buffer)) {
+            total += ggml_row_size(layer.v->type, layer.v->ne[0]) * (size_t) kv_size * (size_t) n_stream;
+        }
+    }
+    return total;
+}
+
+bool llama_kv_cache::resize_kv(uint32_t new_kv_size) {
+    const uint32_t old_kv_size = get_size();
+    if (new_kv_size == old_kv_size) {
+        return true;
+    }
+    if (new_kv_size == 0 || v_trans || other != nullptr || kv_file != nullptr || ctxs_bufs.no_alloc || layers.empty()) {
+        return false;
+    }
+    if (new_kv_size < get_kv_used_max_p1()) {
+        return false;
+    }
+
+    struct ggml_backend_buft_comparator {
+        bool operator()(const ggml_backend_buffer_type_t & lhs, const ggml_backend_buffer_type_t & rhs) const {
+            return strcmp(ggml_backend_buft_name(lhs), ggml_backend_buft_name(rhs)) < 0;
+        }
+    };
+    std::map<ggml_backend_buffer_type_t, ggml_context_ptr, ggml_backend_buft_comparator> ctx_map;
+
+    auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
+        auto it = ctx_map.find(buft);
+        if (it == ctx_map.end()) {
+            ggml_init_params params = {
+                /*.mem_size   =*/ size_t(2u * (1 + n_stream) * layers.size() * ggml_tensor_overhead()),
+                /*.mem_buffer =*/ NULL,
+                /*.no_alloc   =*/ true,
+            };
+            ggml_context * ctx = ggml_init(params);
+            if (!ctx) {
+                return nullptr;
+            }
+            ctx_map.emplace(buft, ctx);
+            return ctx;
+        }
+        return it->second.get();
+    };
+
+    struct new_layer_tensors {
+        ggml_tensor * k = nullptr;
+        ggml_tensor * v = nullptr;
+        std::vector<ggml_tensor *> k_stream;
+        std::vector<ggml_tensor *> v_stream;
+    };
+    std::vector<new_layer_tensors> next_layers(layers.size());
+
+    for (size_t idx = 0; idx < layers.size(); ++idx) {
+        const auto & old_l = layers[idx];
+        if (!old_l.k || !old_l.k->buffer) {
+            return false;
+        }
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(old_l.k->buffer);
+        ggml_context * ctx = ctx_for_buft(buft);
+        if (!ctx) {
+            return false;
+        }
+
+        auto & nl = next_layers[idx];
+        nl.k = ggml_new_tensor_3d(ctx, old_l.k->type, old_l.k->ne[0], new_kv_size, n_stream);
+        ggml_set_name(nl.k, ggml_get_name(old_l.k));
+        if (old_l.v) {
+            nl.v = ggml_new_tensor_3d(ctx, old_l.v->type, old_l.v->ne[0], new_kv_size, n_stream);
+            ggml_set_name(nl.v, ggml_get_name(old_l.v));
+        }
+
+        nl.k_stream.reserve(n_stream);
+        nl.v_stream.reserve(n_stream);
+        for (uint32_t s = 0; s < n_stream; ++s) {
+            nl.k_stream.push_back(ggml_view_2d(ctx, nl.k, nl.k->ne[0], new_kv_size, nl.k->nb[1], s * nl.k->nb[2]));
+            nl.v_stream.push_back(nl.v ? ggml_view_2d(ctx, nl.v, nl.v->ne[0], new_kv_size, nl.v->nb[1], s * nl.v->nb[2]) : nullptr);
+        }
+    }
+
+    llama_memory_bufs new_bufs(/*no_alloc =*/ false);
+    try {
+        for (auto & [buft, ctx] : ctx_map) {
+            new_bufs.emplace(std::move(ctx), buft, "kv cache");
+        }
+    } catch (const std::exception & e) {
+        LLAMA_LOG_WARN("%s: failed to allocate resized KV buffer (%u -> %u cells): %s\n",
+                __func__, old_kv_size, new_kv_size, e.what());
+        return false;
+    }
+
+    // copy live rows [0..used_max_p1) per stream directly device-to-device
+    {
+        ggml_init_params cp_params = {
+            /*.mem_size   =*/ size_t(4u * n_stream * layers.size() * ggml_tensor_overhead() + 4096u),
+            /*.mem_buffer =*/ NULL,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr ctx_cp(ggml_init(cp_params));
+        if (!ctx_cp) {
+            return false;
+        }
+        for (uint32_t s = 0; s < n_stream; ++s) {
+            const uint32_t n_copy = std::min<uint32_t>(v_cells[s].used_max_p1(), std::min(old_kv_size, new_kv_size));
+            if (n_copy == 0) {
+                continue;
+            }
+            for (size_t idx = 0; idx < layers.size(); ++idx) {
+                const auto & old_l = layers[idx];
+                const auto & nl    = next_layers[idx];
+                {
+                    ggml_tensor * src_k = ggml_view_2d(ctx_cp.get(), old_l.k, old_l.k->ne[0], n_copy, old_l.k->nb[1], s * old_l.k->nb[2]);
+                    ggml_tensor * dst_k = ggml_view_2d(ctx_cp.get(), nl.k,    nl.k->ne[0],    n_copy, nl.k->nb[1],    s * nl.k->nb[2]);
+                    ggml_backend_view_init(src_k);
+                    ggml_backend_view_init(dst_k);
+                    ggml_backend_tensor_copy(src_k, dst_k);
+                }
+                if (old_l.v && nl.v) {
+                    ggml_tensor * src_v = ggml_view_2d(ctx_cp.get(), old_l.v, old_l.v->ne[0], n_copy, old_l.v->nb[1], s * old_l.v->nb[2]);
+                    ggml_tensor * dst_v = ggml_view_2d(ctx_cp.get(), nl.v,    nl.v->ne[0],    n_copy, nl.v->nb[1],    s * nl.v->nb[2]);
+                    ggml_backend_view_init(src_v);
+                    ggml_backend_view_init(dst_v);
+                    ggml_backend_tensor_copy(src_v, dst_v);
+                }
+            }
+        }
+    }
+
+    for (size_t idx = 0; idx < layers.size(); ++idx) {
+        layers[idx].k        = next_layers[idx].k;
+        layers[idx].v        = next_layers[idx].v;
+        layers[idx].k_stream = std::move(next_layers[idx].k_stream);
+        layers[idx].v_stream = std::move(next_layers[idx].v_stream);
+    }
+
+    ctxs_bufs.bufs = std::move(new_bufs.bufs);
+
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        GGML_ASSERT(v_cells[s].resize_preserve(new_kv_size));
+        if (v_heads[s] >= new_kv_size) {
+            v_heads[s] = 0;
+        }
+    }
+
+    return true;
+}
+
 // the file is a CPU_Mapped buffer, which a KV cache uses for nothing else
 static ggml_backend_buffer_type_t kv_file_buft() {
     static ggml_backend_buffer_type_t buft = [] {
