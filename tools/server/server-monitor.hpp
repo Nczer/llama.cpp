@@ -840,7 +840,7 @@ main {
 .res-bar i { display: block; height: 100%; transition: width .35s ease; }
 .hw-section {
   display: flex; flex-direction: column; gap: 20px;
-  padding-top: 22px; border-top: 1px solid var(--line-soft);
+  padding-bottom: 20px; border-bottom: 1px solid var(--line-soft);
 }
 
 /* ---------- Basalt Underline Tab Bar ---------- */
@@ -913,7 +913,7 @@ main {
 }
 .scard-secs {
   display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr) minmax(0, 1.1fr);
-  gap: 24px; padding-top: 12px;
+  gap: 24px; padding-top: 12px; flex: 1;
 }
 .scard-sec { display: flex; flex-direction: column; gap: 7px; min-width: 0; }
 .scard-sec h4 {
@@ -1343,15 +1343,11 @@ main {
       <button type="button" class="tab-btn" data-tab="logs">Logs <span class="tab-cnt" id="tab-log-cnt">0</span></button>
     </div>
     <span class="grow"></span>
-    <span class="tab-cnt" id="tab-hw-cnt" title="GPU temperature"></span>
     <span class="small mono muted" id="mm-chip" title="KV-pruned vision embedding cache"></span>
   </nav>
 
-  <!-- Tab 1: Per-Slot Cards + KV & Prompt Cache + Hardware + Recent Requests -->
+  <!-- Tab 1: Hardware + Per-Slot Cards + KV & Prompt Cache + Recent Requests -->
   <section class="tab-panel is-active" id="panel-slots">
-    <div class="scards" id="slot-cards"></div>
-    <div class="kv-panel" id="kv-panel"></div>
-
     <!-- Permanent Hardware Diagnostics (NVML GPUs + RAM Breakdown + CPU Cores + Disk I/O) -->
     <div class="hw-section" id="panel-hardware">
       <div class="hw-gpus" id="hw-gpus"></div>
@@ -1377,6 +1373,9 @@ main {
         </div>
       </div>
     </div>
+
+    <div class="scards" id="slot-cards"></div>
+    <div class="kv-panel" id="kv-panel"></div>
 
     <div>
       <div class="sec-hd">
@@ -2061,12 +2060,6 @@ function renderHardware(d) {
   pushArr(hist.diskR, disk.read_mb_s >= 0 ? disk.read_mb_s : 0);
   pushArr(hist.diskW, disk.write_mb_s >= 0 ? disk.write_mb_s : 0);
 
-  const g0 = gpus[0];
-  const anyThrottle = gpus.some((g) => Array.isArray(g.throttle_reasons) && g.throttle_reasons.length > 0);
-  const hwCnt = $('tab-hw-cnt');
-  hwCnt.textContent = g0 && g0.temp_c >= 0 ? `GPU ${g0.temp_c}°C` : '';
-  hwCnt.className = 'tab-cnt' + (anyThrottle ? ' warn' : '');
-
   if (activeTab !== 'slots') return;
 
   const hasExpertMap = !!(d.expert_map && Array.isArray(d.expert_map.tier) && d.expert_map.tier.length > 0);
@@ -2408,7 +2401,7 @@ function applyStatus(d) {
 
   // mmproj chip on tab bar; vision cache stats fold into its parens
   let mmTxt = mm.configured
-    ? 'mmproj: ' + (mm.loaded ? (mm.on_gpu ? (mm.vram_swap ? 'GPU (swap)' : 'GPU') : 'CPU') : (mm.vram_swap ? 'unloaded (swap)' : 'unloaded (on-demand)'))
+    ? 'mmproj: ' + (mm.loaded ? (mm.on_gpu ? (mm.vram_swap ? 'GPU (swap)' : 'GPU') : 'CPU') : (mm.vram_swap ? 'swap' : 'on-demand'))
     : '';
   const vHits  = (vc.hits_layout || 0) + (vc.hits_embd || 0);
   const mmBits = [];
