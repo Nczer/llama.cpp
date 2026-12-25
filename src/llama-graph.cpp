@@ -2840,9 +2840,111 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         return experts;
     };
 
+    // Layer-major chunked MoE prefill: for large host-offloaded MoE prefill batches (n_tokens > 2 * chunk),
+    // split the token axis into chunk-sized slices so up/down expert weights stay resident in one scheduler
+    // split (uploaded ONCE for all n_tokens) while MoE hidden intermediates stay bounded to one chunk.
+    static const int64_t moe_prefill_chunk_env = []() -> int64_t {
+        const char * e = std::getenv("LLAMA_MOE_PREFILL_CHUNK");
+        if (e == nullptr || *e == '\0') {
+            return -1;
+        }
+        return std::max<int64_t>(0, std::atoll(e));
+    }();
+    const int64_t moe_prefill_chunk = moe_prefill_chunk_env >= 0
+        ? moe_prefill_chunk_env
+        : 4096;
+    const bool down_is_host = down_exps != nullptr && down_exps->buffer != nullptr && ggml_backend_buffer_is_host(down_exps->buffer);
+    auto emit_host_weight_pin = [&]() {
+        ggml_tensor * pin_args[3];
+        int n_pin = 0;
+        if (gate_up_exps != nullptr) {
+            pin_args[n_pin++] = gate_up_exps;
+        } else {
+            if (up_exps != nullptr)   { pin_args[n_pin++] = up_exps; }
+            if (gate_exps != nullptr) { pin_args[n_pin++] = gate_exps; }
+        }
+        pin_args[n_pin++] = down_exps;
+        ggml_tensor * pin = ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, 1, pin_args, n_pin,
+                nullptr, 1, const_cast<char *>("ggml_internal_noop"));
+        ggml_build_forward_expand(gf, pin);
+    };
+
+    if (moe_prefill_chunk > 0 && cache.slots == nullptr && down_is_host &&
+            n_tokens > moe_prefill_chunk &&
+            !weight_before_ffn && !post_exp_norm && !down_exps_b &&
+            cur->ne[1] == 1 && cur->ne[2] == n_tokens &&
+            selected_experts->ne[1] == n_tokens && weights->ne[2] == n_tokens) {
+        ggml_tensor * cur_base = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);
+        ggml_tensor * ids_base = ggml_is_contiguous(selected_experts) ? selected_experts : ggml_cont(ctx0, selected_experts);
+        ggml_tensor * w_base   = ggml_is_contiguous(weights) ? weights : ggml_cont(ctx0, weights);
+        ggml_build_forward_expand(gf, cur_base);
+        ggml_build_forward_expand(gf, ids_base);
+        ggml_build_forward_expand(gf, w_base);
+
+        if (moe_overlap) {
+            // Pin host expert weights at the start of this split so gallocr keeps them non-overlapping
+            // with the pre-MoE compute (GDP/MQA + shared FFN) inside moe_overlap(), allowing the
+            // scheduler to upload them asynchronously on a secondary copy stream in parallel.
+            emit_host_weight_pin();
+            moe_overlap();
+        }
+
+        const uint32_t n_expert_used_il = hparams.n_expert_used(il);
+        std::vector<ggml_tensor *> chunks;
+        chunks.reserve((size_t) ((n_tokens + moe_prefill_chunk - 1) / moe_prefill_chunk));
+
+        for (int64_t t0 = 0; t0 < n_tokens; t0 += moe_prefill_chunk) {
+            const int64_t nt = std::min(moe_prefill_chunk, n_tokens - t0);
+            ggml_tensor * cur_c = ggml_view_3d(ctx0, cur_base, cur_base->ne[0], cur_base->ne[1], nt,
+                    cur_base->nb[1], cur_base->nb[2], (size_t) t0 * cur_base->nb[2]);
+            ggml_tensor * ids_c = ggml_view_2d(ctx0, ids_base, ids_base->ne[0], nt,
+                    ids_base->nb[1], (size_t) t0 * ids_base->nb[1]);
+            ggml_tensor * w_c   = ggml_view_3d(ctx0, w_base, w_base->ne[0], w_base->ne[1], nt,
+                    w_base->nb[1], w_base->nb[2], (size_t) t0 * w_base->nb[2]);
+
+            ggml_tensor * exp_c = build_experts(cur_c, ids_c, nullptr, true);
+            exp_c = ggml_mul(ctx0, exp_c, w_c);
+            ggml_build_forward_expand(gf, exp_c);
+
+            ggml_tensor * cur_exps[LLAMA_MAX_EXPERTS] = { nullptr };
+            for (uint32_t i = 0; i < n_expert_used_il; ++i) {
+                cur_exps[i] = ggml_view_2d(ctx0, exp_c, n_embd, nt, exp_c->nb[2], i * exp_c->nb[1]);
+                ggml_build_forward_expand(gf, cur_exps[i]);
+            }
+            ggml_tensor * out_c = cur_exps[0];
+            for (uint32_t i = 1; i < n_expert_used_il; ++i) {
+                out_c = ggml_add(ctx0, out_c, cur_exps[i]);
+                ggml_build_forward_expand(gf, out_c);
+            }
+            if (n_expert_used_il == 1) {
+                out_c = ggml_cont(ctx0, out_c);
+                ggml_build_forward_expand(gf, out_c);
+            }
+            chunks.push_back(out_c);
+        }
+
+        while (chunks.size() > 1) {
+            std::vector<ggml_tensor *> next;
+            next.reserve((chunks.size() + 1) / 2);
+            for (size_t i = 0; i < chunks.size(); i += 2) {
+                next.push_back(i + 1 < chunks.size() ? ggml_concat(ctx0, chunks[i], chunks[i + 1], 1) : chunks[i]);
+            }
+            chunks = std::move(next);
+        }
+        ggml_tensor * moe_out = chunks[0];
+        cb(moe_out, "ffn_moe_out", il);
+        return moe_out;
+    }
+
     ggml_tensor * experts = nullptr;
     if (cache.slots == nullptr) {
         if (moe_overlap) {
+            if (down_is_host && n_tokens > 1024) {
+                ggml_build_forward_expand(gf, cur);
+                ggml_build_forward_expand(gf, selected_experts);
+                ggml_build_forward_expand(gf, weights);
+                emit_host_weight_pin();
+            }
             moe_overlap();
         }
         experts = build_experts(cur, selected_experts, nullptr, true);
@@ -3987,16 +4089,41 @@ llm_graph_input_causal_meta * llm_graph_context::build_inp_causal_meta(
 
 ggml_tensor * llm_graph_context::build_causal_sel_mask(
         ggml_tensor * top_k,
-        const llm_graph_input_causal_meta * meta) const {
-    GGML_ASSERT(meta != nullptr);
+        ggml_tensor * kv_pos,
+        ggml_tensor * kv_seq,
+        ggml_tensor * q_pos,
+        ggml_tensor * q_seq) const {
     ggml_tensor * tk = ggml_is_contiguous(top_k) ? top_k : ggml_cont(ctx0, top_k);
     const int64_t n_top = tk->ne[0];
     const int64_t n_q   = tk->ne[1];
-    GGML_ASSERT(meta->q_pos->ne[0] == n_q && meta->q_seq->ne[0] == n_q);
+    GGML_ASSERT(q_pos->ne[0] == n_q && q_seq->ne[0] == n_q);
 
-    ggml_tensor * args[] = { tk, meta->kv_pos, meta->kv_seq, meta->q_pos, meta->q_seq };
+    ggml_tensor * args[] = { tk, kv_pos, kv_seq, q_pos, q_seq };
     return ggml_custom_4d(ctx0, GGML_TYPE_F16, n_top, 1, 1, n_q, args, 5,
             nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_causal_sel_mask"));
+}
+
+ggml_tensor * llm_graph_context::build_causal_sel_mask(
+        ggml_tensor * top_k,
+        const llm_graph_input_causal_meta * meta) const {
+    GGML_ASSERT(meta != nullptr);
+    return build_causal_sel_mask(top_k, meta->kv_pos, meta->kv_seq, meta->q_pos, meta->q_seq);
+}
+
+ggml_tensor * llm_graph_context::build_causal_topk_mask(
+        ggml_tensor * top_k,
+        ggml_tensor * kv_pos,
+        ggml_tensor * kv_seq,
+        ggml_tensor * q_pos,
+        ggml_tensor * q_seq) const {
+    ggml_tensor * tk = ggml_is_contiguous(top_k) ? top_k : ggml_cont(ctx0, top_k);
+    const int64_t n_kv = kv_pos->ne[0];
+    const int64_t n_q  = tk->ne[1];
+    GGML_ASSERT(q_pos->ne[0] == n_q && q_seq->ne[0] == n_q);
+
+    ggml_tensor * args[] = { tk, kv_pos, kv_seq, q_pos, q_seq };
+    return ggml_custom_4d(ctx0, GGML_TYPE_F16, n_kv, n_q, 1, 1, args, 5,
+            nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_causal_topk_mask"));
 }
 
 ggml_tensor * llm_graph_context::build_top_k_mask(

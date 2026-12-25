@@ -2830,6 +2830,19 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 stream_ctx.concurrent_events.clear();
             }
 
+            static const bool op_profile_en = []() {
+                const char * e = getenv("GGML_CUDA_OP_PROFILE");
+                return e != nullptr && *e != '\0' && atoi(e) != 0;
+            }();
+            const bool do_op_prof = op_profile_en && !use_cuda_graph && cgraph->n_nodes >= 16;
+            struct op_prof_entry { double ms = 0.0; int count = 0; };
+            std::unordered_map<std::string, op_prof_entry> op_prof;
+            cudaEvent_t ev_prof_a = nullptr, ev_prof_b = nullptr;
+            if (do_op_prof) {
+                CUDA_CHECK(cudaEventCreate(&ev_prof_a));
+                CUDA_CHECK(cudaEventCreate(&ev_prof_b));
+            }
+
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
 #ifdef USE_CUDA_GRAPH
@@ -2883,6 +2896,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 ggml_cuda_internal_async_join(*cuda_ctx, node);
 
+                if (do_op_prof) {
+                    CUDA_CHECK(cudaEventRecord(ev_prof_a, cuda_ctx->stream()));
+                }
+
                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 // only the first node of a fused group can join
@@ -2891,6 +2908,15 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
 
                 if (nodes_to_skip != 0) {
+                    if (do_op_prof) {
+                        CUDA_CHECK(cudaEventRecord(ev_prof_b, cuda_ctx->stream()));
+                        CUDA_CHECK(cudaEventSynchronize(ev_prof_b));
+                        float ms = 0.0f;
+                        CUDA_CHECK(cudaEventElapsedTime(&ms, ev_prof_a, ev_prof_b));
+                        std::string key = std::string("FUSED:") + ggml_op_name(node->op) + "->" + ggml_op_name(cgraph->nodes[i + nodes_to_skip]->op);
+                        op_prof[key].ms += ms;
+                        op_prof[key].count++;
+                    }
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;
                     GGML_LOG_INFO("nodes_fused: %d, first: %s (%s), last: %s (%s)\n",
@@ -2923,9 +2949,41 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
                 GGML_ASSERT(ok);
 
+                if (do_op_prof) {
+                    CUDA_CHECK(cudaEventRecord(ev_prof_b, cuda_ctx->stream()));
+                    CUDA_CHECK(cudaEventSynchronize(ev_prof_b));
+                    float ms = 0.0f;
+                    CUDA_CHECK(cudaEventElapsedTime(&ms, ev_prof_a, ev_prof_b));
+                    std::string key = ggml_op_name(node->op);
+                    if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) {
+                        key += ":";
+                        key += ggml_type_name(node->src[0]->type);
+                    }
+                    op_prof[key].ms += ms;
+                    op_prof[key].count++;
+                }
+
                 if (!is_concurrent_event_active) {
                     try_launch_concurrent_event(node);
                }
+            }
+
+            if (do_op_prof) {
+                CUDA_CHECK(cudaEventDestroy(ev_prof_a));
+                CUDA_CHECK(cudaEventDestroy(ev_prof_b));
+                double sum_ms = 0.0;
+                for (const auto & kv : op_prof) sum_ms += kv.second.ms;
+                if (sum_ms >= 50.0) {
+                    std::vector<std::pair<std::string, op_prof_entry>> sorted(op_prof.begin(), op_prof.end());
+                    std::sort(sorted.begin(), sorted.end(), [](const auto & a, const auto & b) { return a.second.ms > b.second.ms; });
+                    std::string line = "[op-prof] split_gpu=" + std::to_string((int) sum_ms) + "ms";
+                    for (size_t k = 0; k < std::min<size_t>(6, sorted.size()); ++k) {
+                        char buf[96];
+                        snprintf(buf, sizeof(buf), " %s=%.1fms(%d)", sorted[k].first.c_str(), sorted[k].second.ms, sorted[k].second.count);
+                        line += buf;
+                    }
+                    GGML_LOG_INFO("%s\n", line.c_str());
+                }
             }
 
             ggml_cuda_internal_async_join(*cuda_ctx, nullptr);
@@ -4223,6 +4281,13 @@ static int64_t get_op_batch_size(const ggml_tensor * op) {
 
 static bool ggml_backend_cuda_device_offload_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
+
+    if (op->op == GGML_OP_CUSTOM) {
+        const char * id = ggml_internal_op_id(op);
+        if (id != nullptr && strcmp(id, "ggml_internal_noop") == 0) {
+            return true;
+        }
+    }
 
     return get_op_batch_size(op) >= dev_ctx->op_offload_min_batch_size;
 }

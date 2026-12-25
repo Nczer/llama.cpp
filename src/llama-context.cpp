@@ -3461,6 +3461,12 @@ uint32_t llama_context::graph_max_nodes() const {
         res += 8u * max_chunks * model.hparams.n_layer_all;
     }
 
+    // layer-major chunked prefill splits MoE/GDP/MQA into 4096-token chunks when n_ubatch > 8192
+    if (cparams.n_ubatch > 8192u) {
+        const uint32_t max_chunks = std::max<uint32_t>(1u, (cparams.n_ubatch + 4095u) / 4096u);
+        res += 64u * max_chunks * model.hparams.n_layer_all;
+    }
+
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
     for (const auto & [seq_id, sampler] : sampling.samplers) {
         res += llama_sampler_backend_n_nodes(sampler) * cparams.n_outputs_max_per_seq;
@@ -3687,9 +3693,26 @@ ggml_status llama_context::graph_compute(
 
     copy_experts.reset();
 
+    static const bool prefill_profile = []() {
+        const char * e = std::getenv("LLAMA_PREFILL_PROFILE");
+        return e != nullptr && *e != '\0' && std::atoi(e) != 0;
+    }();
+    const int64_t t_gf0 = prefill_profile ? ggml_time_us() : 0;
+
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
+    }
+
+    if (prefill_profile && copy_experts.prof_calls > 0) {
+        ggml_backend_sched_synchronize(sched.get());
+        const double tot_ms = (ggml_time_us() - t_gf0) / 1000.0;
+        const double cb_ms  = copy_experts.prof_cb_us / 1000.0;
+        const double ids_ms = copy_experts.prof_ids_us / 1000.0;
+        const double fl_ms  = copy_experts.prof_flush_us / 1000.0;
+        LLAMA_LOG_INFO("[prefill-prof] total=%.1fms copy_cb=%.1fms (ids_sync=%.1fms flush_stage=%.1fms) calls=%d d2d=%lld pinned=%lld staged=%lld\n",
+            tot_ms, cb_ms, ids_ms, fl_ms, copy_experts.prof_calls,
+            (long long) copy_experts.prof_d2d, (long long) copy_experts.prof_pinned, (long long) copy_experts.prof_staged);
     }
 
     // stop polling while the other backends wrap up
@@ -3754,24 +3777,74 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         return false;
     };
 
-    // the ids must be computed before the split starts, so only the first node of the split is considered
+    // Collect all MUL_MAT_ID nodes in this split that read dst (handles both single-node splits
+    // and paired chunked MoE splits where up_exps and down_exps share one split across chunks).
     if (ggml_graph_n_nodes(graph) == 0) {
         return copy_strided_fallback();
     }
-    const ggml_tensor * node = ggml_graph_node(graph, 0);
-    if (node->op != GGML_OP_MUL_MAT_ID || node->src[0] != dst) {
-        return copy_strided_fallback();
-    }
-
-    // with n_copies > 1, the scheduler shares one device copy across splits, so later passes would miss experts
     if (ggml_backend_sched_get_n_copies(lctx->sched.get()) > 1) {
         return copy_strided_fallback();
     }
 
-    const ggml_tensor * ids = node->src[2];
-    if (ggml_nelements(ids) == 0) {
-        return true;
+    std::vector<const ggml_tensor *> split_ids;
+    const ggml_tensor * common_parent = nullptr;
+    bool all_same_parent = true;
+    int64_t total_n_sel = 0;
+
+    auto produced_in_split = [&](const ggml_tensor * t) -> bool {
+        const ggml_tensor * base = t->view_src ? t->view_src : t;
+        for (int ni = 0; ni < ggml_graph_n_nodes(graph); ++ni) {
+            const ggml_tensor * n = ggml_graph_node(graph, ni);
+            const bool is_view = n->op == GGML_OP_VIEW || n->op == GGML_OP_RESHAPE ||
+                n->op == GGML_OP_PERMUTE || n->op == GGML_OP_TRANSPOSE || n->op == GGML_OP_NONE;
+            if (!is_view && (n == base || n->view_src == base)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    for (int ni = 0; ni < ggml_graph_n_nodes(graph); ++ni) {
+        const ggml_tensor * node = ggml_graph_node(graph, ni);
+        if (node->op != GGML_OP_MUL_MAT_ID || node->src[0] != dst) {
+            continue;
+        }
+        const ggml_tensor * id_t = node->src[2];
+        if (id_t == nullptr || ggml_nelements(id_t) == 0) {
+            continue;
+        }
+        if (produced_in_split(id_t)) {
+            return copy_strided_fallback();
+        }
+        split_ids.push_back(id_t);
+        total_n_sel += id_t->ne[0] * id_t->ne[1];
+        const ggml_tensor * parent = (id_t->view_src != nullptr &&
+                id_t->view_src->type == GGML_TYPE_I32 &&
+                id_t->view_src->ne[0] == id_t->ne[0] &&
+                id_t->view_src->buffer != nullptr &&
+                id_t->view_src->data != nullptr &&
+                ggml_is_contiguous(id_t->view_src) &&
+                !produced_in_split(id_t->view_src))
+            ? id_t->view_src
+            : id_t;
+        if (common_parent == nullptr) {
+            common_parent = parent;
+        } else if (common_parent != parent) {
+            all_same_parent = false;
+        }
     }
+
+    if (split_ids.empty()) {
+        return copy_strided_fallback();
+    }
+    const ggml_tensor * ids = (split_ids.size() > 1 && all_same_parent && common_parent != nullptr) ? common_parent : split_ids[0];
+    const bool single_ids_source = (split_ids.size() == 1) || (all_same_parent && common_parent != nullptr);
+
+    static const bool prefill_profile = []() {
+        const char * e = std::getenv("LLAMA_PREFILL_PROFILE");
+        return e != nullptr && *e != '\0' && std::atoi(e) != 0;
+    }();
+    const int64_t t_cb0 = prefill_profile ? ggml_time_us() : 0;
 
     const int64_t n_expert        = src->ne[2];
     const size_t  src_expert_size = src->nb[2];
@@ -3779,8 +3852,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     const size_t  tight_size      = (size_t) dst->ne[1] * dst->nb[1];
     const size_t  dst_nbytes      = ggml_nbytes(dst);
     const bool    strided_experts = (src_expert_size != tight_size) || (dst_expert_size != tight_size);
+    const int64_t pin_lim         = lctx->moe_cache ? lctx->moe_cache->pinned_expert_limit(src) : 0;
 
-    auto upload_range = [&](int64_t from, int64_t count, size_t pad) {
+    auto upload_subrange = [&](int64_t from, int64_t count, size_t pad) {
         if (count <= 0) {
             return;
         }
@@ -3789,6 +3863,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             const size_t size   = std::min((size_t) count * dst_expert_size + pad, dst_nbytes - offset);
             if (size > 0 && !(lctx->moe_cache && lctx->moe_cache->upload_experts(backend, src, dst, offset, size))) {
                 ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
+                st.prof_pinned += count;
+            } else {
+                st.prof_staged += count;
             }
         } else {
             // Strided Ashlar blob src -> tight dst: route unpinned mmap pages through moe_cache staging/reader
@@ -3801,6 +3878,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                         (size_t) from * dst_expert_size, dst_expert_size,
                         tight_size, (size_t) n2d))) {
                     emit_2d(from, n2d, src_expert_size, dst_expert_size, tight_size);
+                    st.prof_pinned += n2d;
+                } else {
+                    st.prof_staged += n2d;
                 }
             }
             if (pad > 0) {
@@ -3814,14 +3894,32 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                         dst_off, dst_expert_size,
                         sz, 1))) {
                     ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + src_off, dst_off, sz);
+                    st.prof_pinned += 1;
+                } else {
+                    st.prof_staged += 1;
                 }
             }
         }
     };
 
-    if (ids != st.ids || (int64_t) st.used.size() != n_expert) {
-        // When total expert selections >= sync_ratio * n_expert (default 4 -> >98.2% expected coverage,
-        // >99.97% at ub=512, k=8, E=512), skip the per-layer D2H ids readback + full GPU sync stall.
+    // Split ranges that cross the prefix-pinned boundary [0..pin_lim) so pinned experts take direct
+    // 1-call DMA (cudaMemcpy2DAsync) instead of being forced through the unpinned CPU stager.
+    auto upload_range = [&](int64_t from, int64_t count, size_t pad) {
+        if (count <= 0) {
+            return;
+        }
+        if (pin_lim > 0 && from < pin_lim && from + count > pin_lim) {
+            const int64_t n_pin = pin_lim - from;
+            upload_subrange(from, n_pin, 0);
+            upload_subrange(pin_lim, count - n_pin, pad);
+        } else {
+            upload_subrange(from, count, pad);
+        }
+    };
+
+    if (!single_ids_source || ids != st.ids || (int64_t) st.used.size() != n_expert) {
+        // When total expert selections >= sync_ratio * n_expert (default 0 = always filter by active ids
+        // so unused cold experts are skipped), skip the per-layer D2H ids readback + GPU sync stall.
         static const int64_t sync_ratio = []() -> int64_t {
             const char * e = std::getenv("LLAMA_MOE_COPY_SYNC_RATIO");
             if (e == nullptr || *e == '\0') {
@@ -3829,25 +3927,36 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             }
             return std::max<int64_t>(0, std::atoll(e));
         }();
-        const int64_t n_sel = ids->ne[0] * ids->ne[1];
-        if (sync_ratio > 0 && n_sel >= sync_ratio * n_expert) {
+        if (sync_ratio > 0 && total_n_sel >= sync_ratio * n_expert) {
             st.used.assign(n_expert, true);
         } else {
-            st.ids_data.resize(ggml_nbytes(ids)/sizeof(int32_t));
-            ggml_backend_tensor_get_async(backend, ids, st.ids_data.data(), 0, ggml_nbytes(ids));
-            ggml_backend_synchronize(backend);
-
+            const int64_t t_id0 = prefill_profile ? ggml_time_us() : 0;
             st.used.assign(n_expert, false);
-            for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
-                for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
-                    const int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
-                    GGML_ASSERT(id >= 0 && id < n_expert);
-                    st.used[id] = true;
+            auto read_ids = [&](const ggml_tensor * id_t) {
+                st.ids_data.resize(ggml_nbytes(id_t)/sizeof(int32_t));
+                ggml_backend_tensor_get_async(backend, id_t, st.ids_data.data(), 0, ggml_nbytes(id_t));
+                ggml_backend_synchronize(backend);
+                for (int64_t i1 = 0; i1 < id_t->ne[1]; i1++) {
+                    for (int64_t i0 = 0; i0 < id_t->ne[0]; i0++) {
+                        const int32_t id = st.ids_data[i1*id_t->nb[1]/sizeof(int32_t) + i0*id_t->nb[0]/sizeof(int32_t)];
+                        GGML_ASSERT(id >= 0 && id < n_expert);
+                        st.used[id] = true;
+                    }
                 }
+            };
+            if (single_ids_source) {
+                read_ids(ids);
+            } else {
+                for (const ggml_tensor * id_t : split_ids) {
+                    read_ids(id_t);
+                }
+            }
+            if (prefill_profile) {
+                st.prof_ids_us += ggml_time_us() - t_id0;
             }
         }
 
-        st.ids = ids;
+        st.ids = single_ids_source ? ids : nullptr;
     }
 
     // group consecutive experts and copy them together
@@ -3869,6 +3978,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                 e++;
                 continue;
             }
+            st.prof_d2d += n;
             if (next < e) {
                 upload_range(next, e - next, 0);
             }
@@ -3898,7 +4008,16 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     }
 
     if (lctx->moe_cache) {
+        const int64_t t_fl0 = prefill_profile ? ggml_time_us() : 0;
         lctx->moe_cache->flush_uploads(backend);
+        if (prefill_profile) {
+            st.prof_flush_us += ggml_time_us() - t_fl0;
+        }
+    }
+
+    if (prefill_profile) {
+        st.prof_calls++;
+        st.prof_cb_us += ggml_time_us() - t_cb0;
     }
 
     return true;

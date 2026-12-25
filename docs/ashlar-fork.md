@@ -74,7 +74,18 @@ LLAMA_MOE_CACHE_TRACE=model.mct1 ./build/bin/llama-server -m /path/to/model.gguf
 
 ## 3. CUDA Kernel, Model & Graph Optimizations
 
-- **NemoChonk / Mistral 5 Nano:** lossless chunked indexer, MoE CPU/GPU compute overlap, MTP early crop, MTP KV-only fast path, sparse FlashAttention `kv_rows`, and compact causal metadata for lower compute VRAM at 256K–512K context.
+- **NemoChonk / Mistral 5 Nano:**
+  - Lossless chunked indexer, MoE CPU/GPU compute overlap, MTP early crop, MTP KV-only fast path, sparse FlashAttention `kv_rows` (decode `n_q ≤ 32`), and compact causal metadata for lower compute VRAM at 256K–512K context.
+  - **Wide-sparse chunked MQA prefill (`ggml_internal_causal_topk_mask`):** for `n_q > 32` (`n_kv ≤ 262,144`), builds bounded `≤ 256 MiB` F16 causal+top-k chunk masks so FlashAttention dispatches the `ncols1=8, ncols2=8` wide-sparse MMA kernel (~4.2× faster MQA prefill than single-query `kv_rows`).
+  - **Fused 3-stream Hyper-Connections (`ggml_internal_hc_read` / in-place `ggml_internal_hc_write`):** replaces 3-stream `MUL_MAT:f32` + `ADD` + buffer copies with single-pass CUDA/ROCm kernels (CPU fallback included), saving ~1.15 GiB peak compute VRAM and ~400 ms on 27.5K prompts.
+  - **Fused `softcap_relu_sqr` CUDA kernel** (`ggml/src/ggml-cuda/softcap.{cu,cuh}`, `fusion.cu`): fuses 5-op `scale → tanh → scale → relu → sqr` into one vectorized `float4` pass (hitting ~90% HBM bandwidth).
+  - **Chunked GDP (`> 4096`) and dense/shared FFN (`> 8192`)** for bounded compute VRAM during 16K–32K layer-major prefill.
+- **General MoE & Hybrid-SSM Prefill Optimizations:**
+  - **Layer-major chunked MoE prefill (`build_moe_ffn` + paired host-weight splits in `ggml_backend_sched`):** keeps `up_exps` / `gate_exps` / `down_exps` resident in a single scheduler split across `LLAMA_MOE_PREFILL_CHUNK`-sized token slices (default `4096`), sweeping host experts once per `ub` (16K–32K tokens) instead of per 4K–8K ubatch.
+  - **Async copy-stream PCIe overlap (`ggml_backend_sched` + `ggml_internal_noop` weight pin):** when a model uses `moe_overlap` on host-offloaded MoE prefill (`n_tokens > 1024`), uploads layer `L`'s expert weights on a dedicated secondary CUDA copy stream in parallel with layer `L`'s GDP/MQA + shared FFN compute, hiding ~90% of PCIe/stager latency (~1.75 s on 27.5K prompts) with zero extra ping-pong VRAM.
+  - **Async host-weight copy bypass + prefix-pinned range split + 4×16 MiB / 8-worker `moe_cache_stager`:** skips redundant stream syncs before host-weight copy callbacks, splits ranges crossing `pinned_expert_limit()` so pinned prefixes take direct 1-call `cudaMemcpy2DAsync`, and packs ~9 experts per staging slot so all 8 CPU copy workers stay active.
+  - **GDN chunkwise Tensor Core MMA for arbitrary `H % H_k == 0`** (`ggml/src/ggml-cuda/gated-delta-net-mma.cu`): relaxes the hardcoded `H_k == 16 && H ∈ {16,32,48,64}` gate, unlocking 2.25× faster chunkwise MMA for NemoChonk (`H = H_k = 24`) and any other non-16-multiple GDN model (MoE or dense, CUDA & ROCm).
+  - **Sparse FA `to_fp16_rows` cap** (`ggml/src/ggml-cuda/fattn-common.cuh`): switches from scattered `to_fp16_rows` to linear `to_fp16` when `n_rows >= K->ne[1]*K->ne[3]/2`, avoiding hundreds of millions of redundant Q8_0 row conversions during sparse prefill.
 - **Muse Glimmer & DFlash2:**
   - Fused dynamic grouped convolution into a single CUDA kernel in DFlash2 draft models.
   - 4-way `Q+K+V+Gate` MMVQ grouping in `muse-glimmer.cpp`.
@@ -88,7 +99,8 @@ LLAMA_MOE_CACHE_TRACE=model.mct1 ./build/bin/llama-server -m /path/to/model.gguf
 
 ## 4. Server Features, Concurrency & Monitoring Endpoints
 
-- **Mixed prefill + decode batch fairness (`LLAMA_SERVER_MIXED_UBATCH`, default on):** when at least one slot is actively decoding (`np > 1`), prompt tokens added to a mixed batch are capped to `min(n_batch, n_ubatch)` instead of filling the entire `n_batch`, preventing multi-second decode stalls while another slot prefills a long prompt.
+- **Auto-clamped `ngram-mod` draft length on MoE-cached models (`LLAMA_SERVER_MOE_NGRAM_CAP`, default on):** when `moe_cache` is active, automatically clamps `ngram-mod` to `n_max ≤ 7, n_min ≤ 4` so verification stays inside the `max_in_graph = 8` CUDA graph window instead of spilling past `max_batch = 32` and triggering full PCIe sweeps (eliminates 250–700 ms decode stutters and nearly doubles repetitive-code decode throughput).
+- **Mixed prefill + decode batch fairness (`LLAMA_SERVER_MIXED_UBATCH`, default on):** when at least one slot is actively decoding (`np > 1`), caps prompt tokens added to a mixed batch to `min(n_batch, n_ubatch)` when `moe_cache` is active (avoiding slicing MoE prefill below `n_ubatch` and multiplying PCIe sweeps) and `512` on dense models (or an exact token cap if set `> 1`).
 - **Probabilistic speculative draft sampling (`--spec-draft-sampling probabilistic`):** aligns draft token sampling with stochastic target sampling (e.g. `temp=1.0`), significantly increasing speculative acceptance and decode throughput for both MTP (NemoChonk) and DFlash2 (Muse Glimmer).
 - **External MTP `output.weight` deduplication & lightweight screening head (`--spec-draft-share-output`, default on):** for external `-md` MTP drafters (`nemochonk`, `qwen35`, `qwen35moe`, `qwen4exp`, `glm5_next`), automatically keeps duplicate `output.weight` off GPU and shares the target model's `output.weight` (and `tok_embd`) via `ctx_parent`, saving ~816 MiB VRAM with zero acceptance loss. If the drafter GGUF contains a strictly smaller quantized `output.weight` (`< 75%` of target bytes, e.g. `Q2_K`), it is automatically kept on GPU and used as a fast lightweight draft screening head.
 - **Opt-in external MTP routed-expert MoE offload (`--spec-draft-moe-cache-mib N`, default `0`):** optionally offloads an external MoE MTP drafter's routed experts (`ffn_*_exps.weight`) to pinned RAM with an `N`-MiB GPU MoE cache (`-1` = auto `256 MiB` when target uses MoE cache; `0` = keep draft experts on GPU, recommended on `>= 24 GiB` GPUs).
@@ -107,7 +119,12 @@ LLAMA_MOE_CACHE_TRACE=model.mct1 ./build/bin/llama-server -m /path/to/model.gguf
 | Variable | Default | Effect |
 |---|---|---|
 | `LLAMA_MOE_CACHE_PREFIX_PIN` | auto (`1` if `permuted=1`, else `0`) | Override per-layer prefix pinning on Ashlar 1-DMA blob groups (`1` force on, `0` force off). |
-| `LLAMA_SERVER_MIXED_UBATCH` | `1` (on) | `0`: disable capping prompt tokens to `n_ubatch` during mixed prefill+decode batches. |
+| `LLAMA_SERVER_MOE_NGRAM_CAP` | `1` (on) | `0`: disable auto-clamping `ngram-mod` to `n_max ≤ 7` when `moe_cache` is active. |
+| `LLAMA_SERVER_MIXED_UBATCH` | `1` (auto) | `0`: disable mixed-batch prompt cap; `1`: `min(n_batch, n_ubatch)` for MoE-cached models, `512` for dense models; `> 1`: exact prompt token cap. |
+| `LLAMA_MOE_PREFILL_CHUNK` | `4096` | Token slice size for layer-major chunked MoE prefill (`0` disables chunking). |
+| `LLAMA_MOE_COPY_SYNC_RATIO` | `0` (off) | Opt-in ratio to skip per-layer `ids` D2H readback when `total_sel >= ratio * n_expert` (keep `0` for partial-pin models to avoid uploading cold unpinned experts). |
+| `LLAMA_PREFILL_PROFILE` | `0` (off) | `1`: log per-batch `[prefill-prof]` breakdown (`total`, `copy_cb`, `ids_sync`, `flush_stage`, `d2d`/`pinned`/`staged` counts). |
+| `GGML_CUDA_OP_PROFILE` | `0` (off) | `1`: log top-6 CUDA ops per split (≥ 50 ms GPU time) via `cudaEventElapsedTime`. |
 | `LLAMA_MOE_CACHE_TRACE` | unset | (Upstream) `<file>`: write `MCT1` routing trace usable with `scripts/moe-cache-tune.py`, `scripts/ashlar_pack.py --profile`, and `scripts/ashlar_permute.py --profile`. |
 
 ---
@@ -117,3 +134,41 @@ LLAMA_MOE_CACHE_TRACE=model.mct1 ./build/bin/llama-server -m /path/to/model.gguf
 - `scripts/ashlar_pack.py` — packs GGUF models into 3-tier / 1-DMA `.ashlar/` bundles (supports dense models and 2-matrix / 3-matrix MoEs; requires `--profile <MCWP1|MCT1>` for MoE unless `--allow-unpermuted`).
 - `scripts/ashlar_permute.py` — permutes routed experts and router weights in an existing exclusive-blobs `.ashlar/` bundle from `MCWP1` or `MCT1` routing profiles without needing original GGUF shards.
 - `scripts/ashlar_bench.py` — benchmarking & KLD harness for Ashlar/MoE cache configurations.
+
+---
+
+## 7. Upstream Rebase & Maintenance Guide
+
+Reference for future upstream rebases (e.g. `v3 → v4`) so high-value changes are preserved quickly and upstream-superseded patches can be dropped cleanly.
+
+### Priority Tiers & Measured Impact (RTX 4090 24 GiB + 61 GiB RAM, NemoChonk-95B-A7B Q4_K_XL)
+
+| Tier | Feature | Key Files | Measured Impact | Rebase Action |
+|---|---|---|---|---|
+| **P0 — Must Keep** | Ashlar 1-DMA blobs + hot-expert permutation + partial-pin prefix pinning + AVX-512 MXFP4 pool | `src/llama-moe-cache.{h,cpp}`, `scripts/ashlar_{pack,permute}.py` | Enables full in-graph CUDA graphs at half-RAM pin (`30 GiB`) and 1-DMA fills; `+40–80%` decode tg vs unpinned/naive offload | Keep; `scripts/` are standalone (zero conflicts) |
+| **P0 — Must Keep** | Coarse tiered KV ↔ MoE VRAM sharing (`--kv-tier-init`) + dynamic VRAM resize (`/vram`) | `src/llama-kv-cache.{h,cpp}`, `src/llama-memory-hybrid-idx.{h,cpp}`, `src/llama-moe-cache.{h,cpp}`, `tools/server/` | Saves `~2.9 GiB` VRAM at startup (`512K` ctx / `np=2` / `kvu`) for MoE cache | Keep unless upstream adds dynamic KV tiering |
+| **P0 — Must Keep** | `mmproj` `swap` / `on-demand` offload + `server_vision_cache` | `tools/server/server-context.cpp`, `src/llama-context.cpp`, `src/llama-model.cpp` | Saves `1–2 GiB` permanent VRAM on both MoE & dense models | Keep unless upstream adds `mmproj` VRAM swap |
+| **P0 — Must Keep** | Layer-major chunked MoE prefill + paired host-weight splits + async copy-stream PCIe overlap | `ggml/src/ggml-backend.cpp`, `src/llama-graph.cpp`, `src/llama-context.cpp`, `src/llama-moe-cache.cpp` | **2.11× faster 27.5K prefill** (`2,158 → 4,558 t/s`, `-60%` staged uploads, ~90% PCIe hidden) | Keep; isolated ~150-line block in `ggml-backend.cpp` |
+| **P0 — Must Keep** | `ngram-mod` MoE auto-clamp (`n_max ≤ 7`) + smart `LLAMA_SERVER_MIXED_UBATCH` | `tools/server/server-context.cpp` | Repetitive-code decode `+96%` (`66.8 → 131.2 t/s`), `p99 635 → 79 ms`, `0` stalls ≥ 250 ms | Keep (small ~30-line hook) |
+| **P0 — Must Keep** | External MTP `output.weight` sharing & quantized screening head + probabilistic draft sampling | `common/speculative.{h,cpp}`, `src/llama-context.cpp`, `tools/server/` | Saves `~816 MiB` VRAM; much higher stochastic draft acceptance | Drop individual pieces only if upstream merges equivalent |
+| **P1 — Drop if Upstreamed** | GDN chunkwise Tensor Core MMA for arbitrary `H % H_k == 0` | `ggml/src/ggml-cuda/gated-delta-net-mma.cu` (1 line) | **2.25× faster `GATED_DELTA_NET`** (`1,440 → 640 ms` on 27.5K) | Drop immediately if upstream relaxes `H_k != 16` |
+| **P1 — Drop if Upstreamed** | Sparse FA `to_fp16_rows` row-count cap | `ggml/src/ggml-cuda/fattn-common.cuh` (2 lines) | Avoids redundant Q8_0 row conversions on long sparse prefill | Drop immediately if upstream adds threshold |
+| **P1 — Drop if Upstreamed** | Prefix-pinned range split + 4×16 MiB / 8-worker `moe_cache_stager` + async host-weight copy bypass | `src/llama-context.cpp`, `src/llama-moe-cache.cpp`, `ggml/src/ggml-backend.cpp` | Eliminates pinned experts falling into CPU stager; `+20–30%` unpinned upload throughput | Drop if upstream upgrades `moe_cache_stager` |
+| **P1 — Drop if Upstreamed** | Fused `softcap_relu_sqr` CUDA kernel | `ggml/src/ggml-cuda/softcap.{cu,cuh}`, `fusion.cu` | Runs MoE activation at ~90% HBM peak (`10.4 ms/layer` on 27.5K) | Drop if upstream fuses `softcap + relu + sqr` |
+| **P2 — Arch-Specific** | NemoChonk wide-sparse chunked MQA (`causal_topk_mask`), fused 3-stream HC (`hc_read`/`hc_write`), chunked GDP/dense FFN, MTP early crop | `src/models/nemochonk.cpp`, `ggml/src/ggml-cuda/internal-ops.cu`, `ggml/src/ggml-cpu/ops.cpp` | MQA **4.2× faster** (`186 → 44 ms/layer`), HC `-400 ms` & `-1.15 GiB` VRAM | Keep while using NemoChonk / Mistral-5; check if upstream updates `nemochonk.cpp` |
+| **P2 — Arch-Specific** | Muse Glimmer & DFlash2 fused conv + 4-way QKVG + SWA KV quant (`--cache-type-*-swa`) | `src/models/muse-glimmer.cpp`, `src/models/dflash.cpp`, `src/llama-kv-cache-iswa.cpp` | Higher Muse decode tg & flexible SWA/full KV types | Keep while using Muse Glimmer / DFlash2 |
+| **P3 — Nice-to-Have / UI** | `/monitor`, `/v1/status`, `/api/state/stream`, `prompt_cache_key` affinity, `LLAMA_PREFILL_PROFILE` / `GGML_CUDA_OP_PROFILE` | `tools/server/`, `src/llama-context.cpp`, `ggml-cuda.cu` | Observability & multi-session slot stability (zero runtime cost when off) | Keep as needed |
+
+### Porting Checklist for a New Model Architecture
+
+1. **Standard MoE (Qwen, DeepSeek, Mixtral, GLM, Llama 4, etc.):**
+   - **Automatic (0 code changes):** Ashlar 1-DMA packing + hot-expert permutation (`ashlar_pack.py --profile`), partial-pin prefix pinning, `ngram-mod` auto-clamp, mixed-batch fairness, layer-major chunked MoE prefill (`build_moe_ffn`), paired host-weight splits, prefix-pinned range split, and `moe_cache_stager`.
+   - **To verify:** Check tensor names in `scripts/ashlar_pack.py` / `ashlar_permute.py` if the new arch uses non-standard router or expert tensor names. If its MoE activation is not `silu`/`gelu`/`relu_sqr`, check `build_moe_ffn` chunking guards (`!weight_before_ffn && !post_exp_norm && !down_exps_b`).
+2. **New Hybrid / Recurrent (GDN / Mamba) or Sparse-Attention MoE:**
+   - **To get `ub=16384–32768` without VRAM blowup:** Chunk the attention/SSM time axis (like `build_gdp` / `build_mqa` in `nemochonk.cpp`) and dense FFN layers (`> 8192`) so non-MoE intermediates stay `< 1 GiB`.
+   - **To get async copy-stream PCIe overlap:** If the architecture has a pre-attention MoE shortcut (or router independent of attention), pass the attention + shared FFN body into `build_moe_ffn`'s `moe_overlap` callback for `n_tokens > 1024`; the scheduler (`ggml_backend_sched`) handles the `ggml_internal_noop` pin and secondary copy stream automatically.
+   - **To get `--kv-tier-init`:** Standard KV-cache architectures work automatically via `llama_kv_cache`; custom indexer/hybrid memories need `resize()` wired in their memory class (see `llama-memory-hybrid-idx.cpp`).
+3. **New External MTP / Draft Model:**
+   - Add the architecture enum to the `output.weight` sharing check in `src/llama-model.cpp` / `tools/server/server-context.cpp` (only if the drafter shares the target LM head) and verify MTP KV-only / early-crop if it is a single-layer drafter.
+4. **New Dense Model:**
+   - **Automatic:** `mmproj` `swap`/`on-demand`, `LLAMA_SERVER_MIXED_UBATCH=512` fairness, probabilistic draft sampling, SWA KV quantization, and GDN Tensor Core MMA (`H % H_k == 0`). No Ashlar packing needed.

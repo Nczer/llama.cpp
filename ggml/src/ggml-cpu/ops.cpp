@@ -12508,13 +12508,105 @@ static void ggml_compute_forward_causal_sel_mask(
     }
 }
 
+static void ggml_compute_forward_causal_topk_mask(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * top_k  = dst->src[0];
+    const ggml_tensor * kv_pos = dst->src[1];
+    const ggml_tensor * kv_seq = dst->src[2];
+    const ggml_tensor * q_pos  = dst->src[3];
+    const ggml_tensor * q_seq  = dst->src[4];
+
+    const int64_t n_kv  = dst->ne[0];
+    const int64_t n_tok = dst->ne[1];
+    const int64_t n_top = top_k->ne[0];
+
+    const int32_t  * top_k_d  = (const int32_t  *) top_k->data;
+    const int32_t  * kv_pos_d = (const int32_t  *) kv_pos->data;
+    const uint64_t * kv_seq_d = (const uint64_t *) kv_seq->data;
+    const int32_t  * q_pos_d  = (const int32_t  *) q_pos->data;
+    const uint64_t * q_seq_d  = (const uint64_t *) q_seq->data;
+    ggml_fp16_t    * dst_d    = (      ggml_fp16_t *) dst->data;
+
+    const ggml_fp16_t zero_f16 = GGML_CPU_FP32_TO_FP16(0.0f);
+    const ggml_fp16_t ninf_f16 = GGML_CPU_FP32_TO_FP16(-INFINITY);
+
+    const int64_t t0 = n_tok * params->ith / params->nth;
+    const int64_t t1 = n_tok * (params->ith + 1) / params->nth;
+    for (int64_t t = t0; t < t1; ++t) {
+        ggml_fp16_t * row = dst_d + t * n_kv;
+        for (int64_t c = 0; c < n_kv; ++c) {
+            row[c] = ninf_f16;
+        }
+        const int32_t * tk = top_k_d + t * n_top;
+        for (int64_t j = 0; j < n_top; ++j) {
+            const int32_t cell = tk[j];
+            if (cell >= 0 && cell < n_kv &&
+                kv_pos_d[cell] <= q_pos_d[t] &&
+                (kv_seq_d[cell] & q_seq_d[t]) != 0ULL) {
+                row[cell] = zero_f16;
+            }
+        }
+    }
+}
+
+static void ggml_compute_forward_hc_read(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const float * w = (const float *) dst->src[0]->data;
+    const float * s = (const float *) dst->src[1]->data;
+    float * d = (float *) dst->data;
+    const int64_t n = ggml_nelements(dst);
+    const int64_t i0 = n * params->ith / params->nth;
+    const int64_t i1 = n * (params->ith + 1) / params->nth;
+    const float w0 = w[0], w1 = w[1], w2 = w[2];
+    for (int64_t i = i0; i < i1; ++i) {
+        const float * si = s + 3 * i;
+        d[i] = w0 * si[0] + w1 * si[1] + w2 * si[2];
+    }
+}
+
+static void ggml_compute_forward_hc_write(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    float * s = (float *) dst->data;
+    const float * m = (const float *) dst->src[1]->data;
+    const float * w = (const float *) dst->src[2]->data;
+    const float * u = (const float *) dst->src[3]->data;
+    const int64_t n = dst->src[0]->ne[1];
+    const int64_t i0 = n * params->ith / params->nth;
+    const int64_t i1 = n * (params->ith + 1) / params->nth;
+    const float m00 = m[0], m01 = m[1], m02 = m[2];
+    const float m10 = m[3], m11 = m[4], m12 = m[5];
+    const float m20 = m[6], m21 = m[7], m22 = m[8];
+    const float w0 = w[0], w1 = w[1], w2 = w[2];
+    for (int64_t i = i0; i < i1; ++i) {
+        float * si = s + 3 * i;
+        const float s0 = si[0], s1 = si[1], s2 = si[2], ui = u[i];
+        si[0] = m00 * s0 + m01 * s1 + m02 * s2 + w0 * ui;
+        si[1] = m10 * s0 + m11 * s1 + m12 * s2 + w1 * ui;
+        si[2] = m20 * s0 + m21 * s1 + m22 * s2 + w2 * ui;
+    }
+}
+
+static void ggml_compute_forward_noop(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    GGML_UNUSED(params);
+    GGML_UNUSED(dst);
+}
+
 static const struct {
     const char         * id;
     ggml_internal_op_fun fun;
 } ggml_internal_ops[] = {
-    { "ggml_internal_saxpy",           ggml_compute_forward_internal_saxpy },
-    { "ggml_internal_top_k_rows",      ggml_compute_forward_top_k_rows     },
-    { "ggml_internal_causal_sel_mask", ggml_compute_forward_causal_sel_mask },
+    { "ggml_internal_saxpy",            ggml_compute_forward_internal_saxpy  },
+    { "ggml_internal_top_k_rows",       ggml_compute_forward_top_k_rows      },
+    { "ggml_internal_causal_sel_mask",  ggml_compute_forward_causal_sel_mask },
+    { "ggml_internal_causal_topk_mask", ggml_compute_forward_causal_topk_mask },
+    { "ggml_internal_hc_read",          ggml_compute_forward_hc_read         },
+    { "ggml_internal_hc_write",         ggml_compute_forward_hc_write        },
+    { "ggml_internal_noop",             ggml_compute_forward_noop            },
 };
 
 static ggml_internal_op_fun ggml_internal_op_find(const char * id) {

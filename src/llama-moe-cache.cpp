@@ -924,9 +924,13 @@ struct moe_cache_stager {
         size_t          count;
     };
 
-    static constexpr size_t  slot_size = 8ull*1024*1024;
-    static constexpr int32_t n_slots   = 4; // 32 MiB per device
-    static constexpr int32_t n_workers = 4;
+    static constexpr size_t  slot_size = 16ull*1024*1024;
+    static constexpr int32_t n_slots   = 4; // 64 MiB per device; 16 MiB packs ~9 experts so all 8 workers stay active
+    static int32_t max_workers() {
+        const unsigned hw = std::thread::hardware_concurrency();
+        return std::clamp<int32_t>(hw > 0 ? (int32_t) (hw / 2) : 4, 4, 8);
+    }
+    int32_t n_workers = max_workers();
 
     struct slot {
         uint8_t            * data;
@@ -995,7 +999,7 @@ struct moe_cache_stager {
         }
     }
 
-    static void run_slice(const copy_job & job, int32_t tid) {
+    void run_slice(const copy_job & job, int32_t tid) const {
         if (job.count == 1) {
             const size_t chunk = (job.width + n_workers - 1) / n_workers;
             const size_t beg   = (size_t) tid * chunk;
@@ -3374,7 +3378,10 @@ struct llama_moe_cache::impl {
     }
 
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
-        const auto it_dev = std::find_if(devices.begin(), devices.end(), [&](const device & d) { return d.backend == backend; });
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        const auto it_dev = std::find_if(devices.begin(), devices.end(), [&](const device & d) {
+            return d.backend == backend || (dev != nullptr && ggml_backend_get_device(d.backend) == dev);
+        });
         if (it_dev == devices.end()) {
             return 0;
         }
@@ -4945,6 +4952,25 @@ bool llama_moe_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml
 
 int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
     return pimpl->copy_experts(backend, w, dst, e, last);
+}
+
+int64_t llama_moe_cache::pinned_expert_limit(const ggml_tensor * w) const {
+    if (w == nullptr) {
+        return 0;
+    }
+    const auto it = pimpl->bindings.find(w);
+    if (it == pimpl->bindings.end() || it->second.empty()) {
+        return 0;
+    }
+    const int32_t il = it->second[0].il;
+    if (il < 0 || il >= (int32_t) pimpl->layers.size()) {
+        return 0;
+    }
+    const int32_t ig = pimpl->layers[il].ig;
+    if (ig < 0 || ig >= (int32_t) pimpl->groups.size()) {
+        return 0;
+    }
+    return pimpl->groups[ig].n_pinned;
 }
 
 bool llama_moe_cache::upload_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size) {

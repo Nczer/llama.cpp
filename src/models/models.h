@@ -1787,7 +1787,8 @@ struct llama_model_nemochonk : public llama_model_base {
         ggml_tensor * build_moe_overlap(ggml_tensor * routed, int il, const std::function<ggml_tensor *()> & build_shared);
         // the cells picked by the indexer, nullptr while the whole cache fits in top_k
         ggml_tensor * build_indexer_top_k(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il,
-                bool store_k = true, ggml_tensor * out_ids = nullptr);
+                bool store_k = true, ggml_tensor * out_ids = nullptr,
+                ggml_tensor * q_pos_override = nullptr, ggml_tensor * q_seq_override = nullptr);
         ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il);
 
         llm_graph_input_causal_meta * inp_causal = nullptr;

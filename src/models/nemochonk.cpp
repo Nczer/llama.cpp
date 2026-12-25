@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 
 void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {
@@ -276,14 +277,84 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
 
     const int64_t n_stream = hparams.dsv4_hc_mult;
     auto * streams = ggml_repeat_4d(ctx0, ggml_reshape_2d(ctx0, x, 1, n_embd*n_tokens), n_stream, n_embd*n_tokens, 1, 1);
+    const char * hc_buf_name = (model.layers[0].hc_attn_mix != nullptr && model.layers[0].hc_attn_mix->buffer != nullptr)
+        ? ggml_backend_buffer_name(model.layers[0].hc_attn_mix->buffer) : nullptr;
+    const bool use_hc_fused = (n_stream == 3 && !cparams.training && (loras == nullptr || loras->empty()) &&
+            model.layers[0].hc_attn_mix != nullptr &&
+            model.layers[0].hc_attn_mix->type == GGML_TYPE_F32 &&
+            hc_buf_name != nullptr &&
+            (std::strncmp(hc_buf_name, "CUDA", 4) == 0 || std::strncmp(hc_buf_name, "ROCm", 4) == 0));
     auto read = [&](ggml_tensor * weights, ggml_tensor * norm, int il) {
+        if (use_hc_fused && weights->type == GGML_TYPE_F32) {
+            ggml_tensor * st = ggml_is_contiguous(streams) ? streams : ggml_cont(ctx0, streams);
+            ggml_tensor * args[] = { weights, st };
+            auto * sum = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_embd, n_tokens, 1, 1, args, 2,
+                    nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_hc_read"));
+            return build_norm(sum, norm, nullptr, LLM_NORM_RMS, il);
+        }
         auto * sum = build_lora_mm(weights, streams);
         return build_norm(ggml_reshape_2d(ctx0, sum, n_embd, n_tokens), norm, nullptr, LLM_NORM_RMS, il);
     };
     auto write = [&](ggml_tensor * mix, ggml_tensor * weights, ggml_tensor * update) {
+        if (use_hc_fused && mix->type == GGML_TYPE_F32 && weights->type == GGML_TYPE_F32) {
+            ggml_tensor * st = ggml_is_contiguous(streams) ? streams : ggml_cont(ctx0, streams);
+            ggml_tensor * up = ggml_is_contiguous(update)  ? update  : ggml_cont(ctx0, update);
+            ggml_tensor * args[] = { mix, weights, up };
+            streams = ggml_custom_inplace(ctx0, st, args, 3,
+                    nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_hc_write"));
+            ggml_build_forward_expand(gf, streams);
+            return;
+        }
         auto * w = ggml_reshape_2d(ctx0, weights, 1, n_stream);
-        auto * u = ggml_reshape_2d(ctx0, update, 1, n_embd*n_tokens);
-        streams = ggml_add(ctx0, build_lora_mm(mix, streams), build_lora_mm(w, u));
+        if (n_tokens <= 8192) {
+            auto * u = ggml_reshape_2d(ctx0, update, 1, n_embd*n_tokens);
+            streams = ggml_add(ctx0, build_lora_mm(mix, streams), build_lora_mm(w, u));
+            return;
+        }
+        // Chunked residual stream update: updates streams in-place via ggml_set_inplace when the
+        // max chunk byte offset fits ggml_set's 1 GiB limit (eliminates both the 1.15 GiB second
+        // streams buffer and the concat tree), falling back to a concat tree for larger batches.
+        constexpr int64_t stream_chunk = 8192;
+        ggml_tensor * st_base = ggml_is_contiguous(streams) ? streams : ggml_cont(ctx0, streams);
+        ggml_tensor * up_base = ggml_is_contiguous(update)  ? update  : ggml_cont(ctx0, update);
+        const int64_t last_t0 = ((n_tokens - 1) / stream_chunk) * stream_chunk;
+        const size_t  max_off = (size_t) last_t0 * (size_t) n_embd * st_base->nb[1];
+        if (max_off < (size_t) (1ULL << 30)) {
+            ggml_tensor * cur_st = st_base;
+            for (int64_t t0 = 0; t0 < n_tokens; t0 += stream_chunk) {
+                const int64_t nt = std::min(stream_chunk, n_tokens - t0);
+                const size_t st_off = (size_t) t0 * (size_t) n_embd * cur_st->nb[1];
+                auto * st_c = ggml_view_2d(ctx0, cur_st, n_stream, n_embd * nt, cur_st->nb[1], st_off);
+                auto * u_c  = ggml_view_2d(ctx0, up_base, 1, n_embd * nt, up_base->nb[0],
+                        (size_t) t0 * (size_t) n_embd * up_base->nb[0]);
+                auto * out_c = ggml_add(ctx0, build_lora_mm(mix, st_c), build_lora_mm(w, u_c));
+                cur_st = ggml_set_inplace(ctx0, cur_st, out_c, cur_st->nb[1], cur_st->nb[2], cur_st->nb[3], st_off);
+                ggml_build_forward_expand(gf, cur_st);
+            }
+            streams = cur_st;
+            return;
+        }
+        std::vector<ggml_tensor *> chunks;
+        chunks.reserve((size_t) ((n_tokens + stream_chunk - 1) / stream_chunk));
+        for (int64_t t0 = 0; t0 < n_tokens; t0 += stream_chunk) {
+            const int64_t nt = std::min(stream_chunk, n_tokens - t0);
+            auto * st_c = ggml_view_2d(ctx0, st_base, n_stream, n_embd * nt, st_base->nb[1],
+                    (size_t) t0 * (size_t) n_embd * st_base->nb[1]);
+            auto * u_c  = ggml_view_2d(ctx0, up_base, 1, n_embd * nt, up_base->nb[0],
+                    (size_t) t0 * (size_t) n_embd * up_base->nb[0]);
+            auto * out_c = ggml_add(ctx0, build_lora_mm(mix, st_c), build_lora_mm(w, u_c));
+            ggml_build_forward_expand(gf, out_c);
+            chunks.push_back(out_c);
+        }
+        while (chunks.size() > 1) {
+            std::vector<ggml_tensor *> next;
+            next.reserve((chunks.size() + 1) / 2);
+            for (size_t i = 0; i < chunks.size(); i += 2) {
+                next.push_back(i + 1 < chunks.size() ? ggml_concat(ctx0, chunks[i], chunks[i + 1], 1) : chunks[i]);
+            }
+            chunks = std::move(next);
+        }
+        streams = chunks[0];
     };
 
     static const bool moe_overlap_en = []() -> bool {
@@ -295,19 +366,51 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         const auto & l = model.layers[il];
         auto * cur      = read(l.hc_attn_read, l.attn_norm, il);
         auto * shortcut = l.hc_moe_read ? read(l.hc_moe_read, l.ffn_pre_exp_norm, il) : nullptr;
-        if (moe_overlap_en && moe_cache != nullptr && n_tokens <= 32 && l.ffn_norm && shortcut != nullptr) {
+        const bool overlap_prefill = n_tokens > 1024 &&
+            l.ffn_down_exps != nullptr && l.ffn_down_exps->buffer != nullptr &&
+            ggml_backend_buffer_is_host(l.ffn_down_exps->buffer);
+        if (moe_overlap_en && moe_cache != nullptr && (n_tokens <= 32 || overlap_prefill) && l.ffn_norm && shortcut != nullptr) {
             cur = build_moe_overlap(shortcut, il, [&]() -> ggml_tensor * {
                 cb(cur, "attn_norm", il);
                 ggml_build_forward_expand(gf, cur);
                 auto * mixed = hparams.is_recr(il) ? build_gdp(inp->get_recr(), cur, il) : build_mqa(inp, cur, il);
                 write(l.hc_attn_mix, l.hc_attn_write, mixed);
                 auto * ffn_in = read(l.hc_ffn_read, l.ffn_norm, il);
-                auto * shared = build_ffn(ffn_in,
-                        l.ffn_up_shexp,   nullptr,
-                        nullptr,          nullptr,
-                        l.ffn_down_shexp, nullptr,
-                        nullptr,
-                        LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
+                ggml_tensor * shared = nullptr;
+                if (ffn_in->ne[1] > 8192) {
+                    constexpr int64_t ffn_chunk = 8192;
+                    ggml_tensor * x_base = ggml_is_contiguous(ffn_in) ? ffn_in : ggml_cont(ctx0, ffn_in);
+                    std::vector<ggml_tensor *> chunks;
+                    chunks.reserve((size_t) ((ffn_in->ne[1] + ffn_chunk - 1) / ffn_chunk));
+                    for (int64_t t0 = 0; t0 < ffn_in->ne[1]; t0 += ffn_chunk) {
+                        const int64_t nt = std::min(ffn_chunk, ffn_in->ne[1] - t0);
+                        auto * x_c = ggml_view_2d(ctx0, x_base, x_base->ne[0], nt, x_base->nb[1], (size_t) t0 * x_base->nb[1]);
+                        auto * o_c = build_ffn(x_c,
+                                l.ffn_up_shexp,   nullptr,
+                                nullptr,          nullptr,
+                                l.ffn_down_shexp, nullptr,
+                                nullptr,
+                                LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
+                        ggml_build_forward_expand(gf, o_c);
+                        chunks.push_back(o_c);
+                    }
+                    while (chunks.size() > 1) {
+                        std::vector<ggml_tensor *> next;
+                        next.reserve((chunks.size() + 1) / 2);
+                        for (size_t i = 0; i < chunks.size(); i += 2) {
+                            next.push_back(i + 1 < chunks.size() ? ggml_concat(ctx0, chunks[i], chunks[i + 1], 1) : chunks[i]);
+                        }
+                        chunks = std::move(next);
+                    }
+                    shared = chunks[0];
+                } else {
+                    shared = build_ffn(ffn_in,
+                            l.ffn_up_shexp,   nullptr,
+                            nullptr,          nullptr,
+                            l.ffn_down_shexp, nullptr,
+                            nullptr,
+                            LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
+                }
                 ggml_build_forward_expand(gf, shared);
                 return shared;
             });
@@ -315,6 +418,10 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         } else {
             cb(cur, "attn_norm", il);
             ggml_build_forward_expand(gf, cur);
+            if (shortcut != nullptr) {
+                // Materialize pre-attention MoE shortcut before write() updates streams in-place.
+                ggml_build_forward_expand(gf, shortcut);
+            }
             if (hparams.is_recr(il)) {
                 cur = build_gdp(inp->get_recr(), cur, il);
             } else {
@@ -325,6 +432,32 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
                 cur = read(l.hc_ffn_read, l.ffn_norm, il);
                 if (shortcut) {
                     cur = build_moe(cur, shortcut, il);
+                } else if (cur->ne[1] > 8192) {
+                    constexpr int64_t ffn_chunk = 8192;
+                    ggml_tensor * cur_base = ggml_is_contiguous(cur) ? cur : ggml_cont(ctx0, cur);
+                    std::vector<ggml_tensor *> chunks;
+                    chunks.reserve((size_t) ((cur->ne[1] + ffn_chunk - 1) / ffn_chunk));
+                    for (int64_t t0 = 0; t0 < cur->ne[1]; t0 += ffn_chunk) {
+                        const int64_t nt = std::min(ffn_chunk, cur->ne[1] - t0);
+                        auto * x_c = ggml_view_2d(ctx0, cur_base, cur_base->ne[0], nt, cur_base->nb[1], (size_t) t0 * cur_base->nb[1]);
+                        auto * o_c = build_ffn(x_c,
+                                l.ffn_up,   nullptr,
+                                nullptr,    nullptr,
+                                l.ffn_down, nullptr,
+                                nullptr,
+                                LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
+                        ggml_build_forward_expand(gf, o_c);
+                        chunks.push_back(o_c);
+                    }
+                    while (chunks.size() > 1) {
+                        std::vector<ggml_tensor *> next;
+                        next.reserve((chunks.size() + 1) / 2);
+                        for (size_t i = 0; i < chunks.size(); i += 2) {
+                            next.push_back(i + 1 < chunks.size() ? ggml_concat(ctx0, chunks[i], chunks[i + 1], 1) : chunks[i]);
+                        }
+                        chunks = std::move(next);
+                    }
+                    cur = chunks[0];
                 } else {
                     cur = build_ffn(cur,
                             l.ffn_up,   nullptr,
@@ -444,6 +577,87 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(
         ggml_tensor * out_ids) {
     const auto & l = model.layers[il];
     const int64_t n_q = x->ne[1];
+
+    // Layer-major / wide-sparse chunked MQA prefill: store K, V, and indexer K once for all n_tokens,
+    // then run Q + lightning indexer + Flash Attention + Wo in bounded-VRAM chunks.
+    // For prefill (n_q > 32), using a chunked sparse F16 mask (<= 256 MiB) unlocks the wide-sparse
+    // ncols1=8, ncols2=8 MMA FA kernel (sharing K/V loads across 8 queries instead of 1 -> ~4x faster).
+    if (use_sparse_fa_rows && store_kv && use_compact_mask && inp_causal != nullptr && n_q > 32) {
+        auto * attn_inp = inp->get_attn();
+        const auto * mctx_cur = attn_inp->mctx;
+        const auto * idx_cache = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx)->get_idx();
+        if (idx_cache->get_n_kv() > hparams.indexer_top_k) {
+            auto * k_cur = ggml_reshape_3d(ctx0, build_lora_mm(l.wk, x), n_embd_head_k, hparams.n_head_kv(il), n_tokens);
+            auto * v_cur = ggml_reshape_3d(ctx0, build_lora_mm(l.wv, x), n_embd_head_v, hparams.n_head_kv(il), n_tokens);
+            build_attn_kv_only(attn_inp, k_cur, v_cur, il);
+
+            auto * k_idx = build_lora_mm(l.indexer_attn_k, x);
+            k_idx = build_norm(k_idx, l.indexer_k_norm, l.indexer_k_norm_b, LLM_NORM, il);
+            k_idx = ggml_reshape_3d(ctx0, k_idx, hparams.indexer_head_size, 1, n_tokens);
+            ggml_build_forward_expand(gf, idx_cache->cpy_k(ctx0, k_idx, attn_inp->get_k_idxs(), il));
+
+            ggml_tensor * k_cache = mctx_cur->get_k(ctx0, il);
+            ggml_tensor * v_cache = mctx_cur->get_v(ctx0, il);
+            ggml_tensor * x_base  = ggml_is_contiguous(x) ? x : ggml_cont(ctx0, x);
+            const int64_t n_kv    = k_cache->ne[1];
+            const bool use_wide_sparse = n_kv <= 262144;
+            int64_t mqa_chunk = 4096;
+            if (use_wide_sparse) {
+                const int64_t max_mask_bytes = 256LL * 1024 * 1024;
+                const int64_t row_bytes = n_kv * (int64_t) ggml_type_size(GGML_TYPE_F16);
+                mqa_chunk = row_bytes > 0 ? ((max_mask_bytes / row_bytes) & ~7LL) : 4096;
+                mqa_chunk = std::clamp<int64_t>(mqa_chunk, 512, 4096);
+            }
+
+            std::vector<ggml_tensor *> chunks;
+            chunks.reserve((size_t) ((n_q + mqa_chunk - 1) / mqa_chunk));
+            for (int64_t t0 = 0; t0 < n_q; t0 += mqa_chunk) {
+                const int64_t nt = std::min(mqa_chunk, n_q - t0);
+                auto * x_c  = ggml_view_2d(ctx0, x_base, n_embd, nt, x_base->nb[1], (size_t) t0 * x_base->nb[1]);
+                auto * qp_c = ggml_view_1d(ctx0, inp_causal->q_pos, nt, (size_t) t0 * inp_causal->q_pos->nb[0]);
+                auto * qs_c = ggml_view_1d(ctx0, inp_causal->q_seq, nt, (size_t) t0 * inp_causal->q_seq->nb[0]);
+
+                auto * q_c = ggml_reshape_3d(ctx0, build_lora_mm(l.wq, x_c), n_embd_head_k, n_head, nt);
+                auto * top_k_c = build_indexer_top_k(inp, x_c, il, /*store_k=*/false, nullptr, qp_c, qs_c);
+                GGML_ASSERT(top_k_c != nullptr);
+
+                if (attn_inp->self_k_rot[il]) {
+                    q_c = llama_mul_mat_hadamard(ctx0, q_c, attn_inp->self_k_rot[il]);
+                }
+                ggml_build_forward_expand(gf, q_c);
+
+                ggml_tensor * tk_c = ggml_is_contiguous(top_k_c) ? top_k_c : ggml_cont(ctx0, top_k_c);
+                const int64_t n_top = tk_c->ne[0];
+                ggml_tensor * cur_c = nullptr;
+                if (use_wide_sparse) {
+                    ggml_tensor * mask_c = build_causal_topk_mask(tk_c, inp_causal->kv_pos, inp_causal->kv_seq, qp_c, qs_c);
+                    cur_c = build_attn_mha(q_c, k_cache, v_cache, mask_c, nullptr, nullptr, nullptr, nullptr, nullptr,
+                            n_top, 1.0f/sqrtf(n_embd_head_k), il, mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
+                } else {
+                    ggml_tensor * kv_rows_c  = ggml_reshape_2d(ctx0, tk_c, n_top, nt);
+                    ggml_tensor * sel_mask_c = build_causal_sel_mask(tk_c, inp_causal->kv_pos, inp_causal->kv_seq, qp_c, qs_c);
+                    cur_c = build_attn_mha(q_c, k_cache, v_cache, sel_mask_c, kv_rows_c, nullptr, nullptr, nullptr, nullptr,
+                            0, 1.0f/sqrtf(n_embd_head_k), il, mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
+                }
+                if (attn_inp->self_v_rot[il]) {
+                    cur_c = llama_mul_mat_hadamard(ctx0, cur_c, attn_inp->self_v_rot[il]);
+                }
+                ggml_tensor * out_c = build_lora_mm(l.wo, cur_c);
+                ggml_build_forward_expand(gf, out_c);
+                chunks.push_back(out_c);
+            }
+            while (chunks.size() > 1) {
+                std::vector<ggml_tensor *> next;
+                next.reserve((chunks.size() + 1) / 2);
+                for (size_t i = 0; i < chunks.size(); i += 2) {
+                    next.push_back(i + 1 < chunks.size() ? ggml_concat(ctx0, chunks[i], chunks[i + 1], 1) : chunks[i]);
+                }
+                chunks = std::move(next);
+            }
+            return chunks[0];
+        }
+    }
+
     auto * q = ggml_reshape_3d(ctx0, build_lora_mm(l.wq, x), n_embd_head_k, n_head, n_q);
     auto * top_k = build_indexer_top_k(inp, x, il, store_kv, out_ids);
 
@@ -541,12 +755,41 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
             (llama_expert_gating_func_type) hparams.expert_gating_func,
             il, logits);
     latent = build_norm(latent, l.ffn_routed_norm, nullptr, LLM_NORM_RMS, il);
-    auto * shared = build_ffn(x,
-            l.ffn_up_shexp,   nullptr,
-            nullptr,          nullptr,
-            l.ffn_down_shexp, nullptr,
-            nullptr,
-            LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
+    ggml_tensor * shared = nullptr;
+    if (x->ne[1] > 8192) {
+        constexpr int64_t ffn_chunk = 8192;
+        ggml_tensor * x_base = ggml_is_contiguous(x) ? x : ggml_cont(ctx0, x);
+        std::vector<ggml_tensor *> chunks;
+        chunks.reserve((size_t) ((x->ne[1] + ffn_chunk - 1) / ffn_chunk));
+        for (int64_t t0 = 0; t0 < x->ne[1]; t0 += ffn_chunk) {
+            const int64_t nt = std::min(ffn_chunk, x->ne[1] - t0);
+            auto * x_c = ggml_view_2d(ctx0, x_base, x_base->ne[0], nt, x_base->nb[1], (size_t) t0 * x_base->nb[1]);
+            auto * o_c = build_ffn(x_c,
+                    l.ffn_up_shexp,   nullptr,
+                    nullptr,          nullptr,
+                    l.ffn_down_shexp, nullptr,
+                    nullptr,
+                    LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
+            ggml_build_forward_expand(gf, o_c);
+            chunks.push_back(o_c);
+        }
+        while (chunks.size() > 1) {
+            std::vector<ggml_tensor *> next;
+            next.reserve((chunks.size() + 1) / 2);
+            for (size_t i = 0; i < chunks.size(); i += 2) {
+                next.push_back(i + 1 < chunks.size() ? ggml_concat(ctx0, chunks[i], chunks[i + 1], 1) : chunks[i]);
+            }
+            chunks = std::move(next);
+        }
+        shared = chunks[0];
+    } else {
+        shared = build_ffn(x,
+                l.ffn_up_shexp,   nullptr,
+                nullptr,          nullptr,
+                l.ffn_down_shexp, nullptr,
+                nullptr,
+                LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
+    }
     return ggml_add(ctx0, shared, build_lora_mm(l.ffn_latent_up, latent));
 }
 
@@ -577,7 +820,9 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(
         ggml_tensor * x,
         int il,
         bool store_k,
-        ggml_tensor * out_ids) {
+        ggml_tensor * out_ids,
+        ggml_tensor * q_pos_override,
+        ggml_tensor * q_seq_override) {
     const auto & l = model.layers[il];
     const auto * cache = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx)->get_idx();
     const auto * attn = inp->get_attn();
@@ -616,6 +861,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(
         : tokens;
 
     const bool use_causal = use_compact_mask && inp_causal != nullptr && streams == 1;
+    ggml_tensor * q_pos_t = q_pos_override != nullptr ? q_pos_override : (use_causal ? inp_causal->q_pos : nullptr);
+    ggml_tensor * q_seq_t = q_seq_override != nullptr ? q_seq_override : (use_causal ? inp_causal->q_seq : nullptr);
     ggml_tensor * mask = nullptr;
     if (!use_causal) {
         mask = attn->self_attn_mask.raw;
@@ -628,7 +875,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(
     if (chunk_tokens >= tokens) {
         ggml_tensor * scores = use_causal
             ? ggml_lightning_indexer_causal(ctx0, q, keys, weights,
-                    inp_causal->kv_pos, inp_causal->kv_seq, inp_causal->q_pos, inp_causal->q_seq)
+                    inp_causal->kv_pos, inp_causal->kv_seq, q_pos_t, q_seq_t)
             : ggml_lightning_indexer(ctx0, q, keys, weights,
                     mask->type == GGML_TYPE_F16 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F16));
         cb(scores, "indexer_score", il);
@@ -647,8 +894,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(
                 weights->nb[1], weights->nb[2], weights->nb[3], (size_t) t0 * weights->nb[1]);
         ggml_tensor * scores_c = nullptr;
         if (use_causal) {
-            auto * qp_c = ggml_view_1d(ctx0, inp_causal->q_pos, nt, (size_t) t0 * inp_causal->q_pos->nb[0]);
-            auto * qs_c = ggml_view_1d(ctx0, inp_causal->q_seq, nt, (size_t) t0 * inp_causal->q_seq->nb[0]);
+            auto * qp_c = ggml_view_1d(ctx0, q_pos_t, nt, (size_t) t0 * q_pos_t->nb[0]);
+            auto * qs_c = ggml_view_1d(ctx0, q_seq_t, nt, (size_t) t0 * q_seq_t->nb[0]);
             scores_c = ggml_lightning_indexer_causal(ctx0, q_c, keys, w_c,
                     inp_causal->kv_pos, inp_causal->kv_seq, qp_c, qs_c);
         } else {
@@ -687,6 +934,153 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     const int64_t s = ubatch.n_seqs;
     const int64_t channels = h*(d + r*(d + v));
     GGML_ASSERT(ubatch.equal_seqs() && t*s == n_tokens);
+
+    // Layer-major chunked GDP prefill: when n_tokens > 4096, chunk the time axis into <= 4096-token
+    // slices while threading conv and recurrent state causally so peak GDP VRAM stays ~560 MiB.
+    const int64_t gdp_chunk_tok = 4096;
+    const int64_t chunk_t = std::max<int64_t>(1, gdp_chunk_tok / s);
+    if (n_tokens > 4096 && t > chunk_t &&
+            (cparams.rs_replay ? (t > (int64_t) cparams.n_rs_seq + 1) : (cparams.n_rs_seq == 0))) {
+        const int64_t n_conv = hparams.ssm_d_conv - 1;
+        const auto * mctx_cur = inp->mctx;
+        const auto kv_head = mctx_cur->get_head();
+
+        ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
+        ggml_tensor * conv_win = nullptr;
+        int64_t n_hist = 0;
+        if (cparams.rs_replay) {
+            n_hist = n_conv + cparams.n_rs_seq + 1;
+            ggml_tensor * hist_rows = build_rs(inp, conv_states_all, conv_states_all->ne[0], s);
+            ggml_tensor * hist      = ggml_reshape_3d(ctx0, hist_rows, channels, n_hist, s);
+            ggml_tensor * win_cols  = n_conv == inp->rep_cols_r->ne[0] ? inp->rep_cols_r : inp->rep_cols_p;
+            conv_win = ggml_get_rows(ctx0, hist, win_cols); // [channels, n_conv, s]
+        } else {
+            ggml_tensor * cs = ggml_reshape_3d(ctx0, build_rs(inp, conv_states_all, hparams.n_embd_r(), s), n_conv, channels, s);
+            conv_win = ggml_cont(ctx0, ggml_transpose(ctx0, cs)); // [channels, n_conv, s]
+        }
+
+        ggml_tensor * states = mctx_cur->get_s_l(il);
+        ggml_tensor * state  = ggml_reshape_4d(ctx0, build_rs(inp, states, hparams.n_embd_s(), s), d, d, h, s);
+
+        ggml_tensor * pk = nullptr;
+        ggml_tensor * pv = nullptr;
+        ggml_tensor * pgb = nullptr;
+        if (cparams.rs_replay) {
+            const int64_t n_pend = (cparams.n_rs_seq + 1) * r;
+            ggml_tensor * spk  = mctx_cur->get_spk_l(il);
+            ggml_tensor * spv  = mctx_cur->get_spv_l(il);
+            ggml_tensor * spgb = mctx_cur->get_spgb_l(il);
+            auto gather = [&](ggml_tensor * rows, int64_t c0, int64_t c1, int64_t c2) {
+                return ggml_reshape_4d(ctx0, build_rs(inp, rows, rows->ne[0], s, nullptr, true), c0, c1, c2, s);
+            };
+            pk  = gather(spk,  d, h,     n_pend);
+            pv  = gather(spv,  d, h,     n_pend);
+            pgb = gather(spgb, 1, h, 2 * n_pend);
+        }
+
+        ggml_tensor * x_base = ggml_is_contiguous(x) ? x : ggml_cont(ctx0, x);
+        ggml_tensor * x_3d   = ggml_reshape_3d(ctx0, x_base, n_embd, t, s);
+
+        std::vector<ggml_tensor *> out_chunks;
+        out_chunks.reserve((size_t) ((t + chunk_t - 1) / chunk_t));
+
+        for (int64_t t0 = 0; t0 < t; t0 += chunk_t) {
+            const int64_t nt   = std::min(chunk_t, t - t0);
+            const int64_t nt_s = nt * s;
+
+            ggml_tensor * x_c = ggml_view_3d(ctx0, x_3d, n_embd, nt, s, x_3d->nb[1], x_3d->nb[2], (size_t) t0 * x_3d->nb[1]);
+            x_c = (s == 1) ? ggml_reshape_2d(ctx0, x_c, n_embd, nt) : ggml_cont_2d(ctx0, x_c, n_embd, nt_s);
+
+            auto * qkv_c = ggml_concat(ctx0, build_lora_mm(l.wq, x_c), build_lora_mm(l.wk, x_c), 0);
+            qkv_c = ggml_concat(ctx0, qkv_c, build_lora_mm(l.wv, x_c), 0);
+            qkv_c = ggml_reshape_3d(ctx0, qkv_c, channels, nt, s);
+
+            auto * cols_c    = ggml_concat(ctx0, conv_win, qkv_c, 1); // [channels, n_conv + nt, s]
+            conv_win         = ggml_cont(ctx0, ggml_view_3d(ctx0, cols_c, channels, n_conv, s,
+                    cols_c->nb[1], cols_c->nb[2], (size_t) nt * cols_c->nb[1]));
+            auto * conv_in_c = ggml_cont(ctx0, ggml_transpose(ctx0, cols_c));
+            auto * mixed_c   = ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv_in_c, l.ssm_conv1d));
+
+            auto part_c = [&](int64_t offset, int64_t width, int64_t steps) {
+                return ggml_view_4d(ctx0, mixed_c, width, h, steps, nt_s,
+                        width * mixed_c->nb[0], width * h * mixed_c->nb[0], mixed_c->nb[1], offset * mixed_c->nb[0]);
+            };
+            auto * q_c   = build_gdn_l2_norm(ctx0, part_c(0, d, 1), 1e-6f);
+            auto * k_c   = build_gdn_l2_norm(ctx0, part_c(h * d, d, r), 1e-6f);
+            auto * val_c = part_c(h * d * (1 + r), v, r);
+            auto * beta_c = ggml_sigmoid(ctx0, build_lora_mm(l.ssm_beta, x_c));
+            auto * g_c    = ggml_softplus(ctx0, ggml_add(ctx0, build_lora_mm(l.ssm_alpha, x_c), l.ssm_dt_b));
+            g_c = ggml_mul(ctx0, g_c, l.ssm_a);
+            if (hparams.ssm_decay_min < 0.0f) {
+                g_c = ggml_clamp(ctx0, g_c, hparams.ssm_decay_min, 0.0f);
+            }
+            q_c   = ggml_pad_ext(ctx0, q_c, 0, 0, 0, 0, r - 1, 0, 0, 0);
+            g_c   = ggml_pad(ctx0, ggml_reshape_3d(ctx0, g_c, h, 1, nt_s), 0, r - 1, 0, 0);
+            val_c = ggml_pad(ctx0, val_c, d - v, 0, 0, 0);
+
+            auto * q4 = ggml_reshape_4d(ctx0, q_c,    d, h, nt * r, s);
+            auto * k4 = ggml_reshape_4d(ctx0, k_c,    d, h, nt * r, s);
+            auto * v4 = ggml_reshape_4d(ctx0, val_c,  d, h, nt * r, s);
+            auto * g4 = ggml_reshape_4d(ctx0, g_c,    1, h, nt * r, s);
+            auto * b4 = ggml_reshape_4d(ctx0, beta_c, 1, h, nt * r, s);
+
+            ggml_tensor * gdn_out = nullptr;
+            if (t0 == 0 && cparams.rs_replay) {
+                ggml_tensor * result = ggml_gated_delta_net_ext(ctx0, q4, k4, v4, g4, b4, state, pk, pv, pgb, inp->rep_n, /*keep=*/false);
+                gdn_out = ggml_view_4d(ctx0, result, d, h, nt * r, s,
+                        ggml_row_size(result->type, d),
+                        ggml_row_size(result->type, d * h),
+                        ggml_row_size(result->type, d * h * nt * r), 0);
+                state = ggml_cont(ctx0, ggml_view_4d(ctx0, result, d, d, h, s,
+                        ggml_row_size(result->type, d),
+                        ggml_row_size(result->type, d * d),
+                        ggml_row_size(result->type, d * d * h),
+                        ggml_row_size(result->type, d * h * nt * r * s)));
+            } else {
+                auto attn_c = build_delta_net(q4, k4, v4, g4, b4, state);
+                gdn_out = attn_c.first;
+                state   = ggml_cont(ctx0, attn_c.second);
+            }
+
+            auto * out_c = ggml_view_3d(ctx0, gdn_out, v, h, nt_s, gdn_out->nb[1], r * gdn_out->nb[2], (r - 1) * gdn_out->nb[2]);
+            out_c = ggml_cont_2d(ctx0, out_c, v * h, nt_s);
+            out_c = ggml_mul(ctx0, out_c, ggml_silu(ctx0, build_lora_mm(l.wg, x_c)));
+            out_c = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, out_c, v, h, nt_s), hparams.f_norm_rms_eps);
+            out_c = ggml_mul(ctx0, ggml_reshape_2d(ctx0, out_c, v * h, nt_s), l.ssm_norm);
+            out_c = ggml_reshape_3d(ctx0, build_lora_mm(l.wo, out_c), n_embd, nt, s);
+
+            ggml_build_forward_expand(gf, conv_win);
+            ggml_build_forward_expand(gf, state);
+            ggml_build_forward_expand(gf, out_c);
+            out_chunks.push_back(out_c);
+        }
+
+        // Commit final conv window and recurrent state to cache
+        if (cparams.rs_replay) {
+            ggml_tensor * hist_all = ggml_reshape_3d(ctx0, conv_states_all, channels, n_hist, conv_states_all->ne[1]);
+            ggml_tensor * hist_dst = ggml_view_3d(ctx0, hist_all, channels, n_conv, s,
+                    hist_all->nb[1], hist_all->nb[2], kv_head * hist_all->nb[2]);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, conv_win, hist_dst));
+        } else {
+            ggml_tensor * conv_t = ggml_transpose(ctx0, conv_win);
+            ggml_tensor * cell   = ggml_view_2d(ctx0, conv_states_all, n_conv * channels, s,
+                    conv_states_all->nb[1], kv_head * conv_states_all->nb[1]);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, conv_t, cell));
+        }
+        ggml_tensor * state_dst = ggml_view_2d(ctx0, states, hparams.n_embd_s(), s,
+                states->nb[1], kv_head * ggml_row_size(states->type, hparams.n_embd_s()));
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_reshape_2d(ctx0, state, hparams.n_embd_s(), s), state_dst));
+
+        while (out_chunks.size() > 1) {
+            std::vector<ggml_tensor *> next;
+            next.reserve((out_chunks.size() + 1) / 2);
+            for (size_t i = 0; i < out_chunks.size(); i += 2) {
+                next.push_back(i + 1 < out_chunks.size() ? ggml_concat(ctx0, out_chunks[i], out_chunks[i + 1], 1) : out_chunks[i]);
+            }
+            out_chunks = std::move(next);
+        }
+        return ggml_reshape_2d(ctx0, out_chunks[0], n_embd, n_tokens);
+    }
 
     auto * qkv = ggml_concat(ctx0, build_lora_mm(l.wq, x), build_lora_mm(l.wk, x), 0);
     qkv = ggml_concat(ctx0, qkv, build_lora_mm(l.wv, x), 0);

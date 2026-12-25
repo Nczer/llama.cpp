@@ -1387,6 +1387,7 @@ private:
     std::atomic<int64_t> kv_vram_extra_mib       {0};
     std::atomic<int64_t> t_mmproj_last_used_us   {0};
     std::atomic<int32_t> mmproj_in_flight        {0};
+    bool                 moe_cache_active        = false;
     uint32_t             kv_tier_init_cells      = 0;
     uint32_t             kv_tier_cur_cells       = 0;
     uint32_t             kv_tier_max_cells       = 0;
@@ -2391,6 +2392,29 @@ private:
         // initialize slots
         for (int i = 0; i < params_base.n_parallel; i++) {
             slots.emplace_back();
+        }
+
+        // Check whether MoE cache is active on the target context
+        {
+            llama_moe_cache_vram_status moe_st = {};
+            moe_cache_active = llama_moe_cache_vram_get_status(ctx_tgt, &moe_st) && moe_st.active;
+        }
+
+        // When MoE cache is active, clamp ngram-mod draft length to keep verification inside the
+        // in-graph CUDA-graph fast path (max_in_graph = 8) instead of triggering full PCIe sweeps.
+        if (moe_cache_active) {
+            const char * env_cap = std::getenv("LLAMA_SERVER_MOE_NGRAM_CAP");
+            const int32_t cap = (env_cap != nullptr && *env_cap != '\0') ? std::atoi(env_cap) : 7;
+            if (cap > 0 && params_base.speculative.ngram_mod.n_max > cap) {
+                const int32_t old_min = params_base.speculative.ngram_mod.n_min;
+                const int32_t old_max = params_base.speculative.ngram_mod.n_max;
+                params_base.speculative.ngram_mod.n_max = cap;
+                params_base.speculative.ngram_mod.n_min = std::min(
+                    params_base.speculative.ngram_mod.n_min, std::max<int32_t>(1, cap / 2 + 1));
+                SRV_INF("clamped ngram-mod draft length [%d, %d] -> [%d, %d] for MoE cache in-graph fast path (set LLAMA_SERVER_MOE_NGRAM_CAP=0 to disable)\n",
+                        old_min, old_max,
+                        params_base.speculative.ngram_mod.n_min, params_base.speculative.ngram_mod.n_max);
+            }
         }
 
         // try speculative decoding
@@ -6444,16 +6468,24 @@ private:
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
-                    // When another slot is actively generating, cap mixed-batch prompt chunking to one
-                    // physical ubatch so decoding slots don't stall across multiple prefill ubatches.
-                    static const bool mixed_ubatch_cap = []() {
+                    // When another slot is actively generating, cap mixed-batch prompt chunking so
+                    // decoding slots don't stall for seconds. LLAMA_SERVER_MIXED_UBATCH:
+                    //   0 = off, unset/1 = smart default (min(n_batch, n_ubatch) with MoE cache to avoid
+                    //   multiplying PCIe expert sweeps, 512 on dense), >1 = exact token cap.
+                    static const int32_t mixed_ubatch_env = []() -> int32_t {
                         const char * e = std::getenv("LLAMA_SERVER_MIXED_UBATCH");
-                        return e == nullptr || *e == '\0' || std::atoi(e) != 0;
+                        if (e == nullptr || *e == '\0') {
+                            return 1;
+                        }
+                        return std::atoi(e);
                     }();
-                    const int32_t n_batch_limit =
-                        (mixed_ubatch_cap && !generating.empty() && slot.can_split() && n_decision_first < 0)
-                            ? std::min(n_batch, n_ubatch)
-                            : n_batch;
+                    int32_t n_batch_limit = n_batch;
+                    if (mixed_ubatch_env != 0 && !generating.empty() && slot.can_split() && n_decision_first < 0) {
+                        const int32_t cap = mixed_ubatch_env > 1
+                            ? mixed_ubatch_env
+                            : (moe_cache_active ? n_ubatch : 512);
+                        n_batch_limit = std::min({ n_batch, n_ubatch, cap });
+                    }
 
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch_limit) {

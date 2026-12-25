@@ -1415,6 +1415,192 @@ static void ggml_cuda_internal_causal_sel_mask(ggml_backend_cuda_context & ctx, 
         n_top, n_kv, n_total);
 }
 
+static __global__ void fill_ninf_f16_vec_kernel(uint4 * __restrict__ dst, int64_t n_vec) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n_vec) {
+        // 0xFC00 is IEEE-754 half -INFINITY; pack 8 halves per uint4.
+        const uint32_t pair = 0xFC00FC00u;
+        dst[idx] = make_uint4(pair, pair, pair, pair);
+    }
+}
+
+static __global__ void fill_ninf_f16_scalar_kernel(half * __restrict__ dst, int64_t n) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        dst[idx] = __float2half(-INFINITY);
+    }
+}
+
+static __global__ void causal_topk_mask_scatter_kernel(
+        const int32_t  * __restrict__ top_k,
+        const int32_t  * __restrict__ kv_pos,
+        const uint64_t * __restrict__ kv_seq,
+        const int32_t  * __restrict__ q_pos,
+        const uint64_t * __restrict__ q_seq,
+              half     * __restrict__ dst,
+        int64_t n_top, int64_t n_kv, int64_t n_total) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_total) {
+        return;
+    }
+    const int64_t t    = idx / n_top;
+    const int32_t cell = top_k[idx];
+    if (cell >= 0 && cell < n_kv &&
+        kv_pos[cell] <= q_pos[t] &&
+        (kv_seq[cell] & q_seq[t]) != 0ULL) {
+        dst[t * n_kv + cell] = __float2half(0.0f);
+    }
+}
+
+static bool ggml_cuda_internal_causal_topk_mask_supported(const ggml_tensor * op) {
+    return ggml_cuda_internal_causal_sel_mask_supported(op);
+}
+
+static void ggml_cuda_internal_causal_topk_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * top_k  = dst->src[0];
+    const ggml_tensor * kv_pos = dst->src[1];
+    const ggml_tensor * kv_seq = dst->src[2];
+    const ggml_tensor * q_pos  = dst->src[3];
+    const ggml_tensor * q_seq  = dst->src[4];
+
+    const int64_t n_kv    = dst->ne[0];
+    const int64_t n_tok   = dst->ne[1];
+    const int64_t n_top   = top_k->ne[0];
+    const int64_t n_mask  = n_kv * n_tok;
+    const int64_t n_total = n_top * n_tok;
+
+    GGML_ASSERT(dst->type == GGML_TYPE_F16 && ggml_is_contiguous(dst));
+    GGML_ASSERT(top_k->ne[1] == n_tok);
+    GGML_ASSERT(kv_pos->ne[0] == n_kv && kv_seq->ne[0] == n_kv);
+    GGML_ASSERT(q_pos->ne[0] == n_tok && q_seq->ne[0] == n_tok);
+
+    if (n_mask == 0) {
+        return;
+    }
+    constexpr int block_size = 256;
+    if ((n_mask & 7) == 0 && (((uintptr_t) dst->data) & 15) == 0) {
+        const int64_t n_vec = n_mask / 8;
+        const int64_t n_blk = (n_vec + block_size - 1) / block_size;
+        fill_ninf_f16_vec_kernel<<<(unsigned int) n_blk, block_size, 0, ctx.stream()>>>(
+            (uint4 *) dst->data, n_vec);
+    } else {
+        const int64_t n_blk = (n_mask + block_size - 1) / block_size;
+        fill_ninf_f16_scalar_kernel<<<(unsigned int) n_blk, block_size, 0, ctx.stream()>>>(
+            (half *) dst->data, n_mask);
+    }
+    if (n_total > 0) {
+        const int64_t n_blk = (n_total + block_size - 1) / block_size;
+        causal_topk_mask_scatter_kernel<<<(unsigned int) n_blk, block_size, 0, ctx.stream()>>>(
+            (const int32_t  *) top_k->data,
+            (const int32_t  *) kv_pos->data,
+            (const uint64_t *) kv_seq->data,
+            (const int32_t  *) q_pos->data,
+            (const uint64_t *) q_seq->data,
+            (      half     *) dst->data,
+            n_top, n_kv, n_total);
+    }
+}
+
+static __global__ void hc_read3_f32_kernel(
+        const float * __restrict__ weights,
+        const float * __restrict__ streams,
+              float * __restrict__ dst,
+        int64_t n_elem) {
+    const float w0 = weights[0];
+    const float w1 = weights[1];
+    const float w2 = weights[2];
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n_elem) {
+        const float * s = streams + 3 * idx;
+        dst[idx] = w0 * s[0] + w1 * s[1] + w2 * s[2];
+    }
+}
+
+static bool ggml_cuda_internal_hc_read_supported(const ggml_tensor * op) {
+    return op->type == GGML_TYPE_F32 && ggml_is_contiguous(op) &&
+        op->src[0] != nullptr && op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]) && op->src[0]->ne[0] == 3 &&
+        op->src[1] != nullptr && op->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[1]) && op->src[1]->ne[0] == 3;
+}
+
+static void ggml_cuda_internal_hc_read(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * weights = dst->src[0];
+    const ggml_tensor * streams = dst->src[1];
+    const int64_t n_elem = ggml_nelements(dst);
+    GGML_ASSERT(streams->ne[0] == 3 && streams->ne[1] == n_elem);
+    if (n_elem == 0) {
+        return;
+    }
+    constexpr int block_size = 256;
+    const int64_t n_blk = (n_elem + block_size - 1) / block_size;
+    hc_read3_f32_kernel<<<(unsigned int) n_blk, block_size, 0, ctx.stream()>>>(
+        (const float *) weights->data,
+        (const float *) streams->data,
+        (      float *) dst->data,
+        n_elem);
+}
+
+static __global__ void hc_write3_f32_inplace_kernel(
+              float * __restrict__ streams,
+        const float * __restrict__ mix,
+        const float * __restrict__ weights,
+        const float * __restrict__ update,
+        int64_t n_elem) {
+    const float m00 = mix[0], m01 = mix[1], m02 = mix[2];
+    const float m10 = mix[3], m11 = mix[4], m12 = mix[5];
+    const float m20 = mix[6], m21 = mix[7], m22 = mix[8];
+    const float w0  = weights[0], w1 = weights[1], w2 = weights[2];
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n_elem) {
+        float * s = streams + 3 * idx;
+        const float s0 = s[0];
+        const float s1 = s[1];
+        const float s2 = s[2];
+        const float u  = update[idx];
+        s[0] = m00 * s0 + m01 * s1 + m02 * s2 + w0 * u;
+        s[1] = m10 * s0 + m11 * s1 + m12 * s2 + w1 * u;
+        s[2] = m20 * s0 + m21 * s1 + m22 * s2 + w2 * u;
+    }
+}
+
+static bool ggml_cuda_internal_hc_write_supported(const ggml_tensor * op) {
+    return op->type == GGML_TYPE_F32 && ggml_is_contiguous(op) &&
+        op->src[0] != nullptr && op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]) && op->src[0]->ne[0] == 3 &&
+        op->src[1] != nullptr && op->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[1]) && op->src[1]->ne[0] == 3 && op->src[1]->ne[1] == 3 &&
+        op->src[2] != nullptr && op->src[2]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[2]) && op->src[2]->ne[0] == 3 &&
+        op->src[3] != nullptr && op->src[3]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[3]);
+}
+
+static void ggml_cuda_internal_hc_write(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * streams = dst->src[0];
+    const ggml_tensor * mix     = dst->src[1];
+    const ggml_tensor * weights = dst->src[2];
+    const ggml_tensor * update  = dst->src[3];
+    const int64_t n_elem = streams->ne[1];
+    GGML_ASSERT(dst->data == streams->data);
+    GGML_ASSERT(ggml_nelements(update) == n_elem);
+    if (n_elem == 0) {
+        return;
+    }
+    constexpr int block_size = 256;
+    const int64_t n_blk = (n_elem + block_size - 1) / block_size;
+    hc_write3_f32_inplace_kernel<<<(unsigned int) n_blk, block_size, 0, ctx.stream()>>>(
+        (      float *) dst->data,
+        (const float *) mix->data,
+        (const float *) weights->data,
+        (const float *) update->data,
+        n_elem);
+}
+
+static bool ggml_cuda_internal_noop_supported(const ggml_tensor * op) {
+    GGML_UNUSED(op);
+    return true;
+}
+
+static void ggml_cuda_internal_noop(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(dst);
+}
+
 // see ggml_compute_forward_top_k_rows: top_k, score, blocks, extra -> cell lists (I32) or their masks (F16, F32)
 static bool ggml_cuda_internal_top_k_rows_supported(const ggml_tensor * op) {
     return op->src[0] != nullptr && op->src[0]->type == GGML_TYPE_I32 &&
@@ -1428,9 +1614,13 @@ struct ggml_cuda_internal_op {
 };
 
 static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
-    { "ggml_internal_saxpy",        ggml_cuda_internal_saxpy_supported,        ggml_cuda_internal_saxpy        },
-    { "ggml_internal_top_k_rows",      ggml_cuda_internal_top_k_rows_supported,      ggml_cuda_op_top_k_rows         },
-    { "ggml_internal_causal_sel_mask", ggml_cuda_internal_causal_sel_mask_supported, ggml_cuda_internal_causal_sel_mask },
+    { "ggml_internal_saxpy",            ggml_cuda_internal_saxpy_supported,            ggml_cuda_internal_saxpy            },
+    { "ggml_internal_top_k_rows",       ggml_cuda_internal_top_k_rows_supported,       ggml_cuda_op_top_k_rows             },
+    { "ggml_internal_causal_sel_mask",  ggml_cuda_internal_causal_sel_mask_supported,  ggml_cuda_internal_causal_sel_mask  },
+    { "ggml_internal_causal_topk_mask", ggml_cuda_internal_causal_topk_mask_supported, ggml_cuda_internal_causal_topk_mask },
+    { "ggml_internal_hc_read",          ggml_cuda_internal_hc_read_supported,          ggml_cuda_internal_hc_read          },
+    { "ggml_internal_hc_write",         ggml_cuda_internal_hc_write_supported,         ggml_cuda_internal_hc_write         },
+    { "ggml_internal_noop",             ggml_cuda_internal_noop_supported,             ggml_cuda_internal_noop             },
 #ifdef GGML_CUDA_INTERNAL_CACHE_OPS
     { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
     { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book   },

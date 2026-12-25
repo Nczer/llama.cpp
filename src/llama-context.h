@@ -476,11 +476,25 @@ private:
         std::vector<bool>    used;
         ggml_backend_t       copy_2d_backend = nullptr;
         ashlar_copy_2d_fn    copy_2d_fn      = nullptr;
+        int32_t              prof_calls      = 0;
+        int64_t              prof_cb_us      = 0;
+        int64_t              prof_ids_us     = 0;
+        int64_t              prof_flush_us   = 0;
+        int64_t              prof_d2d        = 0;
+        int64_t              prof_pinned     = 0;
+        int64_t              prof_staged     = 0;
 
         void reset() {
             ids = nullptr;
             ids_data.clear();
             used.clear();
+            prof_calls    = 0;
+            prof_cb_us    = 0;
+            prof_ids_us   = 0;
+            prof_flush_us = 0;
+            prof_d2d      = 0;
+            prof_pinned   = 0;
+            prof_staged   = 0;
         }
     };
 

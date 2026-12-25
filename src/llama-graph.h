@@ -1523,6 +1523,21 @@ struct llm_graph_context {
             ggml_tensor * top_k,
             const llm_graph_input_causal_meta * meta) const;
 
+    ggml_tensor * build_causal_sel_mask(
+            ggml_tensor * top_k,
+            ggml_tensor * kv_pos,
+            ggml_tensor * kv_seq,
+            ggml_tensor * q_pos,
+            ggml_tensor * q_seq) const;
+
+    // F16 [n_kv, n_q, 1, 1] sparse causal+top_k mask for wide-sparse Flash Attention (ncols1=8, ncols2=8)
+    ggml_tensor * build_causal_topk_mask(
+            ggml_tensor * top_k,
+            ggml_tensor * kv_pos,
+            ggml_tensor * kv_seq,
+            ggml_tensor * q_pos,
+            ggml_tensor * q_seq) const;
+
     llm_graph_input_attn_kv_iswa * build_attn_inp_kv_iswa() const;
 
     llm_graph_input_dsv4 * build_inp_dsv4() const;
