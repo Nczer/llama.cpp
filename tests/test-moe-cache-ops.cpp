@@ -120,7 +120,7 @@ struct cache_ref {
 
     // ggml_internal_cache_assign: the result for the selected experts ids [n_used, n_tokens] of layer il
     // share: with a share of share_q/65536 of the misses left to the host and n_zero slots for them
-    std::vector<int32_t> assign(int il, const std::vector<int32_t> & ids, int n_tokens, bool share = false, uint32_t share_q = 0, int n_zero = 0) {
+    std::vector<int32_t> assign(int il, const std::vector<int32_t> & ids, int n_tokens, bool share = false, uint32_t share_q = 0, int n_zero = 0, float min_admit_crf = 0.0f) {
         const int n_ids = (int) ids.size();
         int32_t * map_l = map.data() + il*n_expert;
 
@@ -150,15 +150,24 @@ struct cache_ref {
         // once all the slots are in use, the share of the misses with the lowest CRF is left to the host, the rest of a miss is carried over
         std::vector<int32_t> zero(n_expert, -1); // the slot after the cached ones of each expert of the host
         if (share) {
-            const uint64_t acc = (uint64_t) misses.size()*(*n_filled() == n_slots ? share_q : 0) + (uint32_t) carry[il];
+            const bool full = *n_filled() == n_slots;
+            const bool gate_cold = full && min_admit_crf > 0.0f && !misses.empty();
+            const uint64_t acc = (uint64_t) misses.size()*(full ? share_q : 0) + (uint32_t) carry[il];
             carry[il] = (int32_t) (acc & 0xffff);
             size_t n_keep = std::min<uint64_t>(acc >> 16, misses.size());
-            if (n_keep > 0) {
+            if (n_keep > 0 || gate_cold) {
                 std::sort(misses.begin(), misses.end(), [&](int32_t a, int32_t b) {
                     const float crf_a = crf[il*n_expert + a];
                     const float crf_b = crf[il*n_expert + b];
                     return crf_a != crf_b ? crf_a < crf_b : a < b;
                 });
+                if (gate_cold) {
+                    size_t n_cold = 0;
+                    while (n_cold < misses.size() && crf[il*n_expert + misses[n_cold]] < min_admit_crf) {
+                        n_cold++;
+                    }
+                    n_keep = std::max(n_keep, n_cold);
+                }
                 // each gets a slot that no other expert of its tokens has, a miss that gets none is copied
                 const int n_used = n_ids/n_tokens;
                 std::vector<uint64_t> token_zero(n_tokens, 0);
@@ -451,7 +460,7 @@ static test_result test_fill(ggml_backend_t backend, ggml_backend_dev_t dev, std
 // n_banks: tensors per expert, n_caches: each with its own state, used in turn
 // share_q: if not 0, the assign leaves this share of the misses to the host, in 1/65536, with n_zero slots for them after the cached ones
 static test_result test_cache(ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err, int n_expert, int n_layer, int n_slots, int n_used, int n_tokens, int n_banks, int n_caches,
-        uint32_t share_q, int n_zero) {
+        uint32_t share_q, int n_zero, float min_admit_crf = 0.0f) {
     const bool share    = share_q > 0;
     const int n_planes  = share ? 5 : 4;
     const int n_class   = 8;
@@ -534,6 +543,7 @@ static test_result test_cache(ggml_backend_t backend, ggml_backend_dev_t dev, st
         if (share) {
             rd.slots->op_params[GGML_INTERNAL_OP_PARAMS + 3] = (int32_t) share_q;
             rd.slots->op_params[GGML_INTERNAL_OP_PARAMS + 4] = n_zero;
+            rd.slots->op_params[GGML_INTERNAL_OP_PARAMS + 6] = (int32_t) std::lround(min_admit_crf * 1000.0f);
         }
 
         // all the copies of a round, then the book op, then the read: as many ops as possible run next to each other
@@ -637,7 +647,7 @@ static test_result test_cache(ggml_backend_t backend, ggml_backend_dev_t dev, st
             cache & c = caches[rd.ic];
             const std::string at = "run " + std::to_string(run) + ", round " + std::to_string(r) + ": ";
 
-            const std::vector<int32_t> slots = c.ref.assign(rd.il, ids[r], n_tokens, share, share_q, n_zero);
+            const std::vector<int32_t> slots = c.ref.assign(rd.il, ids[r], n_tokens, share, share_q, n_zero, min_admit_crf);
             if (share) {
                 n_left += std::count_if(slots.begin() + 4*n_ids, slots.end(), [](int32_t e) { return e >= 0; });
             }
@@ -1062,14 +1072,15 @@ static test_case fill_case(ggml_type type, std::array<int64_t, 3> ne, int dim, i
     } };
 }
 
-static test_case cache_case(int n_expert, int n_layer, int n_slots, int n_used, int n_tokens, int n_banks = 1, int n_caches = 1, float share = 0.0f, int n_zero = 0) {
+static test_case cache_case(int n_expert, int n_layer, int n_slots, int n_used, int n_tokens, int n_banks = 1, int n_caches = 1, float share = 0.0f, int n_zero = 0, float admit_crf = 0.0f) {
     const uint32_t share_q = (uint32_t) std::lround(share*65536.0f);
     const std::string name = "cache: n_expert=" + std::to_string(n_expert) + ", n_layer=" + std::to_string(n_layer) +
         ", n_slots=" + std::to_string(n_slots) + ", n_used=" + std::to_string(n_used) + ", n_tokens=" + std::to_string(n_tokens) +
         ", n_banks=" + std::to_string(n_banks) + ", n_caches=" + std::to_string(n_caches) +
-        (share_q > 0 ? ", share=" + std::to_string(share_q) + "/65536, n_zero=" + std::to_string(n_zero) : "");
+        (share_q > 0 ? ", share=" + std::to_string(share_q) + "/65536, n_zero=" + std::to_string(n_zero) : "") +
+        (admit_crf > 0.0f ? ", admit_crf=" + std::to_string(admit_crf) : "");
     return { name, [=](ggml_backend_t backend, ggml_backend_dev_t dev, std::string & err) {
-        return test_cache(backend, dev, err, n_expert, n_layer, n_slots, n_used, n_tokens, n_banks, n_caches, share_q, n_zero);
+        return test_cache(backend, dev, err, n_expert, n_layer, n_slots, n_used, n_tokens, n_banks, n_caches, share_q, n_zero, admit_crf);
     } };
 }
 
@@ -1133,6 +1144,7 @@ int main(void) {
         cache_case(300, 1, 16, 8, 2, 1, 1, 0.9f,  2), // fewer slots for the host than experts per token
         cache_case(300, 1, 70, 8, 8, 3, 1, 1.0f,  8),
         cache_case(16,  2, 12, 4, 2, 1, 2, 0.75f, 4),
+        cache_case(64,  2, 24, 8, 2, 2, 1, 0.5f,  8, 1.25f),
 
         host_case(64,   8,  true),
         host_case(301,  5,  true),

@@ -99,25 +99,76 @@ struct moe_cache_lru {
     }
 
     // empty all slots, keep the use statistics of the experts
+    // high_first: order empty slots from n_slots-1 down to 0 so hot experts fill from high addresses downward
     // the caller sets the slot maps to the new empty value
-    void reset_slots(int32_t n_slots) {
+    void reset_slots(int32_t n_slots, bool high_first = false) {
         this->n_slots = n_slots;
         this->empty   = n_slots;
         key_of.assign(n_slots, -1);
         prev.resize(n_slots);
         next.resize(n_slots);
-        for (int32_t s = 0; s < n_slots; ++s) {
-            prev[s] = s - 1;
-            next[s] = s + 1 < n_slots ? s + 1 : -1;
+        if (high_first) {
+            for (int32_t s = 0; s < n_slots; ++s) {
+                prev[s] = s + 1 < n_slots ? s + 1 : -1;
+                next[s] = s > 0 ? s - 1 : -1;
+            }
+        } else {
+            for (int32_t s = 0; s < n_slots; ++s) {
+                prev[s] = s - 1;
+                next[s] = s + 1 < n_slots ? s + 1 : -1;
+            }
         }
         for (int c = 0; c < n_class; ++c) {
             head[c] = -1;
             tail[c] = -1;
         }
-        head[0] = n_slots > 0 ? 0 : -1;
-        tail[0] = n_slots > 0 ? n_slots - 1 : -1;
+        head[0] = n_slots > 0 ? (high_first ? n_slots - 1 : 0) : -1;
+        tail[0] = n_slots > 0 ? (high_first ? 0 : n_slots - 1) : -1;
         list_of.assign(n_slots, 0);
         n_filled = 0;
+    }
+
+    // evict only slots [0 .. limit) while keeping slots [limit .. n_slots) intact in VRAM;
+    // evicted slots are pushed to head[0] in ascending order so limit-1 (highest address) is refilled first
+    int32_t evict_slots_below(int32_t limit) {
+        limit = std::clamp<int32_t>(limit, 0, n_slots);
+        int32_t evicted = 0;
+        for (int32_t s = 0; s < limit; ++s) {
+            const int32_t key = key_of[s];
+            if (key < 0) {
+                continue;
+            }
+            const int32_t il = key_layer(key);
+            const int32_t e  = key_expert(key);
+            if (il >= 0 && il < (int32_t) slot_map.size() && slot_map[il] != nullptr && e >= 0 && e < n_expert) {
+                slot_map[il][e] = empty;
+            }
+            key_of[s] = -1;
+            n_filled--;
+            evicted++;
+
+            const int from = list_of[s];
+            if (prev[s] >= 0) {
+                next[prev[s]] = next[s];
+            } else {
+                head[from] = next[s];
+            }
+            if (next[s] >= 0) {
+                prev[next[s]] = prev[s];
+            } else {
+                tail[from] = prev[s];
+            }
+            list_of[s] = 0;
+            prev[s] = -1;
+            next[s] = head[0];
+            if (head[0] >= 0) {
+                prev[head[0]] = s;
+            } else {
+                tail[0] = s;
+            }
+            head[0] = s;
+        }
+        return evicted;
     }
 
     // restore top-K hot experts (ordered hottest/MRU first) into slots 0..K-1 after reset_slots(new_n_slots),
@@ -304,7 +355,7 @@ struct moe_cache_lru {
     // returns false if the ids select more distinct experts than there are slots
     template <typename F>
     bool plan(int32_t il, const int32_t * ids, size_t n_ids, int64_t n_tokens, int32_t n_used, int32_t n_zero, F && n_cpu,
-            std::vector<fill> & fills, std::vector<fill> & cpu, size_t & n_hit) {
+            std::vector<fill> & fills, std::vector<fill> & cpu, size_t & n_hit, float min_admit_crf = 0.0f) {
         fills.clear();
         cpu.clear();
         n_hit = 0;
@@ -343,7 +394,8 @@ struct moe_cache_lru {
         // the misses with the lowest CRF are left to the CPU, a miss that keeps being used gains CRF and enters the cache
         // all misses are used at the same clock, so their CRF compare without decay
         const size_t n_c = std::min(n_cpu(misses.size()), misses.size());
-        if (n_c > 0) {
+        const bool gate_cold = n_zero > 0 && n_filled == n_slots && min_admit_crf > 0.0f && !misses.empty();
+        if (n_c > 0 || gate_cold) {
             std::sort(misses.begin(), misses.end(), [&](int32_t a, int32_t b) {
                 const float crf_a = crf[make_key(il, a)];
                 const float crf_b = crf[make_key(il, b)];
@@ -352,6 +404,13 @@ struct moe_cache_lru {
             GGML_ASSERT((size_t) n_tokens*n_used == n_ids);
             token_zero.assign(n_tokens, 0);
             size_t n_keep = n_c;
+            if (gate_cold) {
+                size_t n_cold = 0;
+                while (n_cold < misses.size() && crf[make_key(il, misses[n_cold])] < min_admit_crf) {
+                    n_cold++;
+                }
+                n_keep = std::max(n_keep, n_cold);
+            }
             for (size_t i = 0; i < n_keep; ) {
                 const int32_t e = misses[i];
                 uint64_t used = 0;
@@ -1600,12 +1659,33 @@ struct moe_cache_pins {
 struct llama_moe_cache::impl {
     // the group that a device caches in its compute buffer
     struct borrowed {
+        struct bank_slice {
+            size_t  offset;  // byte offset from chunk 0 base
+            size_t  stride;  // bytes per slot
+            int32_t n_slots; // active slots (tail n_zero+1 slots follow)
+        };
+
         int32_t ig = -1; // -1 if none
 
         // where the banks were when last filled, no buffer if they must be filled again
         ggml_backend_buffer_t buf      = nullptr;
         const void *          data     = nullptr;
         size_t                buf_size = 0;
+
+        // high-water-mark partial preservation state for top-of-buffer borrowed banks
+        size_t                  bank_offset     = 0;
+        std::vector<bank_slice> slices;
+        int32_t                 clobbered_slots = 0;     // slots [0 .. clobbered_slots) overwritten by prefill
+        bool                    clobbered_zero  = false; // tail zero/padding slots overwritten
+        ggml_context_ptr        ctx_views;               // persistent tensor headers pointing into buf for prefill D2D hits
+        std::vector<ggml_tensor *> view_banks;
+
+        // telemetry
+        int64_t n_preserve_full    = 0; // prefill graphs that preserved 100% of borrowed slots
+        int64_t n_preserve_partial = 0; // prefill graphs that preserved a subset of borrowed slots
+        int64_t n_clobber_full     = 0; // prefill graphs that clobbered all borrowed slots
+        int64_t slots_preserved    = 0; // total surviving slots carried across prefills
+        int64_t slots_evicted      = 0; // total slots evicted by partial/full prefills
 
         // size of the experts that the banks hold, without allocations: of those that a load would hold (see borrow)
         size_t n_bytes = 0;
@@ -1732,6 +1812,8 @@ struct llama_moe_cache::impl {
     float    cpu_share = 0.0f;
     uint32_t cpu_share_q = 0; // cpu_share in 1/65536, integer so that a simulator can reproduce the rounding
     int32_t  n_zero    = 0; // zero slots per group
+    float    admit_crf = 1.25f; // minimum CRF after use() to promote a miss to VRAM when full (0 = disabled)
+    bool     borrow_preserve = true; // place borrowed banks at top of compute buffer & preserve slots above prefill HWM
 
     // the CPU share of the lookups within the graph: the device copies the misses that it leaves to the host, the selected experts and
     // the input of the layer to host memory and calls serve() (see ggml_internal_host_call), which computes these misses from the host experts
@@ -1837,7 +1919,7 @@ struct llama_moe_cache::impl {
             std::vector<llama_moe_cache_scales> scale_banks;
         };
 
-        borrow_input(impl * cache) : cache(cache), devs(cache->devices.size()) {}
+        borrow_input(impl * cache, ggml_backend_sched_t sched) : cache(cache), sched(sched), devs(cache->devices.size()) {}
 
         // before the inputs of the lookups (see input), so that they upload the state of the banks filled again
         void set_input(const llama_ubatch * ubatch) override {
@@ -1852,6 +1934,7 @@ struct llama_moe_cache::impl {
         }
 
         impl * cache;
+        ggml_backend_sched_t sched = nullptr;
         std::vector<device_banks> devs;
     };
 
@@ -2118,6 +2201,15 @@ struct llama_moe_cache::impl {
 
         // within a device the budget is split by the size of the experts, so each group caches the same fraction of its experts
         cpu_share_q = (uint32_t) std::lround(cpu_share*65536.0f);
+        if (const char * env_admit = getenv("LLAMA_MOE_CACHE_ADMIT_CRF"); env_admit != nullptr && *env_admit != '\0') {
+            admit_crf = std::max(0.0f, std::strtof(env_admit, nullptr));
+        }
+        if (const char * env_bp = getenv("LLAMA_MOE_CACHE_BORROW_PRESERVE"); env_bp != nullptr && *env_bp != '\0') {
+            borrow_preserve = atoi(env_bp) != 0;
+        }
+        if (cpu_share > 0.0f && admit_crf > 0.0f) {
+            LLAMA_LOG_INFO("%s: CRF admission gate active (min_admit_crf = %.2f)\n", __func__, admit_crf);
+        }
         if (const char * path = getenv("LLAMA_MOE_CACHE_TRACE"); path != nullptr && *path != '\0') {
             trace = fopen(path, "wb");
             if (trace == nullptr) {
@@ -2625,6 +2717,7 @@ struct llama_moe_cache::impl {
             res->op_params[GGML_INTERNAL_OP_PARAMS + 3] = (int32_t) cpu_share_q;
             res->op_params[GGML_INTERNAL_OP_PARAMS + 4] = n_zero;
             res->op_params[GGML_INTERNAL_OP_PARAMS + 5] = g.n_pinned;
+            res->op_params[GGML_INTERNAL_OP_PARAMS + 6] = (int32_t) std::lround(admit_crf * 1000.0f);
         }
         return res;
     }
@@ -3206,9 +3299,11 @@ struct llama_moe_cache::impl {
         }
 
         // the lookups within the graph are of small ubatches
-        size_t expert_bytes = 0;
-        for (const ggml_tensor * t : g.ref) {
-            expert_bytes += t->nb[2];
+        size_t expert_bytes = g.is_blob ? g.blob_bytes : 0;
+        if (!g.is_blob) {
+            for (const ggml_tensor * t : g.ref) {
+                expert_bytes += t->nb[2];
+            }
         }
         stats_small.hits   += counts[0] - g.dev.counts[0];
         stats_small.misses += counts[1] - g.dev.counts[1];
@@ -3390,10 +3485,14 @@ struct llama_moe_cache::impl {
             return 0;
         }
         const binding & b = *pb;
-        group & g = groups[layers[b.il].ig];
-        // the large ubatches overwrite the borrowed banks
-        if (is_borrowed(layers[b.il].ig)) {
-            return 0;
+        const int32_t ig = layers[b.il].ig;
+        group & g = groups[ig];
+        const bool borrowed = is_borrowed(ig);
+        if (borrowed) {
+            const auto & br = it_dev->borrow;
+            if (!borrow_preserve || br.buf == nullptr || br.clobbered_slots >= g.n_slots || (size_t) b.ip >= br.view_banks.size()) {
+                return 0;
+            }
         }
         // sync the device slot map back to host once after decode so large-ubatch prefill gets VRAM cache hits
         if (g.dev.dev_newer) {
@@ -3403,15 +3502,16 @@ struct llama_moe_cache::impl {
         // large batches only read the cache, so the experts used in generation stay in it
         const int32_t pil = layers[b.il].phys_il >= 0 ? layers[b.il].phys_il : b.il;
         const int32_t * slots = g.lru.slot_map[pil];
-        if (slots == nullptr || slots[e] >= g.n_slots) {
+        const int32_t min_slot = borrowed ? it_dev->borrow.clobbered_slots : 0;
+        if (slots == nullptr || slots[e] < min_slot || slots[e] >= g.n_slots) {
             return 0;
         }
         int64_t n = 1;
-        while (e + n <= last && slots[e + n] < g.n_slots && slots[e + n] == slots[e] + n) {
+        while (e + n <= last && slots[e + n] >= min_slot && slots[e + n] < g.n_slots && slots[e + n] == slots[e] + n) {
             n++;
         }
 
-        ggml_tensor * bank = g.banks[b.ip];
+        ggml_tensor * bank = borrowed ? it_dev->borrow.view_banks[b.ip] : g.banks[b.ip];
         if (bank->nb[2] != dst->nb[2]) {
             // Ashlar strided bank view -> compact device copy: one 2D device-to-device copy (the
             // scheduler's copy of a strided host weight is compact, see ggml_backend_sched_split_graph)
@@ -3501,7 +3601,7 @@ struct llama_moe_cache::impl {
             return (size_t) (acc >> 16);
         };
         size_t n_hit = 0;
-        if (!g.lru.plan(pil, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
+        if (!g.lru.plan(pil, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit, has_cpu ? admit_crf : 0.0f)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
         }
         if (has_cpu) {
@@ -3668,8 +3768,8 @@ struct llama_moe_cache::impl {
     }
 
     // empty the slots of group g
-    void reset_group(group & g) {
-        g.lru.reset_slots(g.n_slots);
+    void reset_group(group & g, bool high_first = false) {
+        g.lru.reset_slots(g.n_slots, high_first);
         reset_layers(g, g.layers);
     }
 
@@ -3815,8 +3915,9 @@ struct llama_moe_cache::impl {
         if (!borrow_active()) {
             return;
         }
-        auto inp = std::make_unique<borrow_input>(this);
+        auto inp = std::make_unique<borrow_input>(this, g.sched);
         const bool small = decoder && !g.cparams.training && g.ubatch.n_tokens > 0 && g.ubatch.n_tokens <= borrow_n_tokens;
+        int n_tail_leafs = 0;
         for (size_t id = 0; id < devices.size() && small; ++id) {
             const int32_t ig = devices[id].borrow.ig;
             if (ig < 0) {
@@ -3828,6 +3929,7 @@ struct llama_moe_cache::impl {
                 ggml_set_output(t);
                 ggml_backend_sched_set_tensor_backend(g.sched, t, backend);
                 ggml_build_forward_expand(g.gf, t);
+                n_tail_leafs++;
                 return t;
             };
             const int64_t n_total = gb.n_slots + n_zero + 1;
@@ -3870,10 +3972,14 @@ struct llama_moe_cache::impl {
                 inp->devs[id].scale_banks.push_back(scale_banks);
             }
         }
+        if (borrow_preserve && small && n_tail_leafs > 0) {
+            ggml_backend_sched_set_tail_leafs(g.sched, n_tail_leafs);
+        }
         borrow_build = static_cast<const borrow_input *>(g.res->add_input(std::move(inp)));
     }
 
-    // before each compute: a graph without the banks of a device overwrites them, a graph with them may have to fill them again
+    // before each compute: a graph without the banks of a device may overwrite part or all of them,
+    // a graph with them preserves any surviving slots above the prefill high-water mark
     void borrow_prepare(const borrow_input & inp) {
         borrow_build = nullptr;
         for (size_t id = 0; id < devices.size(); ++id) {
@@ -3881,12 +3987,62 @@ struct llama_moe_cache::impl {
             if (b.ig < 0) {
                 continue;
             }
+            group & g = groups[b.ig];
             const auto & db = inp.devs[id];
             if (db.banks.empty()) {
-                b.buf = nullptr;
+                if (!borrow_preserve || b.buf == nullptr || inp.sched == nullptr || b.slices.empty()) {
+                    b.buf = nullptr;
+                    b.clobbered_slots = 0;
+                    b.clobbered_zero  = false;
+                    continue;
+                }
+                ggml_backend_buffer_t cur_buf  = ggml_backend_sched_get_buffer(inp.sched, devices[id].backend);
+                const size_t          cur_size = ggml_backend_sched_get_buffer_size(inp.sched, devices[id].backend);
+                if (cur_buf != b.buf || cur_size != b.buf_size) {
+                    b.buf = nullptr;
+                    b.clobbered_slots = 0;
+                    b.clobbered_zero  = false;
+                    continue;
+                }
+                const size_t hwm = ggml_backend_sched_get_used_size(inp.sched, devices[id].backend);
+                int32_t clob_slots = 0;
+                bool    clob_zero  = false;
+                for (const auto & sl : b.slices) {
+                    if (hwm > sl.offset) {
+                        const size_t  ov = hwm - sl.offset;
+                        const int64_t ns = (int64_t) ((ov + sl.stride - 1) / sl.stride);
+                        clob_slots = std::max<int32_t>(clob_slots, (int32_t) std::min<int64_t>(ns, (int64_t) sl.n_slots));
+                        if (ov > (size_t) sl.n_slots * sl.stride) {
+                            clob_zero = true;
+                        }
+                    }
+                }
+                // bring device slot_map/lru to host before prefill so copy_experts() sees live hits and we can evict clobbered slots
+                if (g.dev.dev_newer) {
+                    download(g);
+                }
+                const int32_t prev_filled = g.lru.n_filled;
+                if (clob_slots > 0) {
+                    const int32_t evicted = g.lru.evict_slots_below(clob_slots);
+                    b.slots_evicted += evicted;
+                }
+                const int32_t surviving = g.lru.n_filled;
+                b.slots_preserved += surviving;
+                if (clob_slots == 0 && !clob_zero) {
+                    b.n_preserve_full++;
+                } else if (clob_slots < g.n_slots && !clob_zero) {
+                    b.n_preserve_partial++;
+                } else {
+                    b.n_clobber_full++;
+                }
+                b.clobbered_slots = std::max(b.clobbered_slots, clob_slots);
+                b.clobbered_zero  = b.clobbered_zero || clob_zero;
+                LLAMA_LOG_DEBUG("%s: %s: prefill HWM = %.2f MiB, bank_offset = %.2f MiB -> clobbered %d/%d slots (kept %d/%d filled)\n",
+                    __func__, ggml_backend_buft_name(devices[id].buft),
+                    hwm/1024.0/1024.0, b.bank_offset/1024.0/1024.0,
+                    b.clobbered_slots, g.n_slots, surviving, prev_filled);
                 continue;
             }
-            group & g = groups[b.ig];
             const ggml_tensor * first = db.banks[0];
             GGML_ASSERT(first->buffer != nullptr && first->data != nullptr && first->ne[2] == g.n_slots + n_zero + 1);
 
@@ -3895,7 +4051,59 @@ struct llama_moe_cache::impl {
             g.banks       = db.banks;
             g.scale_banks = db.scale_banks;
             const ggml_tensor * anchor = g.is_blob && g.blob_bank != nullptr ? g.blob_bank : first;
-            if (anchor->buffer == b.buf && anchor->data == b.data && ggml_backend_buffer_get_size(anchor->buffer) == b.buf_size) {
+            const size_t cur_buf_size  = ggml_backend_buffer_get_size(anchor->buffer);
+            if (anchor->buffer == b.buf && anchor->data == b.data && cur_buf_size == b.buf_size) {
+                if (b.clobbered_slots == 0 && !b.clobbered_zero) {
+                    continue;
+                }
+                // partial or full clobber in-place (banks stayed at the same top-of-buffer address)
+                ggml_backend_synchronize(devices[id].backend);
+                // zero clobbered prefix [0 .. clobbered_slots) so CUDA MMQ never reads stale prefill bytes past an expert
+                if (b.clobbered_slots > 0) {
+                    const size_t n_clob = (size_t) b.clobbered_slots;
+                    if (g.is_blob && g.blob_bank != nullptr) {
+                        ggml_backend_tensor_memset(g.blob_bank, 0, 0, n_clob * g.blob_bytes);
+                    }
+                    for (size_t ip = 0; ip < g.banks.size(); ++ip) {
+                        if (!g.is_blob) {
+                            ggml_backend_tensor_memset(g.banks[ip], 0, 0, n_clob * g.banks[ip]->nb[2]);
+                        }
+                        for (ggml_tensor * scale_bank : g.scale_banks[ip]) {
+                            if (scale_bank != nullptr) {
+                                const size_t stride = (size_t) (scale_bank->ne[1] > 1 ? scale_bank->nb[1] : scale_bank->nb[0]);
+                                ggml_backend_tensor_memset(scale_bank, 0, 0, n_clob * stride);
+                            }
+                        }
+                    }
+                }
+                if (b.clobbered_zero) {
+                    const size_t tail_slots = (size_t) (n_zero + 1);
+                    if (g.is_blob && g.blob_bank != nullptr) {
+                        const size_t off = (size_t) g.n_slots * g.blob_bytes;
+                        ggml_backend_tensor_memset(g.blob_bank, 0, off, tail_slots * g.blob_bytes);
+                    }
+                    for (size_t ip = 0; ip < g.banks.size(); ++ip) {
+                        if (!g.is_blob) {
+                            const size_t off = (size_t) g.n_slots * g.banks[ip]->nb[2];
+                            ggml_backend_tensor_memset(g.banks[ip], 0, off, tail_slots * g.banks[ip]->nb[2]);
+                        }
+                        for (ggml_tensor * scale_bank : g.scale_banks[ip]) {
+                            if (scale_bank != nullptr) {
+                                const size_t stride = (size_t) (scale_bank->ne[1] > 1 ? scale_bank->nb[1] : scale_bank->nb[0]);
+                                const size_t off = (size_t) g.n_slots * stride;
+                                ggml_backend_tensor_memset(scale_bank, 0, off, tail_slots * stride);
+                            }
+                        }
+                    }
+                    set_unit_input_scales(g);
+                }
+                g.dev.host_newer = true;
+                devices[id].n_fill++;
+                LLAMA_LOG_DEBUG("%s: %s: resumed borrowed banks (%d/%d slots preserved, %d clobbered, zero_reset=%d)\n",
+                    __func__, ggml_backend_buft_name(devices[id].buft),
+                    g.lru.n_filled, g.n_slots, b.clobbered_slots, (int) b.clobbered_zero);
+                b.clobbered_slots = 0;
+                b.clobbered_zero  = false;
                 continue;
             }
             // no large graph ran since the last small one, yet the banks moved or the buffer was reallocated
@@ -3921,14 +4129,53 @@ struct llama_moe_cache::impl {
             set_unit_input_scales(g);
             // the use statistics of the experts stay (see reset_slots), so get those of the device first
             download(g);
-            reset_group(g);
+            reset_group(g, /*high_first=*/ borrow_preserve);
             // the next lookup within the graph uploads the empty slots (see upload)
             g.dev.host_newer = true;
 
-            b.buf      = anchor->buffer;
-            b.data     = anchor->data;
-            b.buf_size = ggml_backend_buffer_get_size(anchor->buffer);
+            b.buf             = anchor->buffer;
+            b.data            = anchor->data;
+            b.buf_size        = cur_buf_size;
+            b.clobbered_slots = 0;
+            b.clobbered_zero  = false;
             devices[id].n_fill++;
+
+            // record top-of-buffer byte slices and persistent view_banks for prefill HWM checks & D2D hits
+            const char * base = (const char *) ggml_backend_buffer_get_base(b.buf);
+            b.bank_offset = (size_t) ((const char *) anchor->data - base);
+            b.slices.clear();
+            if (g.is_blob && g.blob_bank != nullptr) {
+                b.slices.push_back({ (size_t) ((const char *) g.blob_bank->data - base), g.blob_bytes, g.n_slots });
+            } else {
+                for (size_t ip = 0; ip < g.banks.size(); ++ip) {
+                    b.slices.push_back({ (size_t) ((const char *) g.banks[ip]->data - base), g.banks[ip]->nb[2], g.n_slots });
+                }
+            }
+            for (size_t ip = 0; ip < g.scale_banks.size(); ++ip) {
+                for (ggml_tensor * sb : g.scale_banks[ip]) {
+                    if (sb != nullptr) {
+                        const size_t stride = (size_t) (sb->ne[1] > 1 ? sb->nb[1] : sb->nb[0]);
+                        b.slices.push_back({ (size_t) ((const char *) sb->data - base), stride, g.n_slots });
+                    }
+                }
+            }
+            if (!b.ctx_views) {
+                b.ctx_views = init_ctx(g.banks.size());
+                b.view_banks.resize(g.banks.size(), nullptr);
+                for (size_t ip = 0; ip < g.banks.size(); ++ip) {
+                    const ggml_tensor * t = g.banks[ip];
+                    b.view_banks[ip] = ggml_new_tensor_3d(b.ctx_views.get(), t->type, t->ne[0], t->ne[1], t->ne[2]);
+                }
+            }
+            for (size_t ip = 0; ip < g.banks.size(); ++ip) {
+                const ggml_tensor * src_b = g.banks[ip];
+                ggml_tensor * vb = b.view_banks[ip];
+                vb->type   = src_b->type;
+                vb->buffer = b.buf;
+                vb->data   = src_b->data;
+                memcpy(vb->ne, src_b->ne, sizeof(vb->ne));
+                memcpy(vb->nb, src_b->nb, sizeof(vb->nb));
+            }
 
             const size_t offset = (const char *) first->data - (const char *) ggml_backend_buffer_get_base(first->buffer);
             LLAMA_LOG_DEBUG("%s: %s: filling the banks of %zu layers at offset %zu\n", __func__, ggml_backend_buft_name(devices[id].buft), g.layers.size(), offset);
@@ -4097,8 +4344,11 @@ struct llama_moe_cache::impl {
         }
         for (const device & d : devices) {
             if (d.borrow.ig >= 0) {
-                LLAMA_LOG_INFO("llama_moe_cache: %s compute buffer: %zu layers, %d slots, filled %lld times\n", ggml_backend_buft_name(d.buft),
-                    groups[d.borrow.ig].layers.size(), groups[d.borrow.ig].n_slots, (long long) d.n_fill);
+                LLAMA_LOG_INFO("llama_moe_cache: %s compute buffer: %zu layers, %d slots, filled %lld times (preserve full=%lld partial=%lld clobber=%lld, slots kept=%lld evicted=%lld)\n",
+                    ggml_backend_buft_name(d.buft),
+                    groups[d.borrow.ig].layers.size(), groups[d.borrow.ig].n_slots, (long long) d.n_fill,
+                    (long long) d.borrow.n_preserve_full, (long long) d.borrow.n_preserve_partial, (long long) d.borrow.n_clobber_full,
+                    (long long) d.borrow.slots_preserved, (long long) d.borrow.slots_evicted);
             }
         }
     }
@@ -5066,7 +5316,9 @@ bool llama_moe_cache::borrow_active() const {
 
 void llama_moe_cache::borrow_invalidate() {
     for (auto & d : pimpl->devices) {
-        d.borrow.buf = nullptr;
+        d.borrow.buf             = nullptr;
+        d.borrow.clobbered_slots = 0;
+        d.borrow.clobbered_zero  = false;
     }
 }
 

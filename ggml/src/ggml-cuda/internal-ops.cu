@@ -228,7 +228,7 @@ static __device__ int32_t cache_victim(const cache_state & st, const int il, con
 // one block, the list updates are serial
 static __global__ void cache_assign(
         const int32_t * ids_ptr, int32_t * dst_ptr, int32_t * carry, const cache_state st,
-        const int il, const int n_ids, const int n_tokens, const uint32_t share_q, const int n_zero, const int n_pinned) {
+        const int il, const int n_ids, const int n_tokens, const uint32_t share_q, const int n_zero, const int n_pinned, const float min_admit_crf) {
     const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
     int32_t       * GGML_CUDA_RESTRICT dst = dst_ptr;
 
@@ -320,16 +320,18 @@ static __global__ void cache_assign(
         }
 
         // with a share, part of the misses is left to the host once the cache is full, the carry keeps the share right on average
+        const bool full = *st.n_filled == st.n_slots;
+        const bool gate_cold = carry != nullptr && full && min_admit_crf > 0.0f && n > n_forced;
         int n_keep = n_forced;
         if (carry != nullptr) {
-            const uint64_t acc = (uint64_t) n*(*st.n_filled == st.n_slots ? share_q : 0) + (uint32_t) carry[il];
+            const uint64_t acc = (uint64_t) n*(full ? share_q : 0) + (uint32_t) carry[il];
             carry[il] = (int32_t) (acc & 0xffff);
             const int n_share = (int) min(acc >> 16, (uint64_t) n);
             n_keep = max(n_forced, n_share);
         }
-        if (n_keep > 0) {
+        if (n_keep > 0 || gate_cold) {
             // sort the pinned misses [n_forced .. n) by ascending CRF; forced unpinned misses stay in [0 .. n_forced)
-            if (n_keep > n_forced) {
+            if (n_keep > n_forced || gate_cold) {
                 const float * crf = st.crf + (int64_t) il*st.n_expert;
                 for (int i = n_forced + 1; i < n; ++i) {
                     const int32_t k = s_miss[i];
@@ -343,6 +345,14 @@ static __global__ void cache_assign(
                         s_miss[j] = s_miss[j - 1];
                     }
                     s_miss[j] = k;
+                }
+                if (gate_cold) {
+                    // 2-hit / CRF admission gate: keep cold misses (crf < min_admit_crf) on host instead of evicting VRAM + spending PCIe DMA
+                    int n_cold = 0;
+                    while (n_forced + n_cold < n && crf[s_uniq[s_miss[n_forced + n_cold]]] < min_admit_crf) {
+                        n_cold++;
+                    }
+                    n_keep = max(n_keep, n_forced + n_cold);
                 }
             }
             // each gets one of the n_zero slots after the cached ones that its tokens do not use yet;
@@ -505,12 +515,13 @@ static bool ggml_cuda_internal_cache_assign_supported(const ggml_tensor * op) {
 
     const ggml_tensor * carry = op->src[7];
     if (carry != nullptr) {
-        const int64_t share_q  = op->op_params[GGML_INTERNAL_OP_PARAMS + 3];
-        const int64_t n_zero   = op->op_params[GGML_INTERNAL_OP_PARAMS + 4];
-        const int64_t n_pinned = op->op_params[GGML_INTERNAL_OP_PARAMS + 5];
+        const int64_t share_q     = op->op_params[GGML_INTERNAL_OP_PARAMS + 3];
+        const int64_t n_zero      = op->op_params[GGML_INTERNAL_OP_PARAMS + 4];
+        const int64_t n_pinned    = op->op_params[GGML_INTERNAL_OP_PARAMS + 5];
+        const int64_t admit_milli = op->op_params[GGML_INTERNAL_OP_PARAMS + 6];
         if (carry->type != GGML_TYPE_I32 || !ggml_is_contiguous(carry) || ggml_nelements(carry) != st.n_layer ||
                 share_q < 0 || share_q > 65536 || n_zero < 0 || n_zero > 64 ||
-                n_pinned < 0 || n_pinned > st.n_expert || ggml_nrows(ids) > CUDA_CACHE_SHARE_MAX_TOKENS) {
+                n_pinned < 0 || n_pinned > st.n_expert || admit_milli < 0 || ggml_nrows(ids) > CUDA_CACHE_SHARE_MAX_TOKENS) {
             return false;
         }
     }
@@ -528,12 +539,13 @@ static void ggml_cuda_internal_cache_assign(ggml_backend_cuda_context & ctx, ggm
 
     const cache_state st = cache_state_init(dst, dst->src[1], dst->src[2], dst->src[3], dst->src[4], dst->src[5], dst->src[6]);
 
+    const float min_admit_crf = carry ? (float) dst->op_params[GGML_INTERNAL_OP_PARAMS + 6] * 0.001f : 0.0f;
     const ggml_cuda_kernel_launch_params launch_params(dim3(1), dim3(CUDA_CACHE_BLOCK_SIZE), ggml_cuda_internal_cache_assign_smem(dst), ctx.stream());
     ggml_cuda_kernel_launch(cache_assign, launch_params,
         (const int32_t *) ids->data, (int32_t *) dst->data, carry ? (int32_t *) carry->data : nullptr, st, il,
         (int) ggml_nelements(ids), (int) ggml_nrows(ids),
         (uint32_t) dst->op_params[GGML_INTERNAL_OP_PARAMS + 3], (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 4],
-        carry ? (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 5] : 0);
+        carry ? (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 5] : 0, min_admit_crf);
 }
 
 // few blocks: the source is read over the bus, more loads in flight do not make it faster

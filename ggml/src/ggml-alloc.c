@@ -509,7 +509,13 @@ struct ggml_gallocr {
     struct vbuffer ** buffers; // [n_buffers], pool->buffers
     uint64_t alloc_gen; // pool->gen at the last ggml_gallocr_alloc_graph, UINT64_MAX if none
     struct ggml_dyn_tallocr ** buf_tallocs; // [n_buffers]
+    size_t * buf_used_size; // [n_buffers] high-water mark of normal (non-tail) allocations in chunk 0
     int n_buffers;
+
+    int tail_leaf_start;
+    int tail_leaf_count;
+    int prev_tail_leaf_start;
+    int prev_tail_leaf_count;
 
     struct ggml_hash_set hash_set;
     struct hash_node * hash_values; // [hash_set.size]
@@ -568,6 +574,9 @@ ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs
 
     galloc->buf_tallocs = calloc(n_bufs, sizeof(struct ggml_dyn_tallocr *));
     GGML_ASSERT(galloc->buf_tallocs != NULL);
+
+    galloc->buf_used_size = calloc(n_bufs, sizeof(size_t));
+    GGML_ASSERT(galloc->buf_used_size != NULL);
 
     for (int i = 0; i < n_bufs; i++) {
         galloc->bufts[i] = bufts[i];
@@ -644,6 +653,7 @@ void ggml_gallocr_free(ggml_gallocr_t galloc) {
     free(galloc->hash_values);
     free(galloc->bufts);
     free(galloc->buf_tallocs);
+    free(galloc->buf_used_size);
     free(galloc->node_allocs);
     free(galloc->leaf_allocs);
     free(galloc);
@@ -783,6 +793,12 @@ static int get_node_buffer_id(const int * node_buffer_ids, int i) {
     return node_buffer_ids ? node_buffer_ids[i] : 0;
 }
 
+static bool ggml_gallocr_is_tail_leaf(ggml_gallocr_t galloc, int leaf_idx) {
+    return galloc->tail_leaf_count > 0 &&
+        leaf_idx >= galloc->tail_leaf_start &&
+        leaf_idx < galloc->tail_leaf_start + galloc->tail_leaf_count;
+}
+
 static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids) {
     // clear hash tables
     ggml_hash_set_reset(&galloc->hash_set);
@@ -792,7 +808,16 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
     // these may be tensors that the application is not using in the graph, but may still want to allocate for other purposes
     for (int i = 0; i < graph->n_leafs; i++) {
         struct ggml_tensor * leaf = graph->leafs[i];
-        ggml_gallocr_allocate_node(galloc, leaf, get_node_buffer_id(leaf_buffer_ids, i));
+        int buffer_id = get_node_buffer_id(leaf_buffer_ids, i);
+        if (ggml_gallocr_is_tail_leaf(galloc, i)) {
+            if (!ggml_gallocr_is_allocated(galloc, leaf) && !ggml_impl_is_view(leaf)) {
+                struct hash_node * hn = ggml_gallocr_hash_get(galloc, leaf);
+                hn->allocated = true;
+                hn->buffer_id = buffer_id;
+            }
+            continue;
+        }
+        ggml_gallocr_allocate_node(galloc, leaf, buffer_id);
     }
 
     // count number of children and views
@@ -914,6 +939,74 @@ static bool ggml_gallocr_reserve_n_impl(
 
     // allocate in hash table
     ggml_gallocr_alloc_graph_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids);
+
+    // record the high-water mark of normal (non-tail) allocations in chunk 0
+    for (int i = 0; i < galloc->n_buffers; i++) {
+        galloc->buf_used_size[i] = ggml_dyn_tallocr_max_size(galloc->buf_tallocs[i], 0);
+    }
+
+    // place tail leafs contiguously at the top of chunk 0, above normal_hwm
+    if (galloc->tail_leaf_count > 0) {
+        const int t_beg = galloc->tail_leaf_start;
+        const int t_end = MIN(galloc->tail_leaf_start + galloc->tail_leaf_count, graph->n_leafs);
+        for (int i = 0; i < galloc->n_buffers; i++) {
+            bool dup = false;
+            for (int j = 0; j < i; j++) {
+                if (galloc->buf_tallocs[j] == galloc->buf_tallocs[i]) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) {
+                continue;
+            }
+            struct ggml_dyn_tallocr * talloc = galloc->buf_tallocs[i];
+            const size_t align = talloc->alignment;
+            size_t tail_bytes = 0;
+            for (int l = t_beg; l < t_end; l++) {
+                struct ggml_tensor * leaf = graph->leafs[l];
+                if (leaf->view_src || leaf->data) {
+                    continue;
+                }
+                struct hash_node * hn = ggml_gallocr_hash_get(galloc, leaf);
+                if (hn->allocated && galloc->buf_tallocs[hn->buffer_id] == talloc) {
+                    const size_t sz = ggml_backend_buft_get_alloc_size(galloc->bufts[hn->buffer_id], leaf);
+                    tail_bytes += aligned_offset(NULL, sz, align);
+                }
+            }
+            if (tail_bytes == 0) {
+                continue;
+            }
+            if (talloc->n_chunks == 0) {
+                ggml_dyn_tallocr_new_chunk(talloc, tail_bytes);
+            }
+            const size_t normal_hwm = galloc->buf_used_size[i];
+            const size_t min_needed = aligned_offset(NULL, normal_hwm + tail_bytes, align);
+            const size_t cur_size   = galloc->buffers[i] ? ggml_vbuffer_chunk_size(galloc->buffers[i], 0) : 0;
+            size_t final_size       = MAX(cur_size, min_needed);
+            size_t off              = (final_size - tail_bytes) & ~(align - 1);
+            if (off < normal_hwm) {
+                final_size = min_needed;
+                off        = final_size - tail_bytes;
+            }
+            talloc->chunks[0]->max_size = MAX(talloc->chunks[0]->max_size, final_size);
+            for (int l = t_beg; l < t_end; l++) {
+                struct ggml_tensor * leaf = graph->leafs[l];
+                if (leaf->view_src || leaf->data) {
+                    continue;
+                }
+                struct hash_node * hn = ggml_gallocr_hash_get(galloc, leaf);
+                if (hn->allocated && galloc->buf_tallocs[hn->buffer_id] == talloc) {
+                    hn->addr.chunk  = 0;
+                    hn->addr.offset = off;
+                    const size_t sz = ggml_backend_buft_get_alloc_size(galloc->bufts[hn->buffer_id], leaf);
+                    off += aligned_offset(NULL, sz, align);
+                }
+            }
+        }
+    }
+    galloc->prev_tail_leaf_start = galloc->tail_leaf_start;
+    galloc->prev_tail_leaf_count = galloc->tail_leaf_count;
 
     // set the node_allocs from the hash table
     if (galloc->n_nodes < graph->n_nodes) {
@@ -1096,6 +1189,10 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
         }
     }
 
+    if (galloc->tail_leaf_start != galloc->prev_tail_leaf_start || galloc->tail_leaf_count != galloc->prev_tail_leaf_count) {
+        return true;
+    }
+
     if (galloc->n_nodes != graph->n_nodes) {
 #ifndef NDEBUG
         GGML_LOG_DEBUG("%s: graph has different number of nodes\n", __func__);
@@ -1207,6 +1304,21 @@ size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id) {
     }
 
     return ggml_vbuffer_size(galloc->buffers[buffer_id]);
+}
+
+ggml_backend_buffer_t ggml_gallocr_get_buffer(ggml_gallocr_t galloc, int buffer_id) {
+    GGML_ASSERT(buffer_id >= 0 && buffer_id < galloc->n_buffers);
+    return galloc->buffers[buffer_id] ? galloc->buffers[buffer_id]->chunks[0] : NULL;
+}
+
+size_t ggml_gallocr_get_used_size(ggml_gallocr_t galloc, int buffer_id) {
+    GGML_ASSERT(buffer_id >= 0 && buffer_id < galloc->n_buffers);
+    return galloc->buf_used_size[buffer_id];
+}
+
+void ggml_gallocr_set_tail_leafs(ggml_gallocr_t galloc, int start, int count) {
+    galloc->tail_leaf_start = start;
+    galloc->tail_leaf_count = count;
 }
 
 // utils

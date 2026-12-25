@@ -73,6 +73,13 @@ GGML_API bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph
 
 GGML_API size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id);
 
+// get the first chunk buffer and the high-water mark (excluding tail-allocated leafs) of chunk 0
+GGML_API ggml_backend_buffer_t ggml_gallocr_get_buffer   (ggml_gallocr_t galloc, int buffer_id);
+GGML_API size_t                ggml_gallocr_get_used_size(ggml_gallocr_t galloc, int buffer_id);
+
+// place leafs [start .. start + count) at the top of chunk 0 so normal allocations grow from 0 upward
+GGML_API void ggml_gallocr_set_tail_leafs(ggml_gallocr_t galloc, int start, int count);
+
 // create an allocator that allocates its graphs in the buffers of parent, the buffers grow to fit the graphs of the parent and of all its children
 // and are freed with the last of these allocators
 // graphs of allocators that share buffers must not be computed at the same time, the caller orders them
