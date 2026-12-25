@@ -100,6 +100,7 @@ struct common_device_memory_data {
     size_t  model_lazy; // part of model that is read on demand from the mapped file and not loaded (host only)
     uint32_t moe_borrow_n_tokens; // ubatches of up to this many tokens leave the compute buffer to the MoE cache, 0 if it is not lent (devices only)
     size_t  moe_borrow; // size of the experts that the MoE cache keeps in the compute buffer while only such ubatches run (devices only)
+    size_t  cuda_scratch; // estimated peak lazy CUDA VMM scratch pool (MMQ src1_q8_1 + cuBLAS/graph workspace) (devices only)
     bool    compute_shareable; // the context and one that is paired with it on the same devices (e.g. a draft context) use the same compute buffers
 };
 

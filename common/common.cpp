@@ -1362,6 +1362,7 @@ void common_moe_cache_fit(common_params & params) {
                             } else {
                                 m.mem[i].compute += mem_dft[j].compute;
                             }
+                            m.mem[i].cuda_scratch += mem_dft[j].cuda_scratch;
                         }
                     }
                 }
@@ -1391,13 +1392,17 @@ void common_moe_cache_fit(common_params & params) {
         }
         return (double) std::max<int64_t>(m.mem[i].free - (int64_t) (m.mem[i].model + m.mem[i].context), 1);
     };
+    // CUDA host-pinning GPU page-table overhead (~2 MiB VRAM per 1 GiB pinned host memory), filled once load_mode is chosen
+    int64_t pin_vram_overhead = 0;
     // what device i has left after the margin, and 64 MiB less so that --fit still sees the margin when the free memory moves a little
     // the free memory of an integrated GPU is the RAM, which the host weights need too
     // dft_own: a draft context does not share the compute buffers of the main context
     auto room_dev = [&](const measurement & m, size_t i, bool dft_own = false) {
         const auto & host = m.mem.back();
-        const int64_t shared = ggml_backend_dev_type(m.devs[i]) == GGML_BACKEND_DEVICE_TYPE_IGPU ? host_weights(m) + (int64_t) (host.context + host.compute) : 0;
-        return m.mem[i].free - used(m.mem[i]) - margin(i) - 64*MiB - shared - (dft_own ? m.dft_own[i] : 0);
+        const bool is_igpu = ggml_backend_dev_type(m.devs[i]) == GGML_BACKEND_DEVICE_TYPE_IGPU;
+        const int64_t shared = is_igpu ? host_weights(m) + (int64_t) (host.context + host.compute) : 0;
+        const int64_t pin_dev = is_igpu ? 0 : pin_vram_overhead;
+        return m.mem[i].free - used(m.mem[i]) - margin(i) - 64*MiB - shared - (int64_t) m.mem[i].cuda_scratch - pin_dev - (dft_own ? m.dft_own[i] : 0);
     };
     // the largest cache that leaves this on every device, an estimate: a size is checked with the cache in place, see fits
     auto room = [&](const measurement & m, bool dft_own = false) {
@@ -1641,6 +1646,25 @@ void common_moe_cache_fit(common_params & params) {
         params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_DIRECT_IO ||
         (has_ashlar_blobs && params.load_mode == LLAMA_LOAD_MODE_AUTO));
 
+    // On discrete CUDA GPUs, cudaHostRegisterMapped / pinned host buffers consume ~2 MiB of GPU VRAM
+    // per 1 GiB of pinned host memory (8-byte GPU PTE per 4 KiB host page) AFTER common_moe_cache_fit runs.
+    if (cuda && !igpu && !params.no_host && params.load_mode != LLAMA_LOAD_MODE_MMAP) {
+        size_t est_pinned = (size_t) std::max<int64_t>(host_model, 0);
+        if (params.load_mode == LLAMA_LOAD_MODE_AUTO) {
+            size_t ram_free_now  = 0;
+            size_t ram_total_now = 0;
+            ggml_backend_dev_memory(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), &ram_free_now, &ram_total_now);
+            const size_t ram_margin = 4ull * 1024 * (size_t) MiB;
+            const size_t pin_budget = params.moe_cache_pin_mib > 0
+                ? (params.moe_cache_pin_mib > SIZE_MAX / (size_t) MiB ? SIZE_MAX : params.moe_cache_pin_mib * (size_t) MiB)
+                : (ram_total_now / 2 > ram_margin ? ram_total_now / 2 - ram_margin : 0);
+            const size_t rem_free = ram_free_now > ram_margin ? ram_free_now - ram_margin : 0;
+            est_pinned = std::min({ est_pinned, pin_budget, rem_free });
+        }
+        const int64_t pte_bytes = (int64_t) (est_pinned / 512);
+        pin_vram_overhead = pte_bytes > 0 ? ((pte_bytes + 2*MiB - 1) / (2*MiB)) * (2*MiB) : 0;
+    }
+
     // CPU share: not chosen here, it stays 0. Whether the CPU helps with the misses depends on the machine (its RAM against the
     // link to the device, what the calls of the host cost) and is not measured here: scripts/moe-cache-tune.py measures it
     // the script is named while the cache holds less than half of the experts: with most of them cached a share only costs
@@ -1720,8 +1744,15 @@ void common_moe_cache_fit(common_params & params) {
         params.moe_cache_size = (size_t) size;
         if (m.devs.size() == 1) {
             const auto & d = m.mem[0];
-            line_size = string_format("%" PRId64 " (%" PRId64 " free - %" PRId64 " model - %" PRId64 " context - %" PRId64 " compute - %" PRId64 " margin - 72, at most the %" PRId64 " MiB of host weights)",
-                size/MiB, d.free/MiB, (int64_t) d.model/MiB, (int64_t) d.context/MiB, (int64_t) m_cache.mem[0].compute/MiB, margin(0)/MiB, host_model/MiB);
+            std::string extra_parts;
+            if (pin_vram_overhead > 0) {
+                extra_parts += string_format(" - %" PRId64 " pin", pin_vram_overhead/MiB);
+            }
+            if (m_cache.mem[0].cuda_scratch > 0) {
+                extra_parts += string_format(" - %" PRId64 " scratch", (int64_t) m_cache.mem[0].cuda_scratch/MiB);
+            }
+            line_size = string_format("%" PRId64 " (%" PRId64 " free - %" PRId64 " model - %" PRId64 " context - %" PRId64 " compute - %" PRId64 " margin%s - 72, at most the %" PRId64 " MiB of host weights)",
+                size/MiB, d.free/MiB, (int64_t) d.model/MiB, (int64_t) d.context/MiB, (int64_t) m_cache.mem[0].compute/MiB, margin(0)/MiB, extra_parts.c_str(), host_model/MiB);
         } else {
             line_size = string_format("%" PRId64 " (what %zu devices have free after the model, the context, the compute buffers and the margins)", size/MiB, m.devs.size());
         }

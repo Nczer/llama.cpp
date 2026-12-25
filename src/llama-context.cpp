@@ -5289,6 +5289,57 @@ size_t llama_context::moe_cache_borrow_size(ggml_backend_dev_t dev) const {
     return moe_cache ? moe_cache->borrow_size(dev) : 0;
 }
 
+size_t llama_context::cuda_pool_scratch_estimate(ggml_backend_dev_t dev) const {
+    if (dev == nullptr || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+        return 0;
+    }
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    if (reg == nullptr || strcmp(ggml_backend_reg_name(reg), "CUDA") != 0) {
+        return 0;
+    }
+
+    const auto & hparams = model.hparams;
+    const uint32_t il_beg = (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && hparams.n_layer_nextn > 0)
+        ? hparams.n_layer() : 0;
+    const uint32_t il_end = (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && hparams.n_layer_nextn > 0)
+        ? hparams.n_layer_all : hparams.n_layer();
+
+    uint32_t max_n_ff       = 0;
+    uint32_t max_n_ff_exp   = 0;
+    uint32_t max_n_exp_used = 0;
+    for (uint32_t il = il_beg; il < il_end; ++il) {
+        max_n_ff       = std::max(max_n_ff,       hparams.n_ff(il));
+        max_n_ff_exp   = std::max(max_n_ff_exp,   hparams.n_ff_exp(il));
+        max_n_exp_used = std::max(max_n_exp_used, hparams.n_expert_used(il));
+    }
+
+    const uint64_t ub     = cparams.n_ubatch;
+    const uint64_t n_embd = hparams.n_embd;
+
+    // ggml_cuda_mul_mat_q allocates src1_q8_1 lazily from ggml_cuda_pool_vmm (~144/128 = 9/8 B/elem)
+    const uint64_t dense_embd  = (ub * n_embd * 9) / 8;
+    const uint64_t dense_ff_nt = (model.arch == LLM_ARCH_NEMOCHONK) ? std::min<uint64_t>(ub, 8192) : ub;
+    const uint64_t dense_ff    = (dense_ff_nt * max_n_ff * 9) / 8;
+
+    int64_t moe_prefill_chunk = 4096;
+    if (const char * e = std::getenv("LLAMA_MOE_PREFILL_CHUNK"); e != nullptr && *e != '\0') {
+        moe_prefill_chunk = std::max<int64_t>(0, std::atoll(e));
+    }
+    const uint64_t moe_nt    = (moe_prefill_chunk > 0 && max_n_exp_used > 0) ? std::min<uint64_t>(ub, (uint64_t) moe_prefill_chunk) : ub;
+    const uint64_t moe_width = std::max<uint64_t>(n_embd, max_n_ff_exp);
+    const uint64_t moe_src1  = (hparams.n_expert > 0 && max_n_exp_used > 0)
+        ? ((moe_nt * max_n_exp_used * moe_width * 9) / 8)
+        : 0;
+
+    const uint64_t peak_src1 = std::max({ dense_embd, dense_ff, moe_src1 });
+    // cuBLAS/cuBLASLt workspace + MMQ tile/index scratch + CUDA graph capture overhead
+    const uint64_t aux = (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP || ub <= 1024)
+        ? (16ull << 20)
+        : (32ull << 20);
+    constexpr uint64_t vmm_gran = 2ull << 20;
+    return (size_t) (((peak_src1 + aux) + vmm_gran - 1) / vmm_gran * vmm_gran);
+}
+
 //
 // training
 //
@@ -6403,6 +6454,10 @@ llama_test_moe_cache_borrow_info llama_test_get_moe_cache_borrow_info(const stru
 
 size_t llama_get_moe_cache_borrow_size(const struct llama_context * ctx, ggml_backend_dev_t dev) {
     return ctx->moe_cache_borrow_size(dev);
+}
+
+size_t llama_get_cuda_pool_scratch_estimate(const struct llama_context * ctx, ggml_backend_dev_t dev) {
+    return ctx->cuda_pool_scratch_estimate(dev);
 }
 
 bool llama_get_compute_shareable(const struct llama_context * ctx) {

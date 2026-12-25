@@ -128,6 +128,7 @@ struct llama_device_memory_data {
     size_t model_lazy = 0; // part of mb.model that is read on demand from the mapped file and not loaded (host only)
     uint32_t moe_borrow_n_tokens = 0; // see llama_model_moe_cache_borrow_n_tokens (devices only)
     size_t moe_borrow = 0; // see llama_get_moe_cache_borrow_size (devices only)
+    size_t cuda_scratch = 0; // see llama_get_cuda_pool_scratch_estimate (devices only)
     bool compute_shareable = false; // see llama_get_compute_shareable
 };
 
@@ -154,6 +155,9 @@ LLAMA_API uint32_t llama_model_moe_cache_borrow_n_tokens(const struct llama_mode
 // size of the experts that the MoE cache of the context keeps in the compute buffer of dev while only small ubatches run, 0 if none
 // for a model that is loaded without allocations: of those that it would keep there
 LLAMA_API size_t llama_get_moe_cache_borrow_size(const struct llama_context * ctx, ggml_backend_dev_t dev);
+
+// estimated peak lazy CUDA VMM scratch pool (MMQ src1_q8_1 + cuBLAS/graph workspace) for dev, 0 for non-CUDA
+LLAMA_API size_t llama_get_cuda_pool_scratch_estimate(const struct llama_context * ctx, ggml_backend_dev_t dev);
 
 // whether the context and one that is paired with it (llama_context_params::ctx_other) on the same devices use the same compute buffers
 // e.g. a draft context and its target, false if the MoE cache keeps experts in them
