@@ -539,7 +539,7 @@ static void ggml_cuda_internal_cache_assign(ggml_backend_cuda_context & ctx, ggm
 
     const cache_state st = cache_state_init(dst, dst->src[1], dst->src[2], dst->src[3], dst->src[4], dst->src[5], dst->src[6]);
 
-    const float min_admit_crf = carry ? (float) dst->op_params[GGML_INTERNAL_OP_PARAMS + 6] * 0.001f : 0.0f;
+    const float min_admit_crf = carry ? (float) dst->op_params[GGML_INTERNAL_OP_PARAMS + 6] / 1000.0f : 0.0f;
     const ggml_cuda_kernel_launch_params launch_params(dim3(1), dim3(CUDA_CACHE_BLOCK_SIZE), ggml_cuda_internal_cache_assign_smem(dst), ctx.stream());
     ggml_cuda_kernel_launch(cache_assign, launch_params,
         (const int32_t *) ids->data, (int32_t *) dst->data, carry ? (int32_t *) carry->data : nullptr, st, il,

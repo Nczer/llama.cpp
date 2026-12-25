@@ -528,6 +528,7 @@ struct server_slot {
     // accepted tokens per draft position
     // not in server_slot_stats to avoid copying to every task result
     std::vector<uint64_t> n_accepted_per_pos;
+    std::deque<uint32_t>  spec_accept_hist;
 
     std::function<void(int /* id_slot */)>   callback_on_release;
     std::function<void(const server_slot &)> callback_on_reset; // called before reset()
@@ -572,6 +573,7 @@ struct server_slot {
         // note: callback_on_reset() must have run before this, see release()
         stats = {};
         n_accepted_per_pos.clear();
+        spec_accept_hist.clear();
 
         n_predict_max = -1;
 
@@ -1932,8 +1934,10 @@ private:
         double   prefill_tps      = 0.0;
         double   decode_tps       = 0.0;
         double   duration_s       = 0.0;
-        uint64_t draft_tokens     = 0;
-        uint64_t draft_accepted   = 0;
+        uint64_t draft_tokens      = 0;
+        uint64_t draft_accepted    = 0;
+        uint64_t draft_verif_steps = 0;
+        std::vector<uint64_t> accept_per_pos;
     };
     int64_t t_server_start_epoch_s = (int64_t) std::time(nullptr);
     uint64_t monitor_requests_total = 0;
@@ -3752,8 +3756,10 @@ private:
             rec.prefill_tps      = slot.stats.n_prompt_tps();
             rec.decode_tps       = slot.stats.n_gen_tps();
             rec.duration_s       = slot.stats.t_start > 0 ? slot.stats.t_elapsed_us() / 1e6 : 0.0;
-            rec.draft_tokens     = slot.stats.n_draft_tokens;
-            rec.draft_accepted   = slot.stats.n_draft_accepted;
+            rec.draft_tokens      = slot.stats.n_draft_tokens;
+            rec.draft_accepted    = slot.stats.n_draft_accepted;
+            rec.draft_verif_steps = slot.stats.n_draft_verif_steps;
+            rec.accept_per_pos    = slot.n_accepted_per_pos;
             monitor_requests_total++;
             monitor_recent_requests.push_front(std::move(rec));
             if (monitor_recent_requests.size() > 64) {
@@ -4930,8 +4936,20 @@ private:
                             const double el_s = slot.stats.t_elapsed_us() / 1e6;
                             if (el_s > 0.0) s_prefill_tps = (double) s_prompt_read / el_s;
                         }
-                        const uint64_t s_draft_tokens   = active ? slot.stats.n_draft_tokens   : (last_slot_req ? last_slot_req->draft_tokens   : 0ULL);
-                        const uint64_t s_draft_accepted = active ? slot.stats.n_draft_accepted : (last_slot_req ? last_slot_req->draft_accepted : 0ULL);
+                        const uint64_t s_draft_tokens      = active ? slot.stats.n_draft_tokens      : (last_slot_req ? last_slot_req->draft_tokens      : 0ULL);
+                        const uint64_t s_draft_accepted    = active ? slot.stats.n_draft_accepted    : (last_slot_req ? last_slot_req->draft_accepted    : 0ULL);
+                        const uint64_t s_draft_verif_steps = active ? slot.stats.n_draft_verif_steps : (last_slot_req ? last_slot_req->draft_verif_steps : 0ULL);
+                        json s_accept_per_pos = json::array();
+                        const auto & pos_vec = active ? slot.n_accepted_per_pos : (last_slot_req ? last_slot_req->accept_per_pos : slot.n_accepted_per_pos);
+                        for (uint64_t c : pos_vec) {
+                            s_accept_per_pos.push_back(c);
+                        }
+                        json s_accept_hist = json::array();
+                        if (active) {
+                            for (uint32_t w : slot.spec_accept_hist) {
+                                s_accept_hist.push_back(w);
+                            }
+                        }
 
                         size_t slot_ckpt_bytes = 0;
                         json slot_ckpt_pos = json::array();
@@ -4967,6 +4985,9 @@ private:
                             {"prefill_tps",       s_prefill_tps},
                             {"draft_tokens",      s_draft_tokens},
                             {"draft_accepted",    s_draft_accepted},
+                            {"draft_verif_steps", s_draft_verif_steps},
+                            {"accept_per_pos",    std::move(s_accept_per_pos)},
+                            {"accept_hist",       std::move(s_accept_hist)},
                         });
                     }
 
@@ -5075,8 +5096,9 @@ private:
                             {"decode_ms",        metrics.predict.time / 1000.0},
                             {"decode_avg_tps",   metrics.predict.n_per_second()},
                             {"prefill_avg_tps",  metrics.prompt.n_per_second()},
-                            {"draft_tokens",     metrics.n_draft_tokens},
-                            {"draft_accepted",   metrics.n_draft_accepted},
+                            {"draft_tokens",      metrics.n_draft_tokens},
+                            {"draft_accepted",    metrics.n_draft_accepted},
+                            {"draft_verif_steps", metrics.n_draft_verif_steps},
                         }},
                         {"cpu",  std::move(cpu_json)},
                         {"ram",  std::move(ram_json)},
@@ -5093,6 +5115,9 @@ private:
                             {"cache_idle_slots",   params_base.cache_idle_slots},
                             {"pool_cells_used",    live_kv_cells},
                             {"pool_cells_total",   n_ctx_total},
+                            {"tier_init_cells",    kv_tier_init_cells},
+                            {"tier_cur_cells",     kv_tier_cur_cells},
+                            {"tier_max_cells",     kv_tier_max_cells},
                             {"ram_limit_mib",      params_base.cache_ram_mib},
                             {"ram_states",         pc_states},
                             {"ram_tokens",         pc_tokens},
@@ -7262,6 +7287,10 @@ private:
             }
             for (size_t i = 0; i < n_accepted && i < n_accepted_per_pos.size(); ++i) {
                 n_accepted_per_pos[i]++;
+            }
+            slot.spec_accept_hist.push_back((uint32_t) (1 + n_accepted));
+            if (slot.spec_accept_hist.size() > 48) {
+                slot.spec_accept_hist.pop_front();
             }
 
             // add accepted tokens to the prompt

@@ -43,7 +43,7 @@ Builds on upstream [`docs/moe-cache.md`](moe-cache.md) with Ashlar-packed expert
   - **AVX-512 VNNI multi-token MXFP4 CPU pool:** accelerates host `serve()` execution for CPU-share and unpinned cold misses.
   - **Automatic Linux host pinning:** preserves mmap + automatic `cudaHostRegister` pinning under `--moe-cache-fit`, sized from `MemAvailable - 6 GiB` by default, or overridden with `--moe-cache-pin-mib N` (`0` = automatic default).
 - **Dynamic VRAM resize:** `llama_moe_cache_vram_resize()` shrinks/grows the MoE VRAM arena at runtime (used by `mmproj` on-demand/swap, coarse tiered KV sharing, and the `/vram` API).
-- **Coarse tiered KV ↔ MoE VRAM sharing (`--kv-tier-init N` / `kv-tier-init`):** starts physical KV (and indexer KV for hybrid-idx models like NemoChonk) at `N` cells instead of full `--ctx-size` (default `0` = disabled), giving the freed VRAM to the GPU MoE cache at startup. As active KV cells grow, the server automatically shrinks the MoE cache, doubles physical KV (`N → 2N → ... → n_ctx_slot`) via GPU D2D copy, and shrinks back down to reclaim MoE cache VRAM once large conversations clear. With `--kv-unified` (`kvu = true`), `N` is the shared pool across all `np` slots; without `kvu`, `N` is per-stream (`n_stream = np`).
+- **Coarse tiered KV ↔ MoE VRAM sharing (`--kv-tier-init N` / `kv-tier-init`) & `--fit-target` (`fitt = 128`):** starts physical KV (and indexer KV for hybrid-idx models like NemoChonk) at `N` cells instead of full `--ctx-size` (default `0` = disabled), giving the freed VRAM to the GPU MoE cache at startup. As active KV cells grow, the server automatically pre-shrinks the MoE cache (with a two-step overlap check when free VRAM is tight), doubles physical KV (`N → 2N → ... → n_ctx_slot`) via GPU D2D copy, and shrinks back down to reclaim MoE cache VRAM once large conversations clear. Pairing `--moe-cache-fit` with `fitt = 128` (instead of the `1024 MiB` default) reclaims ~`1.1 GiB` extra VRAM for the permanent MoE cache while staying OOM-safe across 64K→512K KV tier transitions. With `--kv-unified` (`kvu = true`), `N` is the shared pool across all `np` slots; without `kvu`, `N` is per-stream (`n_stream = np`).
 - **Draft-aware MoE fit:** handles fitting MoE cache when a draft context cannot be measured directly.
 
 ### Profiling, Packing & Calibration Workflow (Any MoE or Dense Model)
@@ -125,8 +125,8 @@ LLAMA_MOE_CACHE_TRACE=model.mct1 ./build/bin/llama-server -m /path/to/model.gguf
 - **Session affinity via `prompt_cache_key`:** pins requests with the same `prompt_cache_key` to their owned slot and protects owned slots from premature eviction.
 - **`server_vision_cache`:** caches both tokenized vision layouts and encoded vision embeddings in RAM keyed by media content ID, so multi-turn conversations that re-send images skip `mmproj` entirely.
 - **Monitoring & dynamic VRAM endpoints:**
-  - `GET /monitor` — live web monitoring dashboard.
-  - `GET /v1/status` — JSON status including KV, TPS, MoE cache tier map, and `mmproj` (`on_demand`, `vram_swap`, `dense_swapped`, `loaded`, `on_gpu`, `vram_held_mib`).
+  - `GET /monitor` — live web monitoring dashboard with permanent Hardware telemetry bar (GPU util/power/temp, System RAM breakdown, single-row CPU cores, Disk I/O), per-slot live speed & per-position Spec/MTP acceptance histograms (`tok/step` + recent accept ticks), physical KV tier badge & bar marker (`tier 64K / 512K`), and RAM Prompt Cache rows with session affinity badges.
+  - `GET /v1/status` — JSON status including KV (`tier_init_cells`, `tier_cur_cells`, `tier_max_cells`), per-slot Spec/MTP (`draft_verif_steps`, `accept_per_pos`, `accept_hist`), TPS, MoE cache tier map, and `mmproj` (`on_demand`, `vram_swap`, `dense_swapped`, `loaded`, `on_gpu`, `vram_held_mib`).
   - `GET /api/state/stream` — SSE stream of live server state.
   - `GET /vram` / `POST /vram` — inspect or dynamically adjust MoE cache VRAM reserve (`reserve_mib`, `device_idx`) at runtime.
 

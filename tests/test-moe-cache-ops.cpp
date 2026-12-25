@@ -9,6 +9,7 @@
 #include "gguf.h"
 #include "llama-cpp.h"
 #include "../src/llama-ext.h"
+#include "../src/llama-moe-cpu-mxfp4.h"
 
 #include <algorithm>
 #include <array>
@@ -1109,6 +1110,135 @@ static test_case borrow_case() {
     } };
 }
 
+static test_result test_mxfp4_prefill_tail_weighted(std::string & err) {
+    if (!llama_moe_mxfp4_pool::supported()) {
+        return TEST_NOT_SUPPORTED;
+    }
+
+    const int32_t n_in     = 128;
+    const int32_t n_ff     = 128;
+    const int32_t n_out    = 128;
+    const int32_t n_expert = 6;
+    const int32_t n_tok    = 7;
+
+    std::mt19937 rng(42);
+    std::uniform_real_distribution<float> dist(-0.75f, 0.75f);
+
+    std::vector<float> up_f32((size_t) n_in * n_ff * n_expert);
+    std::vector<float> down_f32((size_t) n_ff * n_out * n_expert);
+    std::vector<float> input((size_t) n_in * n_tok);
+    for (float & v : up_f32)   v = dist(rng);
+    for (float & v : down_f32) v = dist(rng);
+    for (float & v : input)    v = dist(rng);
+
+    const size_t up_row_bytes   = ggml_row_size(GGML_TYPE_MXFP4, n_in);
+    const size_t down_row_bytes = ggml_row_size(GGML_TYPE_MXFP4, n_ff);
+    std::vector<uint8_t> up_q(up_row_bytes * n_ff * n_expert);
+    std::vector<uint8_t> down_q(down_row_bytes * n_out * n_expert);
+    ggml_quantize_chunk(GGML_TYPE_MXFP4, up_f32.data(),   up_q.data(),   0, n_ff * n_expert,  n_in, nullptr);
+    ggml_quantize_chunk(GGML_TYPE_MXFP4, down_f32.data(), down_q.data(), 0, n_out * n_expert, n_ff, nullptr);
+
+    // Dequantize weights back to f32 for exact MXFP4 reference
+    const auto * traits = ggml_get_type_traits(GGML_TYPE_MXFP4);
+    std::vector<float> up_dq((size_t) n_in * n_ff * n_expert);
+    std::vector<float> down_dq((size_t) n_ff * n_out * n_expert);
+    for (int64_t r = 0; r < (int64_t) n_ff * n_expert; ++r) {
+        traits->to_float(up_q.data() + (size_t) r * up_row_bytes, up_dq.data() + (size_t) r * n_in, n_in);
+    }
+    for (int64_t r = 0; r < (int64_t) n_out * n_expert; ++r) {
+        traits->to_float(down_q.data() + (size_t) r * down_row_bytes, down_dq.data() + (size_t) r * n_ff, n_ff);
+    }
+
+    ggml_tensor w_up = {};
+    w_up.type  = GGML_TYPE_MXFP4;
+    w_up.ne[0] = n_in; w_up.ne[1] = n_ff; w_up.ne[2] = n_expert; w_up.ne[3] = 1;
+    w_up.nb[0] = ggml_type_size(GGML_TYPE_MXFP4);
+    w_up.nb[1] = up_row_bytes;
+    w_up.nb[2] = up_row_bytes * n_ff;
+    w_up.nb[3] = w_up.nb[2] * n_expert;
+    w_up.data  = up_q.data();
+
+    ggml_tensor w_down = {};
+    w_down.type  = GGML_TYPE_MXFP4;
+    w_down.ne[0] = n_ff; w_down.ne[1] = n_out; w_down.ne[2] = n_expert; w_down.ne[3] = 1;
+    w_down.nb[0] = ggml_type_size(GGML_TYPE_MXFP4);
+    w_down.nb[1] = down_row_bytes;
+    w_down.nb[2] = down_row_bytes * n_out;
+    w_down.nb[3] = w_down.nb[2] * n_expert;
+    w_down.data  = down_q.data();
+
+    // Grouped by expert_id; multiple experts accumulate onto overlapping local_tok slots
+    const std::vector<llama_moe_mxfp4_pair> pairs = {
+        { 0, 0, 0.35f }, { 0, 3, 0.60f }, { 0, 6, 0.25f },
+        { 2, 0, 0.65f }, { 2, 1, 0.50f }, { 2, 4, 0.80f },
+        { 4, 2, 1.00f }, { 4, 3, 0.40f },
+        { 5, 1, 0.50f }, { 5, 5, 0.90f }, { 5, 6, 0.75f },
+    };
+
+    llama_moe_mxfp4_pool pool;
+    for (float clamp : { 0.0f, 15.0f }) {
+        std::vector<float> ref((size_t) n_out * n_tok, 0.0f);
+        std::vector<float> hid(n_ff);
+        for (const auto & p : pairs) {
+            const float * x = input.data() + (size_t) p.local_tok * n_in;
+            const float * wu = up_dq.data() + (size_t) p.expert_id * n_ff * n_in;
+            const float * wd = down_dq.data() + (size_t) p.expert_id * n_out * n_ff;
+            for (int32_t j = 0; j < n_ff; ++j) {
+                float s = 0.0f;
+                for (int32_t i = 0; i < n_in; ++i) {
+                    s += wu[(size_t) j * n_in + i] * x[i];
+                }
+                if (clamp > 0.0f) {
+                    s = clamp * std::tanh(s / clamp);
+                }
+                s = s > 0.0f ? s * s : 0.0f;
+                hid[j] = s;
+            }
+            float * y = ref.data() + (size_t) p.local_tok * n_out;
+            for (int32_t r = 0; r < n_out; ++r) {
+                float s = 0.0f;
+                for (int32_t j = 0; j < n_ff; ++j) {
+                    s += wd[(size_t) r * n_ff + j] * hid[j];
+                }
+                y[r] += p.weight * s;
+            }
+        }
+
+        for (int32_t n_threads : { 1, 4 }) {
+            std::vector<float> out((size_t) n_out * n_tok, -123.0f);
+            llama_moe_mxfp4_weighted_spec ws = {};
+            ws.w_up       = &w_up;
+            ws.w_down     = &w_down;
+            ws.input      = input.data();
+            ws.pairs      = pairs.data();
+            ws.n_pairs    = (int32_t) pairs.size();
+            ws.output     = out.data();
+            ws.n_in       = n_in;
+            ws.n_ff       = n_ff;
+            ws.n_out      = n_out;
+            ws.n_tok      = n_tok;
+            ws.relu_clamp = clamp;
+            pool.run_weighted(ws, n_threads);
+
+            double err2 = 0.0;
+            double ref2 = 0.0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                const double d = (double) out[i] - (double) ref[i];
+                err2 += d * d;
+                ref2 += (double) ref[i] * (double) ref[i];
+            }
+            const double nmse = ref2 > 0.0 ? err2 / ref2 : err2;
+            if (!(nmse <= 1e-3)) {
+                err = "mxfp4 run_weighted (clamp=" + std::to_string(clamp) + ", threads=" + std::to_string(n_threads) +
+                    "): NMSE " + std::to_string(nmse);
+                return TEST_FAIL;
+            }
+        }
+    }
+
+    return TEST_OK;
+}
+
 int main(void) {
     ggml_backend_load_all();
     llama_backend_init();
@@ -1145,6 +1275,7 @@ int main(void) {
         cache_case(300, 1, 70, 8, 8, 3, 1, 1.0f,  8),
         cache_case(16,  2, 12, 4, 2, 1, 2, 0.75f, 4),
         cache_case(64,  2, 24, 8, 2, 2, 1, 0.5f,  8, 1.25f),
+        cache_case(64,  2, 24, 8, 2, 2, 1, 0.75f, 8, 1.5f),
 
         host_case(64,   8,  true),
         host_case(301,  5,  true),
@@ -1193,6 +1324,19 @@ int main(void) {
     }
 
     llama_backend_free();
+    {
+        std::string err;
+        const test_result r = test_mxfp4_prefill_tail_weighted(err);
+        if (r == TEST_OK) {
+            printf("Host AVX-512 MXFP4 pool\n  run_weighted (prefill tail): OK\n");
+            n_ok++;
+        } else if (r == TEST_FAIL) {
+            printf("Host AVX-512 MXFP4 pool\n  run_weighted (prefill tail): FAIL\n    %s\n", err.c_str());
+            n_fail++;
+        } else {
+            printf("Host AVX-512 MXFP4 pool\n  run_weighted (prefill tail): skipped (not supported)\n");
+        }
+    }
     printf("%d passed, %d failed\n", n_ok, n_fail);
 
     return n_fail == 0 ? 0 : 1;

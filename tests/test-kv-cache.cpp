@@ -275,6 +275,83 @@ int main() {
         }
     }
 
+    // Coarse tiered KV resize (grow, shrink-rejection when occupied, and shrink after seq_rm)
+    {
+        std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+        init_model(*model, 2);
+
+        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, true, 16, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+        GGML_ASSERT(kv.get_size() == 16);
+
+        // kv_bytes_for_size reports non-host (VRAM) KV bytes; host-only CPU cache returns 0
+        GGML_ASSERT(kv.kv_bytes_for_size(16) == 0);
+        GGML_ASSERT(kv.kv_bytes_for_size(32) == 0);
+
+        auto add = [&](llama_seq_id seq_id, llama_pos pos) {
+            llama_token  token      = (llama_token) (100 + pos);
+            int32_t      n_seq_id   = 1;
+            llama_seq_id seq_ids[1] = { seq_id };
+            llama_seq_id * seq_id_ptr = seq_ids;
+            int32_t      seq_idx[LLAMA_MAX_SEQ];
+            int8_t       output     = 1;
+            std::fill(seq_idx, seq_idx + LLAMA_MAX_SEQ, -1);
+            seq_idx[seq_id] = 0;
+
+            llama_ubatch ubatch = {};
+            ubatch.b_equal_seqs = 1;
+            ubatch.n_tokens     = 1;
+            ubatch.n_seq_tokens = 1;
+            ubatch.n_seqs       = 1;
+            ubatch.n_seqs_unq   = 1;
+            ubatch.n_pos        = 1;
+            ubatch.token        = &token;
+            ubatch.pos          = &pos;
+            ubatch.n_seq_id     = &n_seq_id;
+            ubatch.seq_id       = &seq_id_ptr;
+            ubatch.seq_id_unq   = seq_ids;
+            ubatch.seq_idx      = seq_idx;
+            ubatch.output       = &output;
+
+            const auto sinfo = kv.find_slot(ubatch, false);
+            if (sinfo.empty()) {
+                return false;
+            }
+            kv.apply_ubatch(sinfo, ubatch);
+            return true;
+        };
+
+        for (llama_pos pos = 0; pos < 12; ++pos) {
+            GGML_ASSERT(add(0, pos));
+        }
+        kv.seq_cp(0, 1, 0, 6);
+        GGML_ASSERT(kv.seq_pos_min(0) == 0 && kv.seq_pos_max(0) == 11);
+        GGML_ASSERT(kv.seq_pos_min(1) == 0 && kv.seq_pos_max(1) == 5);
+
+        // Grow 16 -> 32 and verify existing sequence metadata is preserved and new cells are usable
+        GGML_ASSERT(kv.resize_kv(32));
+        GGML_ASSERT(kv.get_size() == 32);
+        GGML_ASSERT(kv.seq_pos_min(0) == 0 && kv.seq_pos_max(0) == 11);
+        GGML_ASSERT(kv.seq_pos_min(1) == 0 && kv.seq_pos_max(1) == 5);
+
+        for (llama_pos pos = 12; pos < 24; ++pos) {
+            GGML_ASSERT(add(0, pos));
+        }
+        GGML_ASSERT(kv.seq_pos_max(0) == 23);
+
+        // Shrinking below active cells (>= 16) must be rejected cleanly without corrupting state
+        GGML_ASSERT(!kv.resize_kv(16));
+        GGML_ASSERT(kv.get_size() == 32);
+        GGML_ASSERT(kv.seq_pos_max(0) == 23);
+
+        // Free high positions and shrink 32 -> 16
+        GGML_ASSERT(kv.seq_rm(0, 8, -1));
+        GGML_ASSERT(kv.resize_kv(16));
+        GGML_ASSERT(kv.get_size() == 16);
+        GGML_ASSERT(kv.seq_pos_min(0) == 0 && kv.seq_pos_max(0) == 7);
+        GGML_ASSERT(kv.seq_pos_min(1) == 0 && kv.seq_pos_max(1) == 5);
+    }
+
     llama_backend_free();
     return 0;
 }

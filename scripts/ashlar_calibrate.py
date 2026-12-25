@@ -838,6 +838,7 @@ def build_server_args(
     draft_n_max: Optional[int],
     extra_args: Sequence[str],
     include_mmproj: bool = False,
+    fit_target_mib: int = 128,
 ) -> List[str]:
     args = [
         server_bin,
@@ -863,6 +864,8 @@ def build_server_args(
         args += ["-mm", model.mmproj_path, "--mmproj-offload", "swap"]
     if model.regime == "moe-cached":
         args.append("--moe-cache-fit")
+        if fit_target_mib > 0:
+            args += ["--fit-target", str(fit_target_mib)]
         if cpu_share is not None:
             args += ["--moe-cache-cpu-share", f"{cpu_share:g}"]
         if pin_mib is not None and pin_mib > 0:
@@ -905,6 +908,7 @@ def collect_routing_trace(
     kv_tier_init: int,
     extra_args: Sequence[str],
     quick: bool,
+    fit_target_mib: int = 128,
 ) -> Path:
     trace_path = out_dir / "profile.mct1"
     log_path = out_dir / "phase1_profile.log"
@@ -929,6 +933,7 @@ def collect_routing_trace(
         kv_tier_init=kv_tier_init,
         draft_n_max=None,
         extra_args=extra_args,
+        fit_target_mib=fit_target_mib,
     )
     env = os.environ.copy()
     env["LLAMA_MOE_CACHE_TRACE"] = str(trace_path)
@@ -1015,6 +1020,7 @@ def run_sweep_point(
     extra_args: Sequence[str],
     quick: bool,
     stochastic_decode: bool = False,
+    fit_target_mib: int = 128,
 ) -> dict:
     json_path = out_dir / f"sweep_{tag}.json"
     log_path = out_dir / f"sweep_{tag}.log"
@@ -1042,6 +1048,7 @@ def run_sweep_point(
         kv_tier_init=kv_tier_init,
         draft_n_max=draft_n_max,
         extra_args=extra_args,
+        fit_target_mib=fit_target_mib,
     )
     env = os.environ.copy()
     env["LLAMA_PREFILL_PROFILE"] = "1"
@@ -1169,6 +1176,7 @@ def build_config_snippet(
     kv_tier_init: int,
     best_draft_n: Optional[int],
     best_metrics: Optional[dict],
+    fit_target_mib: int = 128,
 ) -> str:
     lines = [f"[{section_name}]"]
     if best_metrics:
@@ -1204,6 +1212,8 @@ def build_config_snippet(
             lines.append(f"kv-tier-init = {kv_tier_init}")
         lines.append("fit = off")
         lines.append("moe-cache-fit = true")
+        if fit_target_mib > 0:
+            lines.append(f"fitt = {fit_target_mib}")
         if best_share is not None:
             lines.append(f"moe-cache-cpu-share = {best_share:g}")
         if rec_pin_mib is not None and rec_pin_mib > 0:
@@ -1260,6 +1270,7 @@ def main() -> None:
     ap.add_argument("--ctk", default="q8_0", help="KV cache K type (default: q8_0)")
     ap.add_argument("--ctv", default="q8_0", help="KV cache V type (default: q8_0)")
     ap.add_argument("--kv-tier-init", type=int, default=-1, help="Initial KV tier cells (-1 = auto: 65536 if MoE & ctx>=131072, 0 = off)")
+    ap.add_argument("--fit-target", type=int, default=128, help="Free VRAM headroom MiB for --moe-cache-fit (default: 128)")
     ap.add_argument("--max-pin-mib", type=int, default=0, help="Max host RAM MiB to pin for MoE experts (0 = auto ~65%% RAM)")
     ap.add_argument("--pack-out", default=None, help="Optional output .ashlar/ directory to pack+permute after Phase 1 before running Phase 2")
     ap.add_argument("--profile", nargs="+", default=None, help="Reuse existing MCT1/MCWP1 routing profile(s) instead of running Phase 1 trace")
@@ -1385,6 +1396,7 @@ def main() -> None:
                 kv_tier_init=kv_tier_init,
                 extra_args=args.extra_arg,
                 quick=args.quick,
+                fit_target_mib=args.fit_target,
             )
             trace_paths = [tp]
 
@@ -1443,6 +1455,7 @@ def main() -> None:
             kv_tier_init=kv_tier_init,
             best_draft_n=draft_n_grid[0] if draft_n_grid else None,
             best_metrics=None,
+            fit_target_mib=args.fit_target,
         )
         (out_dir / "config_snippet.ini").write_text(snippet, encoding="utf-8")
         print("\n=== Recommended config.ini (Phase 1 only) ===\n" + snippet)
@@ -1479,6 +1492,7 @@ def main() -> None:
                     draft_n_max=best_draft_n,
                     extra_args=args.extra_arg,
                     quick=args.quick,
+                    fit_target_mib=args.fit_target,
                 )
                 ub_runs.append(r)
             except Exception as e:
@@ -1518,6 +1532,7 @@ def main() -> None:
                 draft_n_max=best_draft_n,
                 extra_args=args.extra_arg,
                 quick=args.quick,
+                fit_target_mib=args.fit_target,
             )
             share_runs.append(r)
         sweep_results["share"] = share_runs
@@ -1572,6 +1587,7 @@ def main() -> None:
                 extra_args=args.extra_arg,
                 quick=args.quick,
                 stochastic_decode=True,
+                fit_target_mib=args.fit_target,
             )
             draft_runs.append(r)
         sweep_results["draft_n"] = draft_runs
@@ -1647,6 +1663,7 @@ def main() -> None:
         kv_tier_init=kv_tier_init,
         best_draft_n=best_draft_n,
         best_metrics=best_metrics,
+        fit_target_mib=args.fit_target,
     )
 
     report = {
@@ -1663,6 +1680,7 @@ def main() -> None:
             "ub": best_ub,
             "moe_cache_pin_mib": rec_pin_mib,
             "moe_cache_cpu_share": best_share,
+            "fit_target_mib": args.fit_target if model.regime == "moe-cached" else None,
             "kv_tier_init": kv_tier_init,
             "spec_draft_n_max": best_draft_n,
         },

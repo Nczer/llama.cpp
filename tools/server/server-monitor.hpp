@@ -928,8 +928,12 @@ main {
 .scard-xl small { font: 400 12px/1 var(--lm-mono); color: var(--fg-3); margin-left: 5px; letter-spacing: 0; }
 .scard.idle .scard-xl { color: var(--fg-2); }
 
-.sbar { display: flex; height: 7px; border-radius: 3px; overflow: hidden; background: var(--surface-2); }
+.sbar { position: relative; display: flex; height: 7px; border-radius: 3px; overflow: hidden; background: var(--surface-2); }
 .sbar i { display: block; height: 100%; transition: width .4s ease; }
+.sbar .sbar-mark {
+  position: absolute; top: 0; bottom: 0; width: 2px;
+  background: var(--fg); opacity: .75; pointer-events: none;
+}
 
 .pos-hist { display: flex; align-items: flex-end; gap: 5px; height: 34px; padding-top: 4px; }
 .pos-col { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 3px; height: 100%; justify-content: flex-end; }
@@ -958,27 +962,31 @@ main {
 .kv-blk { display: flex; flex-direction: column; gap: 7px; min-width: 0; }
 .kv-states { display: flex; flex-direction: column; gap: 5px; margin-top: 4px; }
 .kv-state-row {
-  display: flex; flex-direction: column; gap: 2px;
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
   padding: 5px 8px; border-radius: 5px; background: var(--surface);
   border: 1px solid var(--line-soft); font: 400 11px/1.3 var(--lm-mono); color: var(--fg-2);
-}
-.kv-state-top {
-  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
-}
-.kv-state-prev {
-  font: 400 11px/1.3 var(--lm-font); color: var(--fg-3);
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .kv-state-row b { color: var(--fg); font-weight: 500; }
 .kv-state-row .kv-st-id { color: var(--fg-3); min-width: 18px; }
 .kv-state-row .kv-st-aff {
-  padding: 1px 5px; border-radius: 3px; background: var(--accent-tint); color: var(--fg);
-  max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  padding: 1px 6px; border-radius: 3px; background: var(--accent-tint); color: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+  max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .kv-state-row .kv-st-slot {
   padding: 1px 5px; border-radius: 3px; background: var(--surface-2); color: var(--fg-3);
 }
 .kv-state-row .kv-st-age { margin-left: auto; color: var(--fg-3); }
+.kv-tier-badge {
+  display: inline-flex; align-items: center; margin-left: 6px; padding: 1px 6px;
+  border-radius: 4px; background: var(--surface-2); border: 1px solid var(--line-soft);
+  font: 500 10px/1.2 var(--lm-mono); color: var(--fg-2); letter-spacing: 0; text-transform: none;
+}
+.kv-tier-badge.expanded {
+  background: var(--info-tint, color-mix(in srgb, var(--info) 16%, transparent));
+  border-color: color-mix(in srgb, var(--info) 38%, transparent);
+  color: var(--info);
+}
 .kv-slot-leg { display: flex; flex-wrap: wrap; gap: 6px 12px; margin-top: 2px; font: 400 11px/1.3 var(--lm-mono); color: var(--fg-3); }
 .kv-slot-leg span { display: inline-flex; align-items: center; gap: 5px; }
 .kv-slot-leg i { width: 7px; height: 7px; border-radius: 2px; display: inline-block; }
@@ -1904,7 +1912,7 @@ function renderSlots(d) {
       <div class="scard-hd">
         <b>Slot ${s.id}</b>
         <span class="phase-pill ${pCls}">${isBusy ? '<i class="pdot"></i>' : ''}${esc(pLabel)}</span>
-        ${s.session_id ? `<span class="sess-pill pinned" title="Session KV affinity pinned to Slot ${s.id}: ${esc(s.session_id)}${s.preview ? '\n' + esc(s.preview) : ''}">affinity: ${esc(shortSess(s.session_id))}</span>` : (s.preview && kvTok > 0 ? `<span class="sess-pill" title="${esc(s.preview)}">${esc(s.preview.length > 32 ? s.preview.slice(0, 32) + '…' : s.preview)}</span>` : '')}
+        ${s.session_id ? `<span class="sess-pill pinned" title="Session KV affinity pinned to Slot ${s.id}: ${esc(s.session_id)}">affinity: ${esc(shortSess(s.session_id))}</span>` : ''}
         ${!isBusy && kvTok > 0 ? '<span class="phase-pill answering" title="Idle slot keeps its KV in VRAM — next request for this session resumes instantly">kv held</span>' : ''}
         ${!isBusy && kvTok === 0 && ckCnt === 0 && (s.prompt_total || 0) > 0 ? '<span class="phase-pill idle" title="KV evicted to the RAM prompt cache; restored on the next request">kv → ram</span>' : ''}
       </div>
@@ -1991,35 +1999,44 @@ function renderSlots(d) {
   const slotLegHtml = details.map((s, idx) => {
     const col = slotPalette[idx % slotPalette.length];
     const tokStr = (s.kv_tokens || 0) > 0 ? (ctxfmt(s.kv_tokens) || fmt(s.kv_tokens)) : '0';
-    const tagStr = s.session_id ? ` · ${esc(shortSess(s.session_id))}` : (s.preview && (s.kv_tokens || 0) > 0 ? ` · “${esc(s.preview.length > 22 ? s.preview.slice(0, 22) + '…' : s.preview)}”` : '');
+    const tagStr = s.session_id ? ` · ${esc(shortSess(s.session_id))}` : '';
     const tipParts = [`Slot ${s.id}: ${fmt(s.kv_tokens || 0)} tok`];
     if (s.session_id) tipParts.push(`affinity ${s.session_id}`);
-    if (s.preview) tipParts.push(s.preview);
     return `<span title="${esc(tipParts.join(' · '))}"><i style="background:${col}"></i>S${s.id} <b>${tokStr}</b>${tagStr}</span>`;
   }).join('');
+
+  const tierInit = kv.tier_init_cells || 0;
+  const tierCur  = kv.tier_cur_cells || 0;
+  const tierMax  = kv.tier_max_cells || 0;
+  const hasTier  = tierCur > 0 && tierMax > tierInit;
+  const tierBadge = hasTier
+    ? `<span class="kv-tier-badge${tierCur > tierInit ? ' expanded' : ''}" title="Physical KV tier: ${fmt(tierCur)} / ${fmt(tierMax)} cells (init ${ctxfmt(tierInit) || fmt(tierInit)})">tier ${ctxfmt(tierCur) || fmt(tierCur)} / ${ctxfmt(tierMax) || fmt(tierMax)}</span>`
+    : '';
+  const tierMark = hasTier && poolTot > 0 && tierCur < poolTot
+    ? `<span class="sbar-mark" style="left:${Math.min(100, (100 * tierCur) / poolTot).toFixed(2)}%" title="Physical KV tier cap: ${fmt(tierCur)} cells"></span>`
+    : '';
 
   const statesHtml = states.length
     ? `<div class="kv-states">${states.slice(0, 8).map((st, idx) => {
         const aff = st.session_id
-          ? `<span class="kv-st-aff" title="Session affinity: ${esc(st.session_id)}">${esc(shortSess(st.session_id))}</span>`
-          : (st.slot_id >= 0 ? `<span class="kv-st-slot" title="Saved from Slot ${st.slot_id}">S${st.slot_id}</span>` : '');
+          ? `<span class="kv-st-aff" title="Session affinity: ${esc(st.session_id)}">affinity: ${esc(shortSess(st.session_id))}</span>`
+          : '';
+        const slotTag = st.slot_id >= 0
+          ? `<span class="kv-st-slot" title="Saved from Slot ${st.slot_id}">S${st.slot_id}</span>`
+          : '';
         const age = st.t_saved_s ? `<span class="kv-st-age">${ageFmt(st.t_saved_s)}</span>` : '';
-        const prev = st.preview ? `<div class="kv-state-prev">${esc(st.preview)}</div>` : '';
         const tip = [
           `KV ${mb(st.data_bytes || 0, 1)} MiB + Checkpoints ${mb(st.ckpt_bytes || 0, 1)} MiB`,
           st.session_id ? `affinity: ${st.session_id}` : '',
           st.preview || ''
         ].filter(Boolean).join('\n');
         return `<div class="kv-state-row" title="${esc(tip)}">
-          <div class="kv-state-top">
-            <span class="kv-st-id">#${idx + 1}</span>
-            <b>${ctxfmt(st.tokens) || fmt(st.tokens)}</b>
-            <span>${mb(st.bytes || 0, 0)} MiB</span>
-            <span>${st.checkpoints} ckpt</span>
-            ${aff}
-            ${age}
-          </div>
-          ${prev}
+          <span class="kv-st-id">#${idx + 1}</span>
+          <b>${ctxfmt(st.tokens) || fmt(st.tokens)}</b>
+          <span>${mb(st.bytes || 0, 0)} MiB</span>
+          <span>${st.checkpoints} ckpt</span>
+          ${aff}${slotTag}
+          ${age}
         </div>`;
       }).join('')}${states.length > 8 ? `<div class="muted small mono">+${states.length - 8} more in RAM</div>` : ''}</div>`
     : `<div class="muted small mono">No evicted KV states in RAM</div>`;
@@ -2027,13 +2044,14 @@ function renderSlots(d) {
   kvEl.innerHTML = `
     <div class="kv-blk">
       <div class="sec-hd" style="margin:0">
-        <h3>KV Pool ${kv.unified ? '(-kvu)' : ''}</h3>
+        <h3>KV Pool ${kv.unified ? '(-kvu)' : ''}${tierBadge}</h3>
         <span>${fmt(poolUsed)} / ${poolTot ? ctxfmt(poolTot) : '–'} (${poolPct.toFixed(1)}%)</span>
       </div>
-      <div class="sbar" style="height:7px">${slotSegsHtml}</div>
+      <div class="sbar" style="height:7px">${slotSegsHtml}${tierMark}</div>
       ${slotLegHtml ? `<div class="kv-slot-leg">${slotLegHtml}</div>` : ''}
       <dl class="kv-sm">
         <div><dt>Mode</dt><dd>${kv.unified ? 'Unified' : 'Per-slot'}${kv.cache_idle_slots ? ' · cache-idle-slots' : ''}</dd></div>
+        ${hasTier ? `<div><dt>Physical KV tier</dt><dd><b>${ctxfmt(tierCur) || fmt(tierCur)}</b> / ${ctxfmt(tierMax) || fmt(tierMax)} (init ${ctxfmt(tierInit) || fmt(tierInit)})</dd></div>` : ''}
         <div><dt>Total KV+Ckpt RAM</dt><dd><b>${totKvRamMib >= 1024 ? (totKvRamMib / 1024).toFixed(2) + ' GiB' : fmt(totKvRamMib, 1) + ' MiB'}</b></dd></div>
       </dl>
     </div>
@@ -2329,15 +2347,20 @@ function applyStatus(d) {
   $('dec-phase').textContent = nGen > 1 ? `${nGen} slots \u00b7 total`
     : (isDecoding ? 'live' : (totals.decode_avg_tps > 0 ? 'run avg' : ''));
 
+  const activeSlot = slotDetails.find((s) => s.state === 'generating') || slotDetails[0];
+
   const decSubs = [];
   if (totals.decode_avg_tps > 0) decSubs.push(`avg <b>${fmt(totals.decode_avg_tps, 1)}</b>`);
-  if (totals.draft_tokens > 0) {
-    const acc = (100 * totals.draft_accepted) / totals.draft_tokens;
-    const tps = totals.draft_verif_steps > 0 ? (1.0 + totals.draft_accepted / totals.draft_verif_steps) : null;
+  const mtpTok = totals.draft_tokens > 0 ? totals.draft_tokens : ((activeSlot && activeSlot.draft_tokens) || 0);
+  const mtpAcc = totals.draft_tokens > 0 ? totals.draft_accepted : ((activeSlot && activeSlot.draft_accepted) || 0);
+  const mtpSteps = totals.draft_tokens > 0 ? (totals.draft_verif_steps || 0) : ((activeSlot && activeSlot.draft_verif_steps) || 0);
+  if (mtpTok > 0) {
+    const acc = (100 * mtpAcc) / mtpTok;
+    const tps = mtpSteps > 0 ? (1.0 + mtpAcc / mtpSteps) : null;
     decSubs.push(`MTP <b>${acc.toFixed(1)}%</b>${tps ? ` (${tps.toFixed(2)} tok/step)` : ''}`);
   }
   if (sleep.kv_states_saved > 0) decSubs.push(`RAM KV <b>${fmt(sleep.kv_cache_mib, 0)} MiB</b>`);
-  $('dec-sub').innerHTML = decSubs.length ? decSubs.join(' · ') : 'Waiting for first request';
+  $('dec-sub').innerHTML = decSubs.length ? decSubs.join(' · ') : (isDecoding ? 'Active decode' : (nPre > 0 || state === 'reading' ? 'Prefilling prompt' : 'Waiting for first request'));
 
   pushArr(hist.dec, isDecoding ? (live.decode_tps || 0) : 0);
   const pDec = buildPath(hist.dec, 240, 84, 0);
@@ -2346,7 +2369,6 @@ function applyStatus(d) {
   $('dec-tk-top').textContent = pDec.top > 1 ? `${fmt(pDec.top, 0)}` : '';
 
   // Overlay active slot's recent accept-window ticks on hero decode chart
-  const activeSlot = slotDetails.find((s) => s.state === 'generating') || slotDetails[0];
   const ah = (activeSlot && Array.isArray(activeSlot.accept_hist)) ? activeSlot.accept_hist : [];
   if (ah.length) {
     const maxW = Math.max(4, ...ah);
@@ -2790,15 +2812,27 @@ function renderToolsPane(req) {
   const totKvRamMib = (kv.total_kv_ram_bytes || 0) / (1024 * 1024);
   const states = Array.isArray(kv.states) ? kv.states : [];
 
+  const tierInit = kv.tier_init_cells || 0;
+  const tierCur  = kv.tier_cur_cells || 0;
+  const tierMax  = kv.tier_max_cells || 0;
+  const hasTier  = tierCur > 0 && tierMax > tierInit;
+  const tierBadge = hasTier
+    ? `<span class="kv-tier-badge${tierCur > tierInit ? ' expanded' : ''}">tier ${ctxfmt(tierCur) || fmt(tierCur)} / ${ctxfmt(tierMax) || fmt(tierMax)}</span>`
+    : '';
+  const tierMark = hasTier && poolTot > 0 && tierCur < poolTot
+    ? `<span class="sbar-mark" style="left:${Math.min(100, (100 * tierCur) / poolTot).toFixed(2)}%"></span>`
+    : '';
+
   kvEl.innerHTML = `
     <div class="kv-blk">
       <div class="sec-hd" style="margin:0">
-        <h3>KV Pool ${kv.unified ? '(-kvu)' : ''}</h3>
+        <h3>KV Pool ${kv.unified ? '(-kvu)' : ''}${tierBadge}</h3>
         <span>${fmt(poolUsed)} / ${poolTot ? ctxfmt(poolTot) : '–'} (${poolPct.toFixed(1)}%)</span>
       </div>
-      <div class="sbar" style="height:7px"><i style="width:${poolPct.toFixed(2)}%;background:var(--accent)"></i></div>
+      <div class="sbar" style="height:7px"><i style="width:${poolPct.toFixed(2)}%;background:var(--accent)"></i>${tierMark}</div>
       <dl class="kv-sm">
         <div><dt>Mode</dt><dd>${kv.unified ? 'Unified' : 'Per-slot'}${kv.cache_idle_slots ? ' · cache-idle-slots' : ''}</dd></div>
+        ${hasTier ? `<div><dt>Physical KV tier</dt><dd><b>${ctxfmt(tierCur) || fmt(tierCur)}</b> / ${ctxfmt(tierMax) || fmt(tierMax)} (init ${ctxfmt(tierInit) || fmt(tierInit)})</dd></div>` : ''}
         <div><dt>Total KV+Ckpt RAM</dt><dd><b>${totKvRamMib >= 1024 ? (totKvRamMib / 1024).toFixed(2) + ' GiB' : fmt(totKvRamMib, 1) + ' MiB'}</b></dd></div>
       </dl>
     </div>
@@ -2812,10 +2846,10 @@ function renderToolsPane(req) {
         <div><dt>Saved states</dt><dd><b>${fmt(kv.ram_states || 0)}</b> (${fmt(kv.ram_tokens || 0)} tok)</dd></div>
       </dl>
       ${states.length ? `<div class="kv-states">${states.slice(0, 8).map((st, idx) => {
-        const aff = st.session_id ? `<span class="kv-st-aff">${esc(shortSess(st.session_id))}</span>` : (st.slot_id >= 0 ? `<span class="kv-st-slot">S${st.slot_id}</span>` : '');
-        const prev = st.preview ? `<div class="kv-state-prev">${esc(st.preview)}</div>` : '';
+        const aff = st.session_id ? `<span class="kv-st-aff">affinity: ${esc(shortSess(st.session_id))}</span>` : '';
+        const slotTag = st.slot_id >= 0 ? `<span class="kv-st-slot">S${st.slot_id}</span>` : '';
         const tip = [`KV ${mb(st.data_bytes || 0, 1)} MiB + Ckpts ${mb(st.ckpt_bytes || 0, 1)} MiB`, st.session_id ? `affinity: ${st.session_id}` : '', st.preview || ''].filter(Boolean).join('\n');
-        return `<div class="kv-state-row" title="${esc(tip)}"><div class="kv-state-top"><span class="kv-st-id">#${idx + 1}</span><b>${ctxfmt(st.tokens) || fmt(st.tokens)}</b><span>${mb(st.bytes || 0, 0)} MiB</span><span>${st.checkpoints} ckpt</span>${aff}</div>${prev}</div>`;
+        return `<div class="kv-state-row" title="${esc(tip)}"><span class="kv-st-id">#${idx + 1}</span><b>${ctxfmt(st.tokens) || fmt(st.tokens)}</b><span>${mb(st.bytes || 0, 0)} MiB</span><span>${st.checkpoints} ckpt</span>${aff}${slotTag}</div>`;
       }).join('')}</div>` : ''}
     </div>
     <div class="kv-blk">
