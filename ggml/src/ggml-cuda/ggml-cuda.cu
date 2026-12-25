@@ -2558,6 +2558,18 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
             }
         }
 
+        if (node->op == GGML_OP_CUSTOM) {
+            const char * id = ggml_internal_op_id(node);
+            if (id != nullptr && strcmp(id, "ggml_internal_prefill_tail_add") == 0) {
+                // prefill_tail_add invokes dynamic host acquire/release callbacks and records a
+                // host-synchronized CUDA event per split, which cannot be captured in a CUDA graph.
+                use_cuda_graph = false;
+                if (ggml_cuda_graph_debug_enabled()) {
+                    GGML_LOG_DEBUG("%s: disabling CUDA graphs due to ggml_internal_prefill_tail_add\n", __func__);
+                }
+            }
+        }
+
         if (!use_cuda_graph) {
             break;
         }
