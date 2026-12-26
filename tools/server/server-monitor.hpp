@@ -78,12 +78,19 @@ struct nvml_util_t {
     unsigned int memory;
 };
 
+struct nvml_memory_t {
+    unsigned long long total;
+    unsigned long long free;
+    unsigned long long used;
+};
+
 struct nvml_probe {
     bool tried = false;
     bool ok    = false;
     int (*init)() = nullptr;
     int (*dev_count)(unsigned int *) = nullptr;
     int (*dev_by_idx)(unsigned int, void **) = nullptr;
+    int (*mem_info)(void *, nvml_memory_t *) = nullptr;
     int (*util_rates)(void *, nvml_util_t *) = nullptr;
     int (*temp_get)(void *, int, unsigned int *) = nullptr;
     int (*power_get)(void *, unsigned int *) = nullptr;
@@ -129,6 +136,7 @@ struct nvml_probe {
         }
         dev_count       = (int (*)(unsigned int *)) sym("nvmlDeviceGetCount_v2");
         dev_by_idx      = (int (*)(unsigned int, void **)) sym("nvmlDeviceGetHandleByIndex_v2");
+        mem_info        = (int (*)(void *, nvml_memory_t *)) sym("nvmlDeviceGetMemoryInfo");
         util_rates      = (int (*)(void *, nvml_util_t *)) sym("nvmlDeviceGetUtilizationRates");
         temp_get        = (int (*)(void *, int, unsigned int *)) sym("nvmlDeviceGetTemperature");
         power_get       = (int (*)(void *, unsigned int *)) sym("nvmlDeviceGetPowerUsage");
@@ -175,6 +183,14 @@ struct nvml_probe {
         }
         g.driver_version = cached_driver_ver;
         g.cuda_version   = cached_cuda_ver;
+        if (mem_info) {
+            nvml_memory_t m = {};
+            if (mem_info(dev, &m) == 0 && m.total > 0) {
+                g.vram_total_b = (uint64_t) m.total;
+                g.vram_free_b  = (uint64_t) m.free;
+                g.vram_used_b  = (uint64_t) m.used;
+            }
+        }
         nvml_util_t u = {};
         if (util_rates(dev, &u) == 0) {
             g.gpu_util_pct = (int32_t) u.gpu;
@@ -518,8 +534,6 @@ inline server_sys_telemetry collect_sys_telemetry() {
         server_gpu_telemetry g;
         g.index = gpu_idx;
         g.name  = label;
-        ggml_backend_dev_memory(dev, &g.vram_free_b, &g.vram_total_b);
-        g.vram_used_b = g.vram_total_b > g.vram_free_b ? (g.vram_total_b - g.vram_free_b) : 0;
 
         const bool is_nvidia = is_cuda ||
             label.find("NVIDIA") != std::string::npos ||
@@ -527,8 +541,15 @@ inline server_sys_telemetry collect_sys_telemetry() {
             label.find("RTX") != std::string::npos ||
             label.find("Quadro") != std::string::npos ||
             label.find("Tesla") != std::string::npos;
+        bool have_vram = false;
         if (is_nvidia) {
-            nvml.query(nvml_idx++, g);
+            have_vram = nvml.query(nvml_idx++, g) && g.vram_total_b > 0;
+        }
+        // Avoid calling ggml_backend_dev_memory() on CUDA when NVML already provided VRAM:
+        // cudaMemGetInfo() creates a ~390 MiB primary CUDA context in the router parent process.
+        if (!have_vram) {
+            ggml_backend_dev_memory(dev, &g.vram_free_b, &g.vram_total_b);
+            g.vram_used_b = g.vram_total_b > g.vram_free_b ? (g.vram_total_b - g.vram_free_b) : 0;
         }
 #if !defined(_WIN32) && !defined(__APPLE__)
         if (g.gpu_util_pct < 0) {

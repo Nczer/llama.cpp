@@ -1661,7 +1661,9 @@ void common_moe_cache_fit(common_params & params) {
             const size_t rem_free = ram_free_now > ram_margin ? ram_free_now - ram_margin : 0;
             est_pinned = std::min({ est_pinned, pin_budget, rem_free });
         }
-        const int64_t pte_bytes = (int64_t) (est_pinned / 512);
+        // Measured on RTX 4090 Linux: cudaHostRegisterMapped + driver pinning overhead is ~3 MiB/GiB + ~32 MiB base
+        // (e.g. ~158 MiB actual for 44.6 GiB pinned host experts, higher than raw 2 MiB/GiB PTE size alone).
+        const int64_t pte_bytes = est_pinned > 0 ? (int64_t) ((est_pinned * 3) / 1024 + 32 * (size_t) MiB) : 0;
         pin_vram_overhead = pte_bytes > 0 ? ((pte_bytes + 2*MiB - 1) / (2*MiB)) * (2*MiB) : 0;
     }
 
