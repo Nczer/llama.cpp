@@ -789,7 +789,14 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
             prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
             prop.location.id = physical_device;
             CUmemGenericAllocationHandle handle;
-            CU_CHECK(cuMemCreate(&handle, reserve_size, &prop, 0));
+            CUresult err = cuMemCreate(&handle, reserve_size, &prop, 0);
+            if (err != CUDA_SUCCESS) {
+                size_t vram_free = 0, vram_total = 0;
+                (void) cudaMemGetInfo(&vram_free, &vram_total);
+                GGML_LOG_ERROR(GGML_CUDA_NAME " pool[%d]: cuMemCreate failed (req=%.2f MiB, reserve=%.2f MiB, pool_size=%.2f MiB, pool_used=%.2f MiB, cudaMemGetInfo free=%.2f/%.2f MiB)\n",
+                    device, size / 1048576.0, reserve_size / 1048576.0, pool_size / 1048576.0, pool_used / 1048576.0, vram_free / 1048576.0, vram_total / 1048576.0);
+            }
+            CU_CHECK(err);
 
             // map at the end of the pool
             CUdeviceptr start_ptr = (CUdeviceptr)((char *)(pool_addr) + pool_size);
