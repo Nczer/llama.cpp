@@ -71,6 +71,12 @@ common_chat_params ministral_3_dialect::init(
         "[TOOL_CALLS]",
         "[ARGS]",
     };
+    data.message_delimiters = {
+        { COMMON_CHAT_ROLE_SYSTEM,    "[SYSTEM_PROMPT]" },
+        { COMMON_CHAT_ROLE_USER,      "[INST]"          },
+        { COMMON_CHAT_ROLE_ASSISTANT, "[/INST]"         },
+        { COMMON_CHAT_ROLE_TOOL,      "[TOOL_RESULTS]"  },
+    };
 
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;

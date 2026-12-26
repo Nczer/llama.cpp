@@ -3178,7 +3178,7 @@ private:
         }
         if (slot.task->is_parent() || slot.task->n_tokens_shared > 0 ||
             slot.alora_invocation_start > 0 || slot.task->params.n_cache_reuse > 0 ||
-            slot.task->type != SERVER_TASK_TYPE_COMPLETION || input_tokens.has_mtmd) {
+            slot.task->type != SERVER_TASK_TYPE_COMPLETION || input_tokens.n_media() > 0) {
             return false;
         }
 
@@ -3202,7 +3202,7 @@ private:
 
         for (auto & other : slots) {
             if (other.id == slot.id || other.state == SLOT_STATE_WAIT_OTHER ||
-                other.prompt.n_tokens() < min_share_tokens || other.prompt.tokens.has_mtmd) {
+                other.prompt.n_tokens() < min_share_tokens || other.prompt.tokens.n_media() > 0) {
                 continue;
             }
             if (!are_lora_equal(other.prompt.lora, slot.lora)) {
@@ -3292,6 +3292,118 @@ private:
                 best_reuse.n_past, best_other->id, best_reuse.pos_next, best_reuse.ckpt ? "yes" : "no");
 
         return true;
+    }
+
+    // For hybrid/recurrent/SWA models where live cross-slot prompt donation (`can_share_prompt`) is
+    // disabled, simultaneous cold-start requests sharing a system prompt would otherwise prefill the
+    // system prompt redundantly in the same batch before the first slot creates its system-prompt
+    // checkpoint. Wait one decode step while another PROCESSING_PROMPT slot finishes prefilling the
+    // shared system prompt so `try_share_prefix_from_other_slot()` can zero-copy share it next step.
+    // Deadlock-free: only a SLOT_STATE_STARTED slot waits on a SLOT_STATE_PROCESSING_PROMPT slot.
+    bool should_wait_for_other_slot_sys_checkpoint(const server_slot & slot, const server_tokens & input_tokens) const {
+        if (!params_base.kv_unified || slots.size() < 2 || params_base.n_ctx_checkpoints <= 0 || can_share_prompt) {
+            return false;
+        }
+        if (!slot.task || !slot.task->params.cache_prompt || slot.task->is_stateless() || is_enc_dec) {
+            return false;
+        }
+        if (slot.task->is_parent() || slot.task->n_tokens_shared > 0 ||
+            slot.alora_invocation_start > 0 || slot.task->params.n_cache_reuse > 0 ||
+            slot.task->type != SERVER_TASK_TYPE_COMPLETION || input_tokens.n_media() > 0) {
+            return false;
+        }
+        const bool model_uses_checkpoints =
+            ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+            ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
+            n_swa > 0;
+        if (!model_uses_checkpoints) {
+            return false;
+        }
+
+        int32_t self_n_past = 0;
+        {
+            const int32_t self_common = slot.prompt.tokens.get_common_prefix(input_tokens);
+            if (self_common > 0 && self_common <= slot.prompt.n_tokens()) {
+                const auto self_pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+                if (self_pos_min != -1) {
+                    const bool self_has_new = self_common < slot.task->n_tokens();
+                    self_n_past = slot.prompt.get_reuse(self_common, self_has_new, n_swa_reuse, self_pos_min).n_past;
+                }
+            }
+        }
+
+        const int32_t min_share_tokens = 64;
+        for (const auto & other : slots) {
+            if (other.id == slot.id || other.state != SLOT_STATE_PROCESSING_PROMPT || !other.task) {
+                continue;
+            }
+            if (other.task->type != SERVER_TASK_TYPE_COMPLETION ||
+                other.task->tokens.n_media() > 0 || other.prompt.tokens.n_media() > 0 ||
+                !are_lora_equal(other.lora, slot.lora)) {
+                continue;
+            }
+
+            const int32_t n_sys = other.prompt.n_system;
+            if (n_sys < min_share_tokens || n_sys <= self_n_past ||
+                n_sys >= other.task->n_tokens() || n_sys >= (int32_t) input_tokens.size()) {
+                continue;
+            }
+
+            // Only wait while `other` has not yet advanced past the system-prompt checkpoint boundary
+            if (other.prompt.n_tokens() > n_sys) {
+                continue;
+            }
+
+            // Match the checkpoint trigger condition so we never wait on a slot that won't checkpoint at n_sys
+            const bool will_ckpt =
+                n_sys == other.prompt.last_user_pos ||
+                other.prompt.checkpoints.empty() ||
+                n_sys > other.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step;
+            if (!will_ckpt) {
+                continue;
+            }
+
+            // Confirm `other` shares the full system prompt with `slot`
+            if ((int32_t) other.task->tokens.get_common_prefix(input_tokens) < n_sys) {
+                continue;
+            }
+
+            // If `other` (or any third slot) already has a decoded checkpoint covering n_sys, don't wait
+            bool already_shareable = false;
+            for (const auto & cand : slots) {
+                if (cand.id == slot.id || cand.state == SLOT_STATE_WAIT_OTHER ||
+                    cand.prompt.n_tokens() < n_sys || cand.prompt.tokens.n_media() > 0 ||
+                    !are_lora_equal(cand.prompt.lora, slot.lora)) {
+                    continue;
+                }
+                if ((int32_t) cand.prompt.tokens.get_common_prefix(input_tokens) < n_sys) {
+                    continue;
+                }
+                const auto c_pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), cand.id);
+                if (c_pos_max < n_sys - 1) {
+                    continue;
+                }
+                for (const auto & ckpt : cand.prompt.checkpoints) {
+                    if (ckpt->n_tokens >= n_sys && ckpt->n_tokens <= (int64_t) cand.prompt.tokens.get_common_prefix(input_tokens) &&
+                        ckpt->pos_max <= c_pos_max) {
+                        already_shareable = true;
+                        break;
+                    }
+                }
+                if (already_shareable) {
+                    break;
+                }
+            }
+            if (already_shareable) {
+                continue;
+            }
+
+            SLT_DBG(slot, "waiting for slot %d to finish system-prompt checkpoint (%d tokens) before sharing prefix\n",
+                    other.id, n_sys);
+            return true;
+        }
+
+        return false;
     }
 
     std::vector<common_adapter_lora_info> construct_lora_list(const std::map<int, float> & config) const {
@@ -6114,6 +6226,10 @@ private:
 
                     // TODO: maybe move branch to outside of this loop in the future
                     if (slot.state == SLOT_STATE_STARTED) {
+                        if (should_wait_for_other_slot_sys_checkpoint(slot, input_tokens)) {
+                            return;
+                        }
+
                         slot.stats.update_prompt_start();
 
                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
@@ -6647,8 +6763,8 @@ private:
 
                     // When another slot is actively generating, cap mixed-batch prompt chunking so
                     // decoding slots don't stall for seconds. LLAMA_SERVER_MIXED_UBATCH:
-                    //   0 = off, unset/1 = smart default (min(n_batch, n_ubatch) with MoE cache to avoid
-                    //   multiplying PCIe expert sweeps, 512 on dense), >1 = exact token cap.
+                    //   0 = off, unset/1 = smart default (min(n_batch, n_ubatch, 8192) with MoE cache
+                    //   for ~1.8s max decode pause at ~91% peak prefill, 512 on dense), >1 = exact token cap.
                     static const int32_t mixed_ubatch_env = []() -> int32_t {
                         const char * e = std::getenv("LLAMA_SERVER_MIXED_UBATCH");
                         if (e == nullptr || *e == '\0') {
@@ -6660,7 +6776,7 @@ private:
                     if (mixed_ubatch_env != 0 && !generating.empty() && slot.can_split() && n_decision_first < 0) {
                         const int32_t cap = mixed_ubatch_env > 1
                             ? mixed_ubatch_env
-                            : (moe_cache_active ? n_ubatch : 512);
+                            : (moe_cache_active ? 8192 : 512);
                         n_batch_limit = std::min({ n_batch, n_ubatch, cap });
                     }
 
