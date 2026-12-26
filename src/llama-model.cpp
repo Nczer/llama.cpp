@@ -2341,6 +2341,20 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 }
             }
         }
+        // Also drop MAP_POPULATE'd PTEs and clean page-cache pages for mmap'd host tok_embd
+        // (random-access table of up to 262K rows; external MTP drafters share model_tgt->tok_embd
+        // and never read their own copy, while active rows for models that do read it fault lazily).
+        if (tok_embd != nullptr && tok_embd->view_src == nullptr &&
+                tok_embd->buffer != nullptr && ggml_backend_buffer_is_host(tok_embd->buffer)) {
+            const auto * w = ml.get_weight(ggml_get_name(tok_embd));
+            if (w && w->ashlar_blob_bytes == 0 && w->idx < pimpl->mappings.size()) {
+                const size_t beg = (w->offs + page_size - 1) & ~(page_size - 1);
+                const size_t end = (w->offs + ggml_nbytes(tok_embd)) & ~(page_size - 1);
+                if (end > beg) {
+                    file_ranges[w->idx].emplace_back(beg, end);
+                }
+            }
+        }
         for (size_t idx = 0; idx < file_ranges.size(); ++idx) {
             auto & rs = file_ranges[idx];
             if (rs.empty()) {

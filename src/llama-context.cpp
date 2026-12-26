@@ -3507,8 +3507,28 @@ uint32_t llama_context::graph_max_nodes() const {
 
     // chunked lightning indexer splits long-context prefill into >=8-token chunks (~7 tensors/chunk + concat tree)
     if (model.hparams.indexer_top_k > 0) {
-        const uint32_t max_chunks = std::max<uint32_t>(1u, (cparams.n_ubatch + 7u) / 8u);
-        res += 8u * max_chunks * model.hparams.n_layer_all;
+        const uint32_t il_beg = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? model.hparams.n_layer() : 0u;
+        const uint32_t il_end = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? model.hparams.n_layer_all : model.hparams.n_layer();
+        uint32_t n_idx_layers = 0;
+        for (uint32_t il = il_beg; il < il_end; ++il) {
+            if (!model.hparams.is_recr(il)) {
+                ++n_idx_layers;
+            }
+        }
+        if (n_idx_layers > 0) {
+            const char * env_chunk = std::getenv("LLAMA_INDEXER_CHUNK_MIB");
+            const uint64_t chunk_mib = (env_chunk == nullptr || *env_chunk == '\0')
+                ? 64ULL
+                : (uint64_t) std::max<int64_t>(0, std::atoll(env_chunk));
+            const uint64_t chunk_bytes = chunk_mib * 1024ULL * 1024ULL;
+            const uint64_t row_bytes   = (uint64_t) cparams.n_ctx * sizeof(float);
+            const uint32_t chunk_tok   = (chunk_bytes > 0 && row_bytes > 0 && (uint64_t) cparams.n_ubatch * row_bytes > chunk_bytes)
+                ? std::max<uint32_t>(8u, (uint32_t) ((chunk_bytes / row_bytes) & ~7ULL))
+                : std::max<uint32_t>(1u, cparams.n_ubatch);
+            const uint32_t mqa_chunks  = std::max<uint32_t>(1u, (cparams.n_ubatch + 511u) / 512u);
+            const uint32_t idx_chunks  = std::max<uint32_t>(1u, (cparams.n_ubatch + chunk_tok - 1u) / chunk_tok) + mqa_chunks;
+            res += (10u * idx_chunks + 16u * mqa_chunks) * n_idx_layers;
+        }
     }
 
     // layer-major chunked prefill splits MoE/GDP/MQA into 4096-token chunks when n_ubatch > 8192
