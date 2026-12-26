@@ -3215,7 +3215,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 
     bool has_logits     = !cparams.embeddings || graph_has_logits;
     bool has_embd       = cparams.embeddings;
-    bool has_embd_nextn = cparams.embeddings_nextn;
+    bool has_embd_nextn = cparams.embeddings_nextn && !cparams.embeddings_nextn_dev;
 
     // TODO: hacky enc-dec support
     if (model.arch == LLM_ARCH_T5 || model.arch == LLM_ARCH_COHERE_ASR_V2) {

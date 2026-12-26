@@ -47,6 +47,9 @@
 #endif
 #include <windows.h>
 #endif
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 constexpr int HTTP_POLLING_SECONDS = 1;
 
@@ -2700,6 +2703,11 @@ private:
 
         // propagate new defaults back to caller
         params = params_base;
+
+#if defined(__GLIBC__)
+        // Release freed/fragmented glibc heap pages left over from moe-cache-fit dry-runs and model load
+        malloc_trim(0);
+#endif
 
         if (!is_resume) {
             return init();
