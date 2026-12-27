@@ -340,11 +340,12 @@ static bool ggml_cuda_match_mul_mat_act(const ggml_cgraph * cgraph, const int i,
     if (ggml_get_src_scale(mm, 0) && (!ggml_cuda_mm_weight_scale_fusable(mm) || x->type != GGML_TYPE_NVFP4)) {
         return false;
     }
-    if (mm->type != GGML_TYPE_F32 || !ggml_is_contiguous(mm)) {
+    if ((mm->type != GGML_TYPE_F32 && mm->type != GGML_TYPE_BF16) || !ggml_is_contiguous(mm)) {
         return false;
     }
 
-    const ggml_op op = mm->op;
+    const ggml_type dt = mm->type;
+    const ggml_op   op = mm->op;
 
     if (ggml_can_fuse(cgraph, i, { op, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SQR })) {
         const ggml_tensor * scale1 = cgraph->nodes[i + 1];
@@ -359,9 +360,9 @@ static bool ggml_cuda_match_mul_mat_act(const ggml_cgraph * cgraph, const int i,
                 ggml_get_unary_op(relu_n) == GGML_UNARY_OP_RELU &&
                 ggml_get_op_params_f32(scale1, 1) == 0.0f &&
                 ggml_get_op_params_f32(scale2, 1) == 0.0f &&
-                scale1->type == GGML_TYPE_F32 && tanh_n->type == GGML_TYPE_F32 &&
-                scale2->type == GGML_TYPE_F32 && relu_n->type == GGML_TYPE_F32 &&
-                sqr_n->type  == GGML_TYPE_F32 && ggml_is_contiguous(sqr_n) &&
+                scale1->type == dt && tanh_n->type == dt &&
+                scale2->type == dt && relu_n->type == dt &&
+                sqr_n->type  == dt && ggml_is_contiguous(sqr_n) &&
                 ggml_are_same_shape(mm, sqr_n)) {
             match.mm         = mm;
             match.dst        = sqr_n;
@@ -379,7 +380,7 @@ static bool ggml_cuda_match_mul_mat_act(const ggml_cgraph * cgraph, const int i,
 
         if (relu_n->src[0] == mm && sqr_n->src[0] == relu_n &&
                 ggml_get_unary_op(relu_n) == GGML_UNARY_OP_RELU &&
-                relu_n->type == GGML_TYPE_F32 && sqr_n->type == GGML_TYPE_F32 &&
+                relu_n->type == dt && sqr_n->type == dt &&
                 ggml_is_contiguous(sqr_n) && ggml_are_same_shape(mm, sqr_n)) {
             match.mm         = mm;
             match.dst        = sqr_n;
@@ -441,7 +442,8 @@ static int ggml_cuda_try_fuse_mul_mat_act(ggml_backend_cuda_context * cuda_ctx, 
         return 0;
     }
     const int64_t ncols_eff = is_id ? ncols * ids->ne[0] : ncols;
-    if (!ggml_cuda_mmq_act_fusion_is_efficient(src0->type, fusion_data.prec_src1, src0->ne[1], ncols_eff, nchannels, is_id, device)) {
+    if (mm->type != GGML_TYPE_BF16 &&
+            !ggml_cuda_mmq_act_fusion_is_efficient(src0->type, fusion_data.prec_src1, src0->ne[1], ncols_eff, nchannels, is_id, device)) {
         return 0;
     }
 
@@ -593,12 +595,14 @@ static int ggml_cuda_try_gdn_cache_fusion(
         return 0;
     }
 
+    const ggml_tensor * src_q     = gdn->src[0];
     const ggml_tensor * src_v     = gdn->src[2];
+    const int64_t       S_k       = src_q->ne[0];
     const int64_t       S_v       = src_v->ne[0];
     const int64_t       H         = src_v->ne[1];
     const int64_t       n_tokens  = src_v->ne[2];
     const int64_t       n_seqs    = src_v->ne[3];
-    const int64_t       D         = S_v * S_v * H;
+    const int64_t       D         = S_k * S_v * H;
     const int64_t       K         = ggml_get_op_params_i32(gdn, 0); // snapshot slot count
     const int64_t       n_written = std::min<int64_t>(n_tokens, K); // newest n_written slots are written
 
@@ -3162,6 +3166,60 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                     params->add_alloc_dep(params->user_data, mm_act.mm->src[j], mm_act.dst);
                 }
             }
+
+            // Narrow MoE FFN intermediate (MUL_MAT_ID -> act -> quantized MUL_MAT_ID) to BF16 on Ampere+
+            // to halve HBM traffic on up-write + down-quantize-read and halve peak MoE compute VRAM.
+            static const bool moe_bf16_en = [] {
+                const char * e = getenv("GGML_CUDA_MOE_BF16");
+                return e == nullptr || *e == '\0' || atoi(e) != 0;
+            }();
+            const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+            if (moe_bf16_en && cc >= GGML_CUDA_CC_AMPERE &&
+                    mm_act.mm->op == GGML_OP_MUL_MAT_ID &&
+                    mm_act.mm->type == GGML_TYPE_F32 &&
+                    mm_act.mm->src[1]->ne[1] == 1 &&
+                    mm_act.dst->ne[0] % QK8_1 == 0) {
+                const ggml_tensor * src0 = mm_act.mm->src[0];
+                const bool src0_ok = ggml_cuda_should_use_mmq(src0->type, cc, 64, src0->ne[2]) &&
+                    ggml_cuda_should_use_mmvq(src0->type, cc, 1) &&
+                    (src0->view_src == nullptr ||
+                     (src0->buffer != nullptr && ggml_backend_buffer_get_usage(src0->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE));
+                bool chain_ok = src0_ok;
+                for (int k = 0; k < mm_act.node_count && chain_ok; ++k) {
+                    const ggml_tensor * t = cgraph->nodes[i + k];
+                    if (t->buffer != nullptr || t->view_src != nullptr || (t->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                        chain_ok = false;
+                    }
+                }
+                int n_down = 0;
+                for (int j = i + mm_act.node_count; j < cgraph->n_nodes && chain_ok; ++j) {
+                    const ggml_tensor * c = cgraph->nodes[j];
+                    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                        if (c->src[s] == mm_act.dst) {
+                            if (c->op != GGML_OP_MUL_MAT_ID || s != 1 || c->src[0] == nullptr ||
+                                    !ggml_is_quantized(c->src[0]->type) ||
+                                    !ggml_cuda_should_use_mmq(c->src[0]->type, cc, 64, c->src[0]->ne[2]) ||
+                                    !ggml_cuda_should_use_mmvq(c->src[0]->type, cc, 1)) {
+                                chain_ok = false;
+                                break;
+                            }
+                            ++n_down;
+                        }
+                    }
+                }
+                if (chain_ok && n_down >= 1) {
+                    for (int k = 0; k < mm_act.node_count; ++k) {
+                        ggml_tensor * t = cgraph->nodes[i + k];
+                        t->type  = GGML_TYPE_BF16;
+                        t->nb[0] = ggml_type_size(GGML_TYPE_BF16);
+                        t->nb[1] = t->nb[0] * t->ne[0];
+                        for (int d = 2; d < GGML_MAX_DIMS; ++d) {
+                            t->nb[d] = t->nb[d - 1] * t->ne[d - 1];
+                        }
+                    }
+                }
+            }
+
             i += mm_act.node_count - 1;
             continue;
         }

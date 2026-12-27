@@ -277,11 +277,7 @@ uint32_t llama_hparams::n_embd_s() const {
         return n_embd_head_la * n_embd_head_la * n_head();  // 128 * 128 * 64 = 1048576
     }
 
-    if (ssm_householder_count) {
-        return ssm_d_state * ssm_d_state * ssm_n_group;
-    }
-
-    // corresponds to Mamba's ssm_states size
+    // corresponds to Mamba/GDN ssm_states size: d_state * d_inner (S_k * S_v * n_head)
     return ssm_d_state * ssm_d_inner;
 }
 

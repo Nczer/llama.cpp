@@ -979,7 +979,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
         ggml_tensor * w_v = ggml_view_2d(ctx0, l.ssm_conv1d, d_conv, v_w, l.ssm_conv1d->nb[1], (size_t) (q_w + k_w) * l.ssm_conv1d->nb[1]);
 
         ggml_tensor * states = mctx_cur->get_s_l(il);
-        ggml_tensor * state  = ggml_reshape_4d(ctx0, build_rs(inp, states, hparams.n_embd_s(), s), d, d, h, s);
+        ggml_tensor * state  = ggml_reshape_4d(ctx0, build_rs(inp, states, hparams.n_embd_s(), s), d, v, h, s);
 
         ggml_tensor * pk = nullptr;
         ggml_tensor * pv = nullptr;
@@ -993,7 +993,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
                 return ggml_reshape_4d(ctx0, build_rs(inp, rows, rows->ne[0], s, nullptr, true), c0, c1, c2, s);
             };
             pk  = gather(spk,  d, h,     n_pend);
-            pv  = gather(spv,  d, h,     n_pend);
+            pv  = gather(spv,  v, h,     n_pend);
             pgb = gather(spgb, 1, h, 2 * n_pend);
         }
 
@@ -1040,26 +1040,25 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
             }
             q_c   = ggml_pad_ext(ctx0, q_c, 0, 0, 0, 0, r - 1, 0, 0, 0);
             g_c   = ggml_pad(ctx0, ggml_reshape_3d(ctx0, g_c, h, 1, nt_s), 0, r - 1, 0, 0);
-            val_c = ggml_pad(ctx0, val_c, d - v, 0, 0, 0);
 
             auto * q4 = ggml_reshape_4d(ctx0, q_c,    d, h, nt * r, s);
             auto * k4 = ggml_reshape_4d(ctx0, k_c,    d, h, nt * r, s);
-            auto * v4 = ggml_reshape_4d(ctx0, val_c,  d, h, nt * r, s);
+            auto * v4 = ggml_reshape_4d(ctx0, val_c,  v, h, nt * r, s);
             auto * g4 = ggml_reshape_4d(ctx0, g_c,    1, h, nt * r, s);
             auto * b4 = ggml_reshape_4d(ctx0, beta_c, 1, h, nt * r, s);
 
             ggml_tensor * gdn_out = nullptr;
             if (t0 == 0 && cparams.rs_replay) {
                 ggml_tensor * result = ggml_gated_delta_net_ext(ctx0, q4, k4, v4, g4, b4, state, pk, pv, pgb, inp->rep_n, /*keep=*/false);
-                gdn_out = ggml_view_4d(ctx0, result, d, h, nt * r, s,
+                gdn_out = ggml_view_4d(ctx0, result, v, h, nt * r, s,
+                        ggml_row_size(result->type, v),
+                        ggml_row_size(result->type, v * h),
+                        ggml_row_size(result->type, v * h * nt * r), 0);
+                state = ggml_cont(ctx0, ggml_view_4d(ctx0, result, d, v, h, s,
                         ggml_row_size(result->type, d),
-                        ggml_row_size(result->type, d * h),
-                        ggml_row_size(result->type, d * h * nt * r), 0);
-                state = ggml_cont(ctx0, ggml_view_4d(ctx0, result, d, d, h, s,
-                        ggml_row_size(result->type, d),
-                        ggml_row_size(result->type, d * d),
-                        ggml_row_size(result->type, d * d * h),
-                        ggml_row_size(result->type, d * h * nt * r * s)));
+                        ggml_row_size(result->type, d * v),
+                        ggml_row_size(result->type, d * v * h),
+                        ggml_row_size(result->type, v * h * nt * r * s)));
             } else {
                 auto attn_c = build_delta_net(q4, k4, v4, g4, b4, state);
                 gdn_out = attn_c.first;
@@ -1129,14 +1128,16 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     q = ggml_pad_ext(ctx0, q, 0, 0, 0, 0, r - 1, 0, 0, 0);
     g = ggml_pad(ctx0, ggml_reshape_3d(ctx0, g, h, 1, n_tokens), 0, r - 1, 0, 0);
 
-    // the delta-net kernel expects a square state
-    value = ggml_pad(ctx0, value, d - v, 0, 0, 0);
+    // native rectangular delta-net state [d, v, h, s]
+    if (!ggml_is_contiguous(value)) {
+        value = ggml_cont(ctx0, value);
+    }
     auto * states = inp->mctx->get_s_l(il);
-    auto * state = ggml_reshape_4d(ctx0, build_rs(inp, states, hparams.n_embd_s(), s), d, d, h, s);
+    auto * state = ggml_reshape_4d(ctx0, build_rs(inp, states, hparams.n_embd_s(), s), d, v, h, s);
     auto * out = build_recurrent_attn(inp, states,
             ggml_reshape_4d(ctx0, q,     d, h, t*r, s),
             ggml_reshape_4d(ctx0, k,     d, h, t*r, s),
-            ggml_reshape_4d(ctx0, value, d, h, t*r, s),
+            ggml_reshape_4d(ctx0, value, v, h, t*r, s),
             ggml_reshape_4d(ctx0, g,     1, h, t*r, s),
             ggml_reshape_4d(ctx0, beta,  1, h, t*r, s), state, il);
     out = ggml_view_3d(ctx0, out, v, h, n_tokens, out->nb[1], r*out->nb[2], (r - 1)*out->nb[2]);

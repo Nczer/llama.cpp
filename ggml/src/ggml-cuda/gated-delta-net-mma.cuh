@@ -18,6 +18,7 @@ struct ggml_cuda_gdn_mma_args {
 
     int64_t H;
     int64_t H_k;
+    int64_t S_v;
     int64_t n_tokens;
     int64_t n_seqs;
     int64_t rq3;

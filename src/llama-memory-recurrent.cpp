@@ -125,10 +125,7 @@ llama_memory_recurrent::llama_memory_recurrent(
             // is one axis of each (-sm tensor). The gate is a scalar per head (g0 = 1), or per key dim for KDA (g0 = S_v)
             const bool    kda  = hparams.n_embd_head_kda != 0;
             const int64_t n_k  = kda ? (int64_t) hparams.n_embd_head_kda*hparams.n_head() : (int64_t) hparams.ssm_d_state*hparams.ssm_n_group;
-            int64_t       n_v  = kda ? n_k : (int64_t) hparams.ssm_d_inner;
-            if (!kda && n_steps > 1) {
-                n_v = (int64_t) hparams.ssm_d_state*hparams.ssm_n_group;
-            }
+            const int64_t n_v  = kda ? n_k : (int64_t) hparams.ssm_d_inner;
             const int64_t n_gb = kda ? n_k : (int64_t) hparams.ssm_dt_rank;
             ggml_tensor * spk  = ggml_new_tensor_2d(ctx, type_s, n_k*n_pend_gdn, mem_size);
             ggml_tensor * spv  = ggml_new_tensor_2d(ctx, type_s, n_v*n_pend_gdn, mem_size);

@@ -171,15 +171,16 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
     const int tid = warp * warp_size + lane;
     const int sub = warp_size > 32 ? lane / 32 : 0;
     const int slane = warp_size > 32 ? lane % 32 : lane;
-    const int slice = blockIdx.x % (D / V);
-    const int h = (blockIdx.x / (D / V)) % a.H;
-    const int seq = blockIdx.x / ((D / V) * a.H);
+    const int n_slices = (int) (a.S_v / V);
+    const int slice = blockIdx.x % n_slices;
+    const int h = (blockIdx.x / n_slices) % a.H;
+    const int seq = blockIdx.x / (n_slices * a.H);
     const int v0 = slice * V;
-    const int64_t soff = ((int64_t) seq * a.H + h) * D * D;
+    const int64_t soff = ((int64_t) seq * a.H + h) * D * a.S_v;
     const int64_t qoff = (seq / a.rq3) * a.sq3 + (h % a.H_k) * a.sq1;
     const int64_t voff = seq * a.sv3 + h * a.sv1 + v0;
     const int64_t goff = seq * a.sb3 + h * a.sb1;
-    float * out = a.dst + ((int64_t) seq * a.n_tokens * a.H + h) * D + v0;
+    float * out = a.dst + ((int64_t) seq * a.n_tokens * a.H + h) * a.S_v + v0;
     constexpr int state_tiles = (D / 16) * (V / N);
     constexpr int PER_WARP = state_tiles / warps;
     static_assert(state_tiles % warps == 0, "state must divide across warps");
@@ -374,7 +375,7 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
                 const int t = r + acc::get_i(i);
                 const int v = c + acc::get_j(i);
                 if (t < valid) {
-                    out[(t0 + t) * a.H * D + v] = base_output[ti / warps].x[i] + x.x[i];
+                    out[(t0 + t) * a.H * a.S_v + v] = base_output[ti / warps].x[i] + x.x[i];
                 }
             }
         }
@@ -483,6 +484,13 @@ static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args<T> 
         return gdn_path::ar;
     }
     // Value splitting pays off when whole heads leave at least half the SMs idle.
+    // Rectangular S_v == 64 always uses V=32 slices (2 blocks per head).
+    if (a.S_v == 64) {
+        if (a.H * a.n_seqs * 2 <= info.nsm) {
+            return init<T, 16, 32, 1>(device) ? gdn_path::slice32_one_block : gdn_path::ar;
+        }
+        return init<T, 16, 32, 2>(device) ? gdn_path::slice32_two_blocks : gdn_path::ar;
+    }
     if (a.H * a.n_seqs * 2 <= info.nsm) {
         // A grid that already fits in one wave benefits from a larger register budget.
         if (a.H * a.n_seqs * 4 <= info.nsm) {
@@ -512,12 +520,12 @@ bool ggml_cuda_gdn_mma_launch(int device, const ggml_cuda_gdn_mma_args<T> & a, c
     }
 #ifdef GGML_USE_HIP
     const int warp_size = ggml_cuda_info().devices[device].warp_size;
-    gdn_single<T, 16, 64><<<a.H * a.n_seqs * 2, dim3(warp_size, 256 / warp_size), sizeof(shared<16, 64>), stream>>>(a);
+    gdn_single<T, 16, 64><<<a.H * a.n_seqs * (a.S_v / 64), dim3(warp_size, 256 / warp_size), sizeof(shared<16, 64>), stream>>>(a);
 #else
     if (path == gdn_path::slice32_two_blocks) {
-        gdn_single<T, 16, 32, 2><<<a.H * a.n_seqs * 4, dim3(32, 8), sizeof(shared<16, 32>), stream>>>(a);
+        gdn_single<T, 16, 32, 2><<<a.H * a.n_seqs * (a.S_v / 32), dim3(32, 8), sizeof(shared<16, 32>), stream>>>(a);
     } else if (path == gdn_path::slice32_one_block) {
-        gdn_single<T, 16, 32, 1><<<a.H * a.n_seqs * 4, dim3(32, 8), sizeof(shared<16, 32>), stream>>>(a);
+        gdn_single<T, 16, 32, 1><<<a.H * a.n_seqs * (a.S_v / 32), dim3(32, 8), sizeof(shared<16, 32>), stream>>>(a);
     } else {
         gdn_single<T, 16, 128><<<a.H * a.n_seqs, dim3(32, 8), sizeof(shared<16, 128>), stream>>>(a);
     }
