@@ -692,8 +692,18 @@ private:
     int32_t n_reallocs_same = 0;
     int32_t n_reallocs_diff = 0;
 
+    struct backend_deleter {
+        bool owned = true;
+        void operator()(ggml_backend_t b) const {
+            if (owned && b != nullptr) {
+                ggml_backend_free(b);
+            }
+        }
+    };
+    using backend_handle_ptr = std::unique_ptr<ggml_backend, backend_deleter>;
+
     ggml_backend_t backend_cpu = nullptr;
-    std::vector<ggml_backend_ptr> backends;
+    std::vector<backend_handle_ptr> backends;
 
     // training
     ggml_opt_context_t opt_ctx = nullptr;

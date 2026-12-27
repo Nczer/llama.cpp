@@ -1908,6 +1908,18 @@ struct llama_moe_cache::impl {
     ggml_backend_buffer_ptr buf_host;
     size_t buf_host_size = 0;
 
+    // reusable scratch buffers for sample_map() (avoids per-poll heap allocations)
+    struct sample_map_item {
+        uint8_t tier;
+        uint8_t heat;
+        uint8_t miss;
+    };
+    mutable std::vector<sample_map_item> sample_scratch_all;
+    mutable std::vector<int32_t>         sample_scratch_map;
+    mutable std::vector<float>           sample_scratch_crf;
+    mutable std::vector<int64_t>         sample_scratch_last_use;
+    mutable std::vector<int64_t>         sample_scratch_clock;
+
     // views used by copy_experts
     ggml_context_ptr ctx_views;
 
@@ -4878,17 +4890,13 @@ struct llama_moe_cache::impl {
             max_cells = LLAMA_MOE_CACHE_MAP_MAX_CELLS;
         }
 
-        struct item {
-            uint8_t tier;
-            uint8_t heat;
-            uint8_t miss;
-        };
-        std::vector<item> all;
+        auto & all          = sample_scratch_all;
+        auto & dev_map      = sample_scratch_map;
+        auto & dev_crf      = sample_scratch_crf;
+        auto & dev_last_use = sample_scratch_last_use;
+        auto & dev_clock    = sample_scratch_clock;
+        all.clear();
         uint64_t total_blob_b = 0;
-        std::vector<int32_t> dev_map;
-        std::vector<float>   dev_crf;
-        std::vector<int64_t> dev_last_use;
-        std::vector<int64_t> dev_clock;
         for (size_t ig = 0; ig < groups.size(); ++ig) {
             const group & g = groups[ig];
             total_blob_b += g.host_bytes;

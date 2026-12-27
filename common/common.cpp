@@ -1321,7 +1321,7 @@ void common_moe_cache_fit(common_params & params) {
             }
             // a paired draft context is created with the main context as its ctx_other, which stays loaded for it
             common_fit_loaded loaded_main;
-            common_fit_loaded * keep_main = (has_draft || spec_mtp) && params.speculative.draft.ctx_paired ? &loaded_main : nullptr;
+            common_fit_loaded * keep_main = ((has_draft || spec_mtp) && params.speculative.draft.ctx_paired) || spec_mtp ? &loaded_main : nullptr;
             m.mem = common_get_device_memory_data(paths, &mparams, &cparams, m.devs, n_gpu_layers, n_skip, n_ctx_train, m.n_expert, keep_main, log_level);
             if (n_ctx_auto && n_ctx_fit == 0) {
                 n_ctx_fit     = (uint32_t) std::min<uint64_t>((uint64_t) n_ctx_train*n_streams, UINT32_MAX);
@@ -1362,8 +1362,23 @@ void common_moe_cache_fit(common_params & params) {
                             } else {
                                 m.mem[i].compute += mem_dft[j].compute;
                             }
-                            m.mem[i].cuda_scratch += mem_dft[j].cuda_scratch;
+                            // Paired draft/MTP contexts share ctx_tgt's GPU backend (and thus its VMM scratch pool).
+                            if (params.speculative.draft.ctx_paired) {
+                                m.mem[i].cuda_scratch = std::max(m.mem[i].cuda_scratch, mem_dft[j].cuda_scratch);
+                            } else {
+                                m.mem[i].cuda_scratch += mem_dft[j].cuda_scratch;
+                            }
                         }
+                    }
+                }
+                // MTP allocates h_nextn_dev ([n_embd_nextn, n_batch + n_seq_max], BF16 on GPU) on the output device
+                // AFTER common_moe_cache_fit finishes; budget it here so the MoE cache doesn't over-commit VRAM.
+                if (spec_mtp && loaded_main.model && !m.devs.empty()) {
+                    const int32_t n_embd_nextn = llama_model_n_embd_nextn(loaded_main.model.get());
+                    if (n_embd_nextn > 0) {
+                        const size_t n_rows = (size_t) cparams.n_batch + (size_t) std::max<uint32_t>(1, cparams.n_seq_max);
+                        const size_t h_nextn_bytes = (size_t) n_embd_nextn * n_rows * sizeof(ggml_bf16_t);
+                        m.mem[m.devs.size() - 1].context += h_nextn_bytes;
                     }
                 }
             }

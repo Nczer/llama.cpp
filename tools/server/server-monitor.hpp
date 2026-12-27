@@ -571,6 +571,22 @@ inline server_sys_telemetry collect_sys_telemetry() {
     return out;
 }
 
+// Coalesce concurrent / multi-tab telemetry polls within ttl_ms so nvmlDeviceGetPcieThroughput()
+// (~42 ms synchronous PCIe sampling window) is never multiplied across N tabs or router streams.
+inline server_sys_telemetry collect_sys_telemetry_cached(int64_t ttl_ms = 400) {
+    static std::mutex           mtx;
+    static int64_t              last_us = 0;
+    static server_sys_telemetry cached;
+    std::lock_guard<std::mutex> lock(mtx);
+    const int64_t now_us = ggml_time_us();
+    if (last_us > 0 && (now_us - last_us) < ttl_ms * 1000LL) {
+        return cached;
+    }
+    cached  = collect_sys_telemetry();
+    last_us = ggml_time_us();
+    return cached;
+}
+
 static constexpr const char * SERVER_MONITOR_HTML = R"HTML(<!doctype html>
 <html lang="en" data-theme="dark">
 <head>
@@ -2541,9 +2557,14 @@ refreshModelAliases();
 
 // ---------- Single-Publisher SSE State Stream (/api/state/stream) with /v1/status fallback ----------
 let sseConnected = false;
+let sseAbort = null;
+let sseReconnectTimer = null;
 let pollTimer = null;
+let reqTimer = null;
+let logTimer = null;
 
 async function pollOnce() {
+  if (document.hidden) return;
   try {
     const r = await fetch('/v1/status', { cache: 'no-store' });
     if (r.status === 503) { // server still loading the model (e.g. via router proxy)
@@ -2562,18 +2583,30 @@ async function pollOnce() {
 function setSseBadge(on) {
   sseConnected = on;
   const el = $('sse-tag');
-  el.textContent = on ? 'SSE' : 'POLL';
+  el.textContent = on ? 'SSE' : (document.hidden ? 'PAUSED' : 'POLL');
   el.className = 'sse-tag' + (on ? ' on' : '');
-  if (on && pollTimer) { clearInterval(pollTimer); pollTimer = null; }
-  if (!on && !pollTimer) { pollTimer = setInterval(pollOnce, 1000); }
+  if ((on || document.hidden) && pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+  if (!on && !document.hidden && !pollTimer) { pollTimer = setInterval(pollOnce, 1000); }
+}
+
+function stopStateStream() {
+  if (sseReconnectTimer) { clearTimeout(sseReconnectTimer); sseReconnectTimer = null; }
+  if (sseAbort) { try { sseAbort.abort(); } catch (e) {} sseAbort = null; }
+  setSseBadge(false);
 }
 
 async function connectStateStream() {
+  if (document.hidden) return;
+  if (sseReconnectTimer) { clearTimeout(sseReconnectTimer); sseReconnectTimer = null; }
+  if (sseAbort) { try { sseAbort.abort(); } catch (e) {} }
+  const ac = new AbortController();
+  sseAbort = ac;
   let cleanEnd = false;
   try {
     const resp = await fetch('/api/state/stream', {
       headers: { 'Accept': 'text/event-stream' },
-      cache: 'no-store'
+      cache: 'no-store',
+      signal: ac.signal
     });
     if (!resp.ok || !resp.body) throw new Error('HTTP ' + resp.status);
     setSseBadge(true);
@@ -2596,15 +2629,18 @@ async function connectStateStream() {
       }
     }
   } catch (e) {
+    if (ac.signal.aborted) return;
     // fallback handled below
   }
+  if (sseAbort === ac) sseAbort = null;
   setSseBadge(false);
+  if (document.hidden) return;
   if (cleanEnd) {
     // Server ended stream cleanly (e.g. model switch router <-> child): refresh and reattach quickly
     pollOnce();
-    setTimeout(connectStateStream, 300);
+    sseReconnectTimer = setTimeout(connectStateStream, 300);
   } else {
-    setTimeout(connectStateStream, 2000);
+    sseReconnectTimer = setTimeout(connectStateStream, 2000);
   }
 }
 
@@ -2665,7 +2701,8 @@ function switchTab(tab) {
   for (const p of document.querySelectorAll('.tab-panel')) p.classList.toggle('is-active', p.id === 'panel-' + tab);
   if (tab === 'slots' && lastStatus) renderHardware(lastStatus);
   if (tab === 'requests') pollRequests(true);
-  if (tab === 'logs') { renderLogs(); if (logFollow) { const s = $('log-stream'); s.scrollTop = s.scrollHeight; } }
+  if (tab === 'logs') { pollLogs(); renderLogs(); if (logFollow) { const s = $('log-stream'); s.scrollTop = s.scrollHeight; } }
+  scheduleAuxPolls();
 }
 for (const b of document.querySelectorAll('.tab-btn')) b.onclick = () => switchTab(b.dataset.tab);
 $('log-ticker').onclick = () => switchTab('logs');
@@ -3138,12 +3175,35 @@ $('log-copy').onclick = () => {
   setTimeout(() => { $('log-copy').textContent = 'Copy'; }, 1000);
 };
 
-pollOnce();
-connectStateStream();
-pollRequests();
-pollLogs();
-setInterval(pollRequests, 900);
-setInterval(pollLogs, 750);
+function scheduleAuxPolls() {
+  if (reqTimer) { clearInterval(reqTimer); reqTimer = null; }
+  if (logTimer) { clearInterval(logTimer); logTimer = null; }
+  if (document.hidden) return;
+  if (activeTab === 'requests') {
+    reqTimer = setInterval(pollRequests, 2000);
+  }
+  logTimer = setInterval(pollLogs, activeTab === 'logs' ? 1000 : 2500);
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    stopStateStream();
+    scheduleAuxPolls();
+  } else {
+    pollOnce();
+    connectStateStream();
+    pollLogs();
+    if (activeTab === 'requests') pollRequests(true);
+    scheduleAuxPolls();
+  }
+});
+
+if (!document.hidden) {
+  pollOnce();
+  connectStateStream();
+  pollLogs();
+  scheduleAuxPolls();
+}
 </script>
 </body>
 </html>

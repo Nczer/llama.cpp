@@ -1981,6 +1981,15 @@ private:
     std::deque<monitor_req_record> monitor_recent_requests;
     monitor_store::state_stream_hub state_hub;
 
+    // Cached experts_map snapshot so /monitor treats the inference loop as first-class:
+    // throttled during active decode/prefill and zero-GPU-copy when idle & unchanged.
+    json     cached_experts_map        = nullptr;
+    int64_t  t_experts_map_us          = 0;
+    uint64_t cached_experts_map_ops    = UINT64_MAX;
+    int32_t  cached_experts_map_slots  = -1;
+    int64_t  cached_experts_map_res    = -1;
+    bool     cached_experts_map_borrow = false;
+
     // queued prompt stats - llama_decode() is async, so the timing is only valid after a sync
     // note: kept out of server_metrics, which is copied as-is into the task result
     int64_t  t_decode_start  = 0; // start of the last submitted decode
@@ -2043,6 +2052,11 @@ private:
 
         ctx_tgt = nullptr;
         model_tgt = nullptr;
+        cached_experts_map       = nullptr;
+        t_experts_map_us         = 0;
+        cached_experts_map_ops   = UINT64_MAX;
+        cached_experts_map_slots = -1;
+        cached_experts_map_res   = -1;
     }
 
     void handle_sleeping_state(bool new_state) {
@@ -5346,6 +5360,62 @@ private:
                         ? *params_base.model_alias.begin()
                         : params_base.model.get_name();
 
+                    llama_moe_cache_vram_status vst = {};
+                    const bool vok = ctx_tgt != nullptr && llama_moe_cache_vram_get_status(ctx_tgt, &vst) && vst.active;
+                    const uint64_t vram_ops = vst.cache_hits + vst.cache_misses;
+                    const double   vram_hr  = vram_ops > 0 ? (double) vst.cache_hits / (double) vram_ops : 0.0;
+
+                    auto build_experts_map_json = [&]() -> json {
+                        if (ctx_tgt == nullptr) {
+                            cached_experts_map = nullptr;
+                            return nullptr;
+                        }
+                        const int64_t now_us = ggml_time_us();
+                        const bool topo_changed =
+                            cached_experts_map.is_null() ||
+                            vst.expert_slots  != cached_experts_map_slots ||
+                            vst.reserve_mib   != cached_experts_map_res ||
+                            vst.borrow_active != cached_experts_map_borrow;
+                        const bool ops_changed = (vram_ops != cached_experts_map_ops);
+                        // Refresh immediately on topology change or transition to idle with new hits/misses;
+                        // during active inference refresh at most once every 2s to avoid D2H sync jitter.
+                        const bool need_refresh = topo_changed ||
+                            (ops_changed && (slots_processing == 0 || (now_us - t_experts_map_us) >= 2000000LL));
+                        if (!need_refresh) {
+                            return cached_experts_map;
+                        }
+                        llama_moe_cache_expert_map em = {};
+                        if (!llama_moe_cache_sample_map(ctx_tgt, &em, 240) || em.n_cells <= 0) {
+                            cached_experts_map = nullptr;
+                            return nullptr;
+                        }
+                        json tiers  = json::array();
+                        json heats  = json::array();
+                        json misses = json::array();
+                        for (int32_t i = 0; i < em.n_cells; ++i) {
+                            tiers.push_back((int) em.tier[i]);
+                            heats.push_back((int) em.heat[i]);
+                            misses.push_back((int) em.miss[i]);
+                        }
+                        cached_experts_map = json {
+                            {"total",          em.n_total},
+                            {"vram",           em.n_vram},
+                            {"ram",            em.n_ram},
+                            {"disk",           em.n_disk},
+                            {"pinned_mib",     (int64_t) (em.pinned_bytes     / (1024ULL * 1024ULL))},
+                            {"total_blob_mib", (int64_t) (em.total_blob_bytes / (1024ULL * 1024ULL))},
+                            {"tier",           std::move(tiers)},
+                            {"heat",           std::move(heats)},
+                            {"miss",           std::move(misses)},
+                        };
+                        t_experts_map_us          = now_us;
+                        cached_experts_map_ops    = vram_ops;
+                        cached_experts_map_slots  = vst.expert_slots;
+                        cached_experts_map_res    = vst.reserve_mib;
+                        cached_experts_map_borrow = vst.borrow_active;
+                        return cached_experts_map;
+                    };
+
                     res->payload = json {
                         {"status", "ok"},
                         {"model", {
@@ -5422,57 +5492,27 @@ private:
                             {"misses",         vc.misses},
                             {"pruned",         vc.pruned},
                         }},
-                        {"vram", [&]() -> json {
-                            llama_moe_cache_vram_status vst = {};
-                            const bool vok = ctx_tgt != nullptr && llama_moe_cache_vram_get_status(ctx_tgt, &vst) && vst.active;
-                            const uint64_t tot = vst.cache_hits + vst.cache_misses;
-                            const double hr = tot > 0 ? (double) vst.cache_hits / (double) tot : 0.0;
-                            return json {
-                                {"active",                vok},
-                                {"elastic",               vok},
-                                {"reserve_mib",           vst.reserve_mib},
-                                {"user_reserve_mib",      active_vram_reserve_mib.load(std::memory_order_acquire)},
-                                {"mmproj_hold_mib",       mmproj_vram_held_mib.load(std::memory_order_acquire)},
-                                {"expert_cache_mib",      (int64_t) (vst.expert_cache_bytes      / (1024ULL * 1024ULL))},
-                                {"expert_cache_full_mib", (int64_t) (vst.expert_cache_full_bytes / (1024ULL * 1024ULL))},
-                                {"expert_slots",          vst.expert_slots},
-                                {"expert_slots_full",     vst.expert_slots_full},
-                                {"vram_free_mib",         (int64_t) (vst.vram_free_bytes  / (1024ULL * 1024ULL))},
-                                {"vram_total_mib",        (int64_t) (vst.vram_total_bytes / (1024ULL * 1024ULL))},
-                                {"borrow_active",         vst.borrow_active},
-                                {"borrow_mib",            (int64_t) (vst.borrow_bytes / (1024ULL * 1024ULL))},
-                                {"borrow_slots",          vst.borrow_slots},
-                                {"cache_hits",            vst.cache_hits},
-                                {"cache_misses",          vst.cache_misses},
-                                {"cache_cpu",             vst.cache_cpu},
-                                {"hit_rate",              hr},
-                            };
-                        }()},
-                        {"experts_map", [&]() -> json {
-                            llama_moe_cache_expert_map em = {};
-                            if (ctx_tgt == nullptr || !llama_moe_cache_sample_map(ctx_tgt, &em, 240) || em.n_cells <= 0) {
-                                return nullptr;
-                            }
-                            json tiers = json::array();
-                            json heats = json::array();
-                            json misses = json::array();
-                            for (int32_t i = 0; i < em.n_cells; ++i) {
-                                tiers.push_back((int) em.tier[i]);
-                                heats.push_back((int) em.heat[i]);
-                                misses.push_back((int) em.miss[i]);
-                            }
-                            return json {
-                                {"total",          em.n_total},
-                                {"vram",           em.n_vram},
-                                {"ram",            em.n_ram},
-                                {"disk",           em.n_disk},
-                                {"pinned_mib",     (int64_t) (em.pinned_bytes     / (1024ULL * 1024ULL))},
-                                {"total_blob_mib", (int64_t) (em.total_blob_bytes / (1024ULL * 1024ULL))},
-                                {"tier",           std::move(tiers)},
-                                {"heat",           std::move(heats)},
-                                {"miss",           std::move(misses)},
-                            };
-                        }()},
+                        {"vram", json {
+                            {"active",                vok},
+                            {"elastic",               vok},
+                            {"reserve_mib",           vst.reserve_mib},
+                            {"user_reserve_mib",      active_vram_reserve_mib.load(std::memory_order_acquire)},
+                            {"mmproj_hold_mib",       mmproj_vram_held_mib.load(std::memory_order_acquire)},
+                            {"expert_cache_mib",      (int64_t) (vst.expert_cache_bytes      / (1024ULL * 1024ULL))},
+                            {"expert_cache_full_mib", (int64_t) (vst.expert_cache_full_bytes / (1024ULL * 1024ULL))},
+                            {"expert_slots",          vst.expert_slots},
+                            {"expert_slots_full",     vst.expert_slots_full},
+                            {"vram_free_mib",         (int64_t) (vst.vram_free_bytes  / (1024ULL * 1024ULL))},
+                            {"vram_total_mib",        (int64_t) (vst.vram_total_bytes / (1024ULL * 1024ULL))},
+                            {"borrow_active",         vst.borrow_active},
+                            {"borrow_mib",            (int64_t) (vst.borrow_bytes / (1024ULL * 1024ULL))},
+                            {"borrow_slots",          vst.borrow_slots},
+                            {"cache_hits",            vst.cache_hits},
+                            {"cache_misses",          vst.cache_misses},
+                            {"cache_cpu",             vst.cache_cpu},
+                            {"hit_rate",              vram_hr},
+                        }},
+                        {"experts_map", build_experts_map_json()},
                         {"mmproj", {
                             {"configured",     !mmproj_path_saved.empty() || mctx != nullptr},
                             {"on_demand",      params_base.mmproj_on_demand},
@@ -7773,7 +7813,7 @@ const char * server_context::monitor_html() {
 }
 
 json server_context::monitor_unloaded_status_json(const std::vector<std::string> & running_models) {
-    const auto sys = server_monitor::collect_sys_telemetry();
+    const auto sys = server_monitor::collect_sys_telemetry_cached();
     json gpus_json, cpu_json, ram_json, disk_json;
     serialize_sys_telemetry_json(sys, gpus_json, cpu_json, ram_json, disk_json);
     json running_json = json::array();
@@ -9536,7 +9576,7 @@ void server_routes::init_routes() {
         // Collect OS + NVML telemetry on the HTTP/SSE worker thread instead of the main
         // inference loop: nvmlDeviceGetPcieThroughput() blocks ~20 ms per direction (~42 ms total).
         json payload = result->to_json();
-        const auto sys = server_monitor::collect_sys_telemetry();
+        const auto sys = server_monitor::collect_sys_telemetry_cached();
         json gpus_json, cpu_json, ram_json, disk_json;
         serialize_sys_telemetry_json(sys, gpus_json, cpu_json, ram_json, disk_json);
         payload["cpu"]  = std::move(cpu_json);

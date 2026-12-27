@@ -521,13 +521,21 @@ llama_context::llama_context(
     }
 
     if (!hparams.vocab_only) {
-        // GPU backends
+        // GPU backends — reuse ctx_parent's GPU backend when paired (avoids a duplicate
+        // CUDA context's cuBLAS handle, workspace, and VMM scratch pool in draft/MTP contexts)
         for (const auto & dev : model.devices) {
+            ggml_backend_t shared_b = (ctx_parent != nullptr && !model.no_alloc())
+                ? ctx_parent->backend_from_dev(dev.dev)
+                : nullptr;
+            if (shared_b != nullptr) {
+                backends.emplace_back(shared_b, backend_deleter{false});
+                continue;
+            }
             ggml_backend_t backend = ggml_backend_dev_init(dev.dev, nullptr);
             if (backend == nullptr) {
                 throw std::runtime_error(format("failed to initialize %s backend", ggml_backend_dev_name(dev.dev)));
             }
-            backends.emplace_back(backend);
+            backends.emplace_back(backend, backend_deleter{true});
         }
 
         // tensors of ctx_other (e.g. a shared KV cache) can be on devices that this model does not use
@@ -538,11 +546,18 @@ llama_context::llama_context(
                 if (found) {
                     continue;
                 }
+                ggml_backend_t shared_b = (ctx_parent != nullptr && !model.no_alloc())
+                    ? ctx_parent->backend_from_dev(dev_other.dev)
+                    : nullptr;
+                if (shared_b != nullptr) {
+                    backends.emplace_back(shared_b, backend_deleter{false});
+                    continue;
+                }
                 ggml_backend_t backend = ggml_backend_dev_init(dev_other.dev, nullptr);
                 if (backend == nullptr) {
                     throw std::runtime_error(format("failed to initialize %s backend", ggml_backend_dev_name(dev_other.dev)));
                 }
-                backends.emplace_back(backend);
+                backends.emplace_back(backend, backend_deleter{true});
             }
         }
 
@@ -554,7 +569,7 @@ llama_context::llama_context(
                 if (backend == nullptr) {
                     throw std::runtime_error(format("failed to initialize %s backend", ggml_backend_dev_name(dev)));
                 }
-                backends.emplace_back(backend);
+                backends.emplace_back(backend, backend_deleter{true});
             }
         }
 
@@ -563,7 +578,7 @@ llama_context::llama_context(
         if (backend_cpu == nullptr) {
             throw std::runtime_error("failed to initialize CPU backend");
         }
-        backends.emplace_back(backend_cpu);
+        backends.emplace_back(backend_cpu, backend_deleter{true});
 
         // create a list of the set_n_threads functions in the backends
         for (auto & backend : backends) {
@@ -2109,6 +2124,24 @@ bool llama_context::h_nextn_dev_alloc() {
         return fail("no device backend for the model output");
     }
 
+    ggml_type h_type = GGML_TYPE_F32;
+    {
+        ggml_init_params p = { 8 * ggml_tensor_overhead(), nullptr, true };
+        ggml_context_ptr pctx(ggml_init(p));
+        if (pctx) {
+            const int64_t n_embd_n = model.hparams.n_embd_nextn();
+            ggml_tensor * dst  = ggml_new_tensor_2d(pctx.get(), GGML_TYPE_BF16, n_embd_n, 2);
+            ggml_tensor * src  = ggml_new_tensor_2d(pctx.get(), GGML_TYPE_F32,  n_embd_n, 1);
+            ggml_tensor * idxs = ggml_new_tensor_1d(pctx.get(), GGML_TYPE_I64,  1);
+            ggml_tensor * rows = ggml_new_tensor_1d(pctx.get(), GGML_TYPE_I32,  1);
+            ggml_tensor * op_s = ggml_set_rows(pctx.get(), dst, src, idxs);
+            ggml_tensor * op_g = ggml_get_rows(pctx.get(), dst, rows);
+            if (ggml_backend_supports_op(h_nextn_backend, op_s) && ggml_backend_supports_op(h_nextn_backend, op_g)) {
+                h_type = GGML_TYPE_BF16;
+            }
+        }
+    }
+
     ggml_init_params params = {
         /*.mem_size   =*/ ggml_tensor_overhead(),
         /*.mem_buffer =*/ nullptr,
@@ -2116,7 +2149,7 @@ bool llama_context::h_nextn_dev_alloc() {
     };
     ctx_h_nextn_dev.reset(ggml_init(params));
 
-    h_nextn_dev = ggml_new_tensor_2d(ctx_h_nextn_dev.get(), GGML_TYPE_F32, model.hparams.n_embd_nextn(), cparams.n_batch + cparams.n_seq_max);
+    h_nextn_dev = ggml_new_tensor_2d(ctx_h_nextn_dev.get(), h_type, model.hparams.n_embd_nextn(), cparams.n_batch + cparams.n_seq_max);
     ggml_set_name(h_nextn_dev, "h_nextn_dev");
 
     buf_h_nextn_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_h_nextn_dev.get(), ggml_backend_dev_buffer_type(h_nextn_dev_dev)));
@@ -2132,8 +2165,9 @@ bool llama_context::h_nextn_dev_alloc() {
         return fail("the device has no events");
     }
 
-    LLAMA_LOG_INFO("%s: %10s h_nextn buffer size = %8.2f MiB\n", __func__,
-            ggml_backend_buffer_name(buf_h_nextn_dev.get()), ggml_backend_buffer_get_size(buf_h_nextn_dev.get())/1024.0/1024.0);
+    LLAMA_LOG_INFO("%s: %10s h_nextn buffer size = %8.2f MiB (%s)\n", __func__,
+            ggml_backend_buffer_name(buf_h_nextn_dev.get()), ggml_backend_buffer_get_size(buf_h_nextn_dev.get())/1024.0/1024.0,
+            ggml_type_name(h_type));
 
     return true;
 }
@@ -2164,7 +2198,14 @@ bool llama_context::get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out) 
     } else {
         synchronize();
     }
-    ggml_backend_tensor_get(h_nextn_dev, out, row0*h_nextn_dev->nb[1], n_rows*h_nextn_dev->nb[1]);
+    if (h_nextn_dev->type == GGML_TYPE_BF16) {
+        const int64_t n_elem = n_rows * h_nextn_dev->ne[0];
+        std::vector<ggml_bf16_t> tmp((size_t) n_elem);
+        ggml_backend_tensor_get(h_nextn_dev, tmp.data(), row0*h_nextn_dev->nb[1], (size_t) n_rows*h_nextn_dev->nb[1]);
+        ggml_bf16_to_fp32_row(tmp.data(), out, n_elem);
+    } else {
+        ggml_backend_tensor_get(h_nextn_dev, out, row0*h_nextn_dev->nb[1], n_rows*h_nextn_dev->nb[1]);
+    }
     return true;
 }
 
@@ -2176,7 +2217,14 @@ bool llama_context::set_h_nextn_rows(int64_t row0, int64_t n_rows, const float *
     if (ev_h_nextn_read_recorded) {
         ggml_backend_event_synchronize(ev_h_nextn_read.get());
     }
-    ggml_backend_tensor_set(h_nextn_dev, data, row0*h_nextn_dev->nb[1], n_rows*h_nextn_dev->nb[1]);
+    if (h_nextn_dev->type == GGML_TYPE_BF16) {
+        const int64_t n_elem = n_rows * h_nextn_dev->ne[0];
+        std::vector<ggml_bf16_t> tmp((size_t) n_elem);
+        ggml_fp32_to_bf16_row(data, tmp.data(), n_elem);
+        ggml_backend_tensor_set(h_nextn_dev, tmp.data(), row0*h_nextn_dev->nb[1], (size_t) n_rows*h_nextn_dev->nb[1]);
+    } else {
+        ggml_backend_tensor_set(h_nextn_dev, data, row0*h_nextn_dev->nb[1], n_rows*h_nextn_dev->nb[1]);
+    }
     return true;
 }
 
