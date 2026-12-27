@@ -3137,6 +3137,39 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             break;
         }
     }
+    static const bool moe_bf16_en = [] {
+        const char * e = getenv("GGML_CUDA_MOE_BF16");
+        return e == nullptr || *e == '\0' || atoi(e) != 0;
+    }();
+    const int cc_dev = ggml_cuda_info().devices[cuda_ctx->device].cc;
+    const auto set_tensor_bf16 = [](ggml_tensor * t) {
+        t->type  = GGML_TYPE_BF16;
+        t->nb[0] = ggml_type_size(GGML_TYPE_BF16);
+        t->nb[1] = t->nb[0] * t->ne[0];
+        for (int d = 2; d < GGML_MAX_DIMS; ++d) {
+            t->nb[d] = t->nb[d - 1] * t->ne[d - 1];
+        }
+    };
+    const auto is_quant_mm_bf16_ok = [&](const ggml_tensor * w, bool is_id) {
+        return w != nullptr && ggml_is_quantized(w->type) &&
+            ggml_cuda_should_use_mmq(w->type, cc_dev, 64, is_id ? w->ne[2] : 0) &&
+            ggml_cuda_should_use_mmvq(w->type, cc_dev, 1) &&
+            (w->view_src == nullptr ||
+             (w->buffer != nullptr && ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE));
+    };
+    const auto glu_bf16_supported = [](const ggml_tensor * glu) {
+        switch (ggml_get_glu_op(glu)) {
+            case GGML_GLU_OP_REGLU:
+            case GGML_GLU_OP_GEGLU:
+            case GGML_GLU_OP_SWIGLU:
+            case GGML_GLU_OP_GEGLU_ERF:
+            case GGML_GLU_OP_GEGLU_QUICK:
+                return true;
+            default:
+                return false;
+        }
+    };
+
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         // Keep the inputs of the fused gate/up/GLU MMQ kernel alive until the GLU so that they cannot alias its output (under op offload the weights are buffer copies).
         // The gate and up outputs are not kept: the fused kernel never writes them, so the GLU output may reuse them in place.
@@ -3153,6 +3186,66 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                         }
                     }
                 }
+            }
+
+            // Narrow gated MoE FFN intermediate (MUL_MAT_ID gate + up -> GLU -> quantized MUL_MAT_ID) to BF16 on Ampere+
+            // to halve HBM traffic and peak MoE compute VRAM across SWIGLU/GEGLU/REGLU MoE models.
+            if (ok && moe_bf16_en && cc_dev >= GGML_CUDA_CC_AMPERE &&
+                    gate->op == GGML_OP_MUL_MAT_ID && up->op == GGML_OP_MUL_MAT_ID &&
+                    glu_bf16_supported(glu) &&
+                    gate->type == GGML_TYPE_F32 && up->type == GGML_TYPE_F32 && glu->type == GGML_TYPE_F32 &&
+                    ggml_is_contiguous(gate) && ggml_is_contiguous(up) && ggml_is_contiguous(glu) &&
+                    glu->ne[0] % QK8_1 == 0 &&
+                    gate->src[1]->ne[1] == 1 && up->src[1]->ne[1] == 1 &&
+                    is_quant_mm_bf16_ok(gate->src[0], true) && is_quant_mm_bf16_ok(up->src[0], true) &&
+                    ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU }, { i + 2 })) {
+                auto check_glu_triplet = [&](int base, ggml_op mm_op) {
+                    const ggml_tensor * g_n = cgraph->nodes[base + 2];
+                    for (int k = 0; k < 3; ++k) {
+                        const ggml_tensor * t = cgraph->nodes[base + k];
+                        if (t->buffer != nullptr || t->view_src != nullptr || (t->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                            return false;
+                        }
+                    }
+                    int n_down = 0;
+                    for (int j = base + 3; j < cgraph->n_nodes; ++j) {
+                        const ggml_tensor * c = cgraph->nodes[j];
+                        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                            if (c->src[s] == g_n) {
+                                if (c->op != mm_op || s != 1 || !is_quant_mm_bf16_ok(c->src[0], mm_op == GGML_OP_MUL_MAT_ID)) {
+                                    return false;
+                                }
+                                ++n_down;
+                            }
+                        }
+                    }
+                    return n_down >= 1;
+                };
+
+                const bool has_shared = i + 5 < cgraph->n_nodes && ggml_cuda_match_shared_expert(cgraph, i, i + 3);
+                bool can_narrow = check_glu_triplet(i, GGML_OP_MUL_MAT_ID);
+                if (can_narrow && has_shared) {
+                    ggml_tensor * s_glu  = cgraph->nodes[i + 5];
+                    ggml_tensor * s_gate = s_glu->src[0];
+                    ggml_tensor * s_up   = s_glu->src[1];
+                    can_narrow = s_gate->type == GGML_TYPE_F32 && s_up->type == GGML_TYPE_F32 && s_glu->type == GGML_TYPE_F32 &&
+                        ggml_is_contiguous(s_gate) && ggml_is_contiguous(s_up) && ggml_is_contiguous(s_glu) &&
+                        is_quant_mm_bf16_ok(s_gate->src[0], false) && is_quant_mm_bf16_ok(s_up->src[0], false) &&
+                        check_glu_triplet(i + 3, GGML_OP_MUL_MAT);
+                }
+                if (can_narrow) {
+                    for (int k = 0; k < 3; ++k) {
+                        set_tensor_bf16(cgraph->nodes[i + k]);
+                    }
+                    if (has_shared) {
+                        for (int k = 0; k < 3; ++k) {
+                            set_tensor_bf16(cgraph->nodes[i + 3 + k]);
+                        }
+                    }
+                }
+            }
+
+            if (ok && ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, cuda_ctx->device)) {
                 i += 2;
                 continue;
             }
@@ -3169,22 +3262,12 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
 
             // Narrow MoE FFN intermediate (MUL_MAT_ID -> act -> quantized MUL_MAT_ID) to BF16 on Ampere+
             // to halve HBM traffic on up-write + down-quantize-read and halve peak MoE compute VRAM.
-            static const bool moe_bf16_en = [] {
-                const char * e = getenv("GGML_CUDA_MOE_BF16");
-                return e == nullptr || *e == '\0' || atoi(e) != 0;
-            }();
-            const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
-            if (moe_bf16_en && cc >= GGML_CUDA_CC_AMPERE &&
+            if (moe_bf16_en && cc_dev >= GGML_CUDA_CC_AMPERE &&
                     mm_act.mm->op == GGML_OP_MUL_MAT_ID &&
                     mm_act.mm->type == GGML_TYPE_F32 &&
                     mm_act.mm->src[1]->ne[1] == 1 &&
                     mm_act.dst->ne[0] % QK8_1 == 0) {
-                const ggml_tensor * src0 = mm_act.mm->src[0];
-                const bool src0_ok = ggml_cuda_should_use_mmq(src0->type, cc, 64, src0->ne[2]) &&
-                    ggml_cuda_should_use_mmvq(src0->type, cc, 1) &&
-                    (src0->view_src == nullptr ||
-                     (src0->buffer != nullptr && ggml_backend_buffer_get_usage(src0->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE));
-                bool chain_ok = src0_ok;
+                bool chain_ok = is_quant_mm_bf16_ok(mm_act.mm->src[0], true);
                 for (int k = 0; k < mm_act.node_count && chain_ok; ++k) {
                     const ggml_tensor * t = cgraph->nodes[i + k];
                     if (t->buffer != nullptr || t->view_src != nullptr || (t->flags & GGML_TENSOR_FLAG_OUTPUT)) {
@@ -3196,10 +3279,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                     const ggml_tensor * c = cgraph->nodes[j];
                     for (int s = 0; s < GGML_MAX_SRC; ++s) {
                         if (c->src[s] == mm_act.dst) {
-                            if (c->op != GGML_OP_MUL_MAT_ID || s != 1 || c->src[0] == nullptr ||
-                                    !ggml_is_quantized(c->src[0]->type) ||
-                                    !ggml_cuda_should_use_mmq(c->src[0]->type, cc, 64, c->src[0]->ne[2]) ||
-                                    !ggml_cuda_should_use_mmvq(c->src[0]->type, cc, 1)) {
+                            if (c->op != GGML_OP_MUL_MAT_ID || s != 1 || !is_quant_mm_bf16_ok(c->src[0], true)) {
                                 chain_ok = false;
                                 break;
                             }
@@ -3209,13 +3289,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                 }
                 if (chain_ok && n_down >= 1) {
                     for (int k = 0; k < mm_act.node_count; ++k) {
-                        ggml_tensor * t = cgraph->nodes[i + k];
-                        t->type  = GGML_TYPE_BF16;
-                        t->nb[0] = ggml_type_size(GGML_TYPE_BF16);
-                        t->nb[1] = t->nb[0] * t->ne[0];
-                        for (int d = 2; d < GGML_MAX_DIMS; ++d) {
-                            t->nb[d] = t->nb[d - 1] * t->ne[d - 1];
-                        }
+                        set_tensor_bf16(cgraph->nodes[i + k]);
                     }
                 }
             }
