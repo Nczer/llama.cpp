@@ -946,18 +946,36 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
         const auto kv_head = mctx_cur->get_head();
 
         ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
-        ggml_tensor * conv_win = nullptr;
+        ggml_tensor * conv_win = nullptr; // [n_conv, channels, s]
         int64_t n_hist = 0;
         if (cparams.rs_replay) {
             n_hist = n_conv + cparams.n_rs_seq + 1;
             ggml_tensor * hist_rows = build_rs(inp, conv_states_all, conv_states_all->ne[0], s);
             ggml_tensor * hist      = ggml_reshape_3d(ctx0, hist_rows, channels, n_hist, s);
             ggml_tensor * win_cols  = n_conv == inp->rep_cols_r->ne[0] ? inp->rep_cols_r : inp->rep_cols_p;
-            conv_win = ggml_get_rows(ctx0, hist, win_cols); // [channels, n_conv, s]
+            conv_win = ggml_cont(ctx0, ggml_transpose(ctx0, ggml_get_rows(ctx0, hist, win_cols))); // [n_conv, channels, s]
         } else {
-            ggml_tensor * cs = ggml_reshape_3d(ctx0, build_rs(inp, conv_states_all, hparams.n_embd_r(), s), n_conv, channels, s);
-            conv_win = ggml_cont(ctx0, ggml_transpose(ctx0, cs)); // [channels, n_conv, s]
+            conv_win = ggml_reshape_3d(ctx0, build_rs(inp, conv_states_all, hparams.n_embd_r(), s), n_conv, channels, s);
         }
+
+        // Split conv state and weights across Q, K, V so depthwise ssm_conv runs directly on each
+        // projection without concatenating Q+K+V or transposing the full chunk buffer.
+        const int64_t q_w = h * d;
+        const int64_t k_w = h * d * r;
+        const int64_t v_w = h * v * r;
+        auto slice_win = [&](int64_t off, int64_t cw) {
+            auto * vw = ggml_view_3d(ctx0, conv_win, n_conv, cw, s,
+                    conv_win->nb[1], conv_win->nb[2], (size_t) off * conv_win->nb[1]);
+            return ggml_is_contiguous(vw) ? vw : ggml_cont(ctx0, vw);
+        };
+        ggml_tensor * win_q = slice_win(0,         q_w);
+        ggml_tensor * win_k = slice_win(q_w,       k_w);
+        ggml_tensor * win_v = slice_win(q_w + k_w, v_w);
+
+        const int64_t d_conv = hparams.ssm_d_conv;
+        ggml_tensor * w_q = ggml_view_2d(ctx0, l.ssm_conv1d, d_conv, q_w, l.ssm_conv1d->nb[1], 0);
+        ggml_tensor * w_k = ggml_view_2d(ctx0, l.ssm_conv1d, d_conv, k_w, l.ssm_conv1d->nb[1], (size_t) q_w * l.ssm_conv1d->nb[1]);
+        ggml_tensor * w_v = ggml_view_2d(ctx0, l.ssm_conv1d, d_conv, v_w, l.ssm_conv1d->nb[1], (size_t) (q_w + k_w) * l.ssm_conv1d->nb[1]);
 
         ggml_tensor * states = mctx_cur->get_s_l(il);
         ggml_tensor * state  = ggml_reshape_4d(ctx0, build_rs(inp, states, hparams.n_embd_s(), s), d, d, h, s);
@@ -991,23 +1009,23 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
             ggml_tensor * x_c = ggml_view_3d(ctx0, x_3d, n_embd, nt, s, x_3d->nb[1], x_3d->nb[2], (size_t) t0 * x_3d->nb[1]);
             x_c = (s == 1) ? ggml_reshape_2d(ctx0, x_c, n_embd, nt) : ggml_cont_2d(ctx0, x_c, n_embd, nt_s);
 
-            auto * qkv_c = ggml_concat(ctx0, build_lora_mm(l.wq, x_c), build_lora_mm(l.wk, x_c), 0);
-            qkv_c = ggml_concat(ctx0, qkv_c, build_lora_mm(l.wv, x_c), 0);
-            qkv_c = ggml_reshape_3d(ctx0, qkv_c, channels, nt, s);
-
-            auto * cols_c    = ggml_concat(ctx0, conv_win, qkv_c, 1); // [channels, n_conv + nt, s]
-            conv_win         = ggml_cont(ctx0, ggml_view_3d(ctx0, cols_c, channels, n_conv, s,
-                    cols_c->nb[1], cols_c->nb[2], (size_t) nt * cols_c->nb[1]));
-            auto * conv_in_c = ggml_cont(ctx0, ggml_transpose(ctx0, cols_c));
-            auto * mixed_c   = ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv_in_c, l.ssm_conv1d));
-
-            auto part_c = [&](int64_t offset, int64_t width, int64_t steps) {
-                return ggml_view_4d(ctx0, mixed_c, width, h, steps, nt_s,
-                        width * mixed_c->nb[0], width * h * mixed_c->nb[0], mixed_c->nb[1], offset * mixed_c->nb[0]);
+            auto conv_part = [&](ggml_tensor * & win_p, ggml_tensor * proj_2d, ggml_tensor * w_p, int64_t cw) {
+                auto * x_3  = ggml_reshape_3d(ctx0, proj_2d, cw, nt, s);
+                auto * cat  = ggml_concat(ctx0, win_p, ggml_transpose(ctx0, x_3), 0); // [n_conv + nt, cw, s]
+                auto * tail = ggml_view_3d(ctx0, cat, n_conv, cw, s, cat->nb[1], cat->nb[2], (size_t) nt * cat->nb[0]);
+                win_p       = ggml_cont(ctx0, tail);
+                auto * out  = ggml_silu(ctx0, ggml_ssm_conv(ctx0, cat, w_p));
+                ggml_build_forward_expand(gf, win_p);
+                ggml_build_forward_expand(gf, out);
+                return out;
             };
-            auto * q_c   = build_gdn_l2_norm(ctx0, part_c(0, d, 1), 1e-6f);
-            auto * k_c   = build_gdn_l2_norm(ctx0, part_c(h * d, d, r), 1e-6f);
-            auto * val_c = part_c(h * d * (1 + r), v, r);
+            auto * mq = conv_part(win_q, build_lora_mm(l.wq, x_c), w_q, q_w);
+            auto * mk = conv_part(win_k, build_lora_mm(l.wk, x_c), w_k, k_w);
+            auto * mv = conv_part(win_v, build_lora_mm(l.wv, x_c), w_v, v_w);
+
+            auto * q_c   = build_gdn_l2_norm(ctx0, ggml_reshape_4d(ctx0, mq, d, h, 1, nt_s), 1e-6f);
+            auto * k_c   = build_gdn_l2_norm(ctx0, ggml_reshape_4d(ctx0, mk, d, h, r, nt_s), 1e-6f);
+            auto * val_c = ggml_reshape_4d(ctx0, mv, v, h, r, nt_s);
             auto * beta_c = ggml_sigmoid(ctx0, build_lora_mm(l.ssm_beta, x_c));
             auto * g_c    = ggml_softplus(ctx0, ggml_add(ctx0, build_lora_mm(l.ssm_alpha, x_c), l.ssm_dt_b));
             g_c = ggml_mul(ctx0, g_c, l.ssm_a);
@@ -1049,23 +1067,22 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
             out_c = ggml_mul(ctx0, ggml_reshape_2d(ctx0, out_c, v * h, nt_s), l.ssm_norm);
             out_c = ggml_reshape_3d(ctx0, build_lora_mm(l.wo, out_c), n_embd, nt, s);
 
-            ggml_build_forward_expand(gf, conv_win);
             ggml_build_forward_expand(gf, state);
             ggml_build_forward_expand(gf, out_c);
             out_chunks.push_back(out_c);
         }
 
         // Commit final conv window and recurrent state to cache
+        conv_win = ggml_concat(ctx0, ggml_concat(ctx0, win_q, win_k, 1), win_v, 1); // [n_conv, channels, s]
         if (cparams.rs_replay) {
             ggml_tensor * hist_all = ggml_reshape_3d(ctx0, conv_states_all, channels, n_hist, conv_states_all->ne[1]);
             ggml_tensor * hist_dst = ggml_view_3d(ctx0, hist_all, channels, n_conv, s,
                     hist_all->nb[1], hist_all->nb[2], kv_head * hist_all->nb[2]);
-            ggml_build_forward_expand(gf, ggml_cpy(ctx0, conv_win, hist_dst));
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_transpose(ctx0, conv_win), hist_dst));
         } else {
-            ggml_tensor * conv_t = ggml_transpose(ctx0, conv_win);
             ggml_tensor * cell   = ggml_view_2d(ctx0, conv_states_all, n_conv * channels, s,
                     conv_states_all->nb[1], kv_head * conv_states_all->nb[1]);
-            ggml_build_forward_expand(gf, ggml_cpy(ctx0, conv_t, cell));
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, conv_win, cell));
         }
         ggml_tensor * state_dst = ggml_view_2d(ctx0, states, hparams.n_embd_s(), s,
                 states->nb[1], kv_head * ggml_row_size(states->type, hparams.n_embd_s()));

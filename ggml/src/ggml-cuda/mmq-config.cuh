@@ -329,11 +329,57 @@ struct mmq_args {
     ggml_cuda_mm_fusion_args_device fusion = {}; // gate != nullptr selects the fused gate/up/GLU path
 };
 
-static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const int cc) {
+// Per-row raw byte size and cp.async copy granularity for staging quantized MoE weights in shared memory on Ampere+.
+// Only enabled for HBM-latency-bound small-J MoE tiles (J <= 32, K >= 1536) where staging hides DRAM latency without shrinking L1 on dense/large-J tiles.
+static constexpr __host__ __device__ int ggml_cuda_mmq_raw_x_chunk_bytes(
+        const ggml_type type, const int J, const ggml_prec prec_src1, const bool has_fusion) {
+    if (has_fusion || prec_src1 != GGML_PREC_Q8 || J > 32) {
+        return 0;
+    }
+    switch (type) {
+        case GGML_TYPE_Q4_K:   return 16; // 144 B/row = 9 * 16
+        case GGML_TYPE_Q5_K:   return 16; // 176 B/row = 11 * 16
+        case GGML_TYPE_Q8_0:   return 16; // 8 * 34 = 272 B/row = 17 * 16
+        case GGML_TYPE_MXFP4:  return  8; // 8 * 17 = 136 B/row = 17 * 8
+        case GGML_TYPE_IQ4_XS: return  8; // 136 B/row = 17 * 8
+        default:               return  0;
+    }
+}
+
+static constexpr __host__ __device__ int ggml_cuda_mmq_raw_x_row_bytes(const ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q4_K:   return 144;
+        case GGML_TYPE_Q5_K:   return 176;
+        case GGML_TYPE_Q8_0:   return 272;
+        case GGML_TYPE_MXFP4:  return 136;
+        case GGML_TYPE_IQ4_XS: return 136;
+        default:               return 0;
+    }
+}
+
+static constexpr __host__ __device__ int ggml_cuda_mmq_type_block_bytes(const ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q4_K:   return 144;
+        case GGML_TYPE_Q5_K:   return 176;
+        case GGML_TYPE_Q8_0:   return 34;
+        case GGML_TYPE_MXFP4:  return 17;
+        case GGML_TYPE_IQ4_XS: return 136;
+        default:               return 0;
+    }
+}
+
+static size_t mmq_get_nbytes_shared(
+        const ggml_cuda_mmq_config & config, const int cc,
+        const ggml_prec prec_src1 = GGML_PREC_Q8, const bool has_fusion = false, const bool has_ids = false) {
     const size_t nbs_ids = config.J*sizeof(int);
     const size_t nbs_x = ggml_cuda_mmq_get_nbytes_shared_x(config, cc);
     const size_t nbs_y = config.J * (sizeof(block_q8_1_mmq));
-    return nbs_ids + nbs_x + GGML_PAD(nbs_y, config.nthreads*sizeof(int));
+    const size_t base  = nbs_ids + nbs_x + GGML_PAD(nbs_y, config.nthreads*sizeof(int));
+    if (has_ids && GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_AMPERE &&
+            ggml_cuda_mmq_raw_x_chunk_bytes(config.type, config.J, prec_src1, has_fusion) > 0) {
+        return base + size_t(config.I) * size_t(ggml_cuda_mmq_raw_x_row_bytes(config.type));
+    }
+    return base;
 }
 
 template <ggml_type type, ggml_prec prec_src1>

@@ -5,8 +5,24 @@
 #include "common-fastdiv.cuh"
 
 #include "convert.cuh"
+#include "cp-async.cuh"
 #include "mmq-config.cuh"
 #include "unary.cuh"
+
+#if defined(CP_ASYNC_AVAILABLE)
+template <int preload>
+static __device__ __forceinline__ void mmq_cp_async_ca_8(const unsigned int dst, const void * src) {
+    static_assert(preload == 0 || preload == 64 || preload == 128 || preload == 256, "bad preload");
+#if CUDART_VERSION >= 11040
+    if constexpr (preload == 128) {
+        asm volatile("cp.async.ca.shared.global.L2::128B [%0], [%1], 8;" : : "r"(dst), "l"(src));
+    } else
+#endif
+    {
+        asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" : : "r"(dst), "l"(src));
+    }
+}
+#endif // defined(CP_ASYNC_AVAILABLE)
 
 #include <climits>
 #include <cstdint>
@@ -234,14 +250,16 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
         const float * __restrict__ y_scale, const ggml_glu_op glu_op, const float glu_limit,
         const float * __restrict__ x_scale, const float * __restrict__ gate_scale,
         const int stride_row_x, const int ncols_y, const int stride_col_dst,
-        const int tile_x_i_max, const int tile_y_j_sup, const int kb0_start, const int kb0_stop, const ggml_type type_dst) {
+        const int tile_x_i_max, const int tile_y_j_sup, const int kb0_start, const int kb0_stop, const ggml_type type_dst,
+        const bool is_moe = false) {
     static_assert(!(fixup && has_fusion), "the fused gate/up path does not split K");
     static_assert(!(fallback && has_fusion), "the fused gate/up path needs nrows_x % 128 == 0");
 
-    constexpr int              warp_size  = ggml_cuda_get_physical_warp_size();
-    constexpr int              nwarps     = ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1) / warp_size;
-    constexpr int              qk         = ggml_cuda_type_traits<type>::qk;
-    constexpr int              I          = ggml_cuda_mmq_get_I(type, J, fallback, prec_src1);
+    constexpr int              warp_size   = ggml_cuda_get_physical_warp_size();
+    constexpr int              nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1) / warp_size;
+    constexpr int              qk          = ggml_cuda_type_traits<type>::qk;
+    constexpr int              I           = ggml_cuda_mmq_get_I(type, J, fallback, prec_src1);
+    constexpr int              sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, prec_src1);
     constexpr ggml_cuda_mmq_load_tiles_t load_tiles = ggml_cuda_mmq_get_load_tiles<type, J, fallback, prec_src1, has_fusion>();
     constexpr ggml_cuda_mmq_vec_dot_t    vec_dot    = ggml_cuda_mmq_get_vec_dot<type, J, fallback, prec_src1>();
 
@@ -265,6 +283,87 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
     constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
 
+#if defined(CP_ASYNC_AVAILABLE)
+    bool did_staged = false;
+    constexpr int raw_x_chunk     = ggml_cuda_mmq_raw_x_chunk_bytes(type, J, prec_src1, has_fusion);
+    constexpr int raw_x_row_bytes = ggml_cuda_mmq_raw_x_row_bytes(type);
+    constexpr int sizeof_block    = ggml_cuda_mmq_type_block_bytes(type);
+    if constexpr (raw_x_chunk > 0) {
+        const int64_t row_stride_bytes = int64_t(stride_row_x) * sizeof_block;
+        const bool use_staged_x = is_moe &&
+            (kb0_stop - kb0_start) >= 6 * blocks_per_iter &&
+            (((uintptr_t) x | (uintptr_t) row_stride_bytes | (uintptr_t) (int64_t(offset_x) * sizeof_block)) & (raw_x_chunk - 1)) == 0;
+        if (use_staged_x) {
+            did_staged = true;
+            char * raw_x = (char *) (tile_x + I * sram_stride);
+            const int tid = threadIdx.y * warp_size + threadIdx.x;
+            auto cp_raw_x = [&](int kb) {
+                const unsigned int dst_smem = ggml_cuda_cvta_generic_to_shared(raw_x);
+                constexpr int row_chunks   = raw_x_row_bytes / raw_x_chunk;
+                constexpr int total_chunks = I * row_chunks;
+                const char * x_kb = x + int64_t(offset_x + kb) * sizeof_block;
+#pragma unroll
+                for (int idx = tid; idx < total_chunks; idx += nwarps * warp_size) {
+                    const int row = idx / row_chunks;
+                    const int col = idx - row * row_chunks;
+                    const int r   = fallback ? min(row, tile_x_i_max) : row;
+                    const char * src_p = x_kb + int64_t(r) * row_stride_bytes + col * raw_x_chunk;
+                    if constexpr (raw_x_chunk == 16) {
+                        cp_async_cg_16<128>(dst_smem + idx * 16, src_p);
+                    } else {
+                        mmq_cp_async_ca_8<128>(dst_smem + idx * 8, src_p);
+                    }
+                }
+            };
+            auto load_tile_y = [&](int y_half_off) {
+                const int * by0 = y + ncols_y * y_half_off;
+#pragma unroll
+                for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
+                    int l = l0 + tid;
+                    tile_y[l] = by0[l];
+                }
+            };
+
+            cp_raw_x(kb0_start);
+            cp_async_commit_group();
+            load_tile_y((kb0_start * qk / ne_block) * sz);
+            cp_async_wait_group<0>();
+            __syncthreads();
+            load_tiles(raw_x, nullptr, tile_x, 0, I - 1, blocks_per_iter);
+            __syncthreads();
+
+            for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
+                const int kb_next = kb0 + blocks_per_iter;
+                if (kb_next < kb0_stop) {
+                    cp_raw_x(kb_next);
+                    cp_async_commit_group();
+                }
+
+                vec_dot(tile_x, tile_y, sum, 0);
+                __syncthreads();
+
+                load_tile_y((kb0 * qk / ne_block) * sz + sz);
+                __syncthreads();
+
+                vec_dot(tile_x, tile_y, sum, MMQ_TILE_NE_K);
+                __syncthreads();
+
+                if (kb_next < kb0_stop) {
+                    load_tile_y((kb_next * qk / ne_block) * sz);
+                    cp_async_wait_group<0>();
+                    __syncthreads();
+                    load_tiles(raw_x, nullptr, tile_x, 0, I - 1, blocks_per_iter);
+                    __syncthreads();
+                }
+            }
+        }
+    }
+#else
+    constexpr bool did_staged = false;
+    GGML_UNUSED(is_moe);
+#endif // defined(CP_ASYNC_AVAILABLE)
+
+    if (!did_staged) {
     for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
         load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
         {
@@ -298,6 +397,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
         vec_dot(tile_x, tile_y, sum, MMQ_TILE_NE_K);
 
         __syncthreads();
+    }
     }
 
     if (fixup) {
@@ -484,7 +584,7 @@ static __global__ void mul_mat_q(
         mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, has_fusion>
             (x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst, offset_dst, tmp_fixup, y_scale_tile,
              glu_op, glu_limit, x_scale_tile, gate_scale_tile, stride_row_x, ncols_y, stride_col_dst,
-             tile_x_i_max, col_high - col_low, 0, blocks_per_ne00.z, type_dst);
+             tile_x_i_max, col_high - col_low, 0, blocks_per_ne00.z, type_dst, ids_dst != nullptr);
         return;
     }
 
@@ -562,7 +662,7 @@ static __global__ void mul_mat_q(
         mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, false>
             (x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst, offset_dst, tmp_fixup, y_scale_tile,
              glu_op, glu_limit, x_scale_tile, gate_scale, stride_row_x, ncols_y, stride_col_dst,
-             tile_x_i_max, col_high - col_low, kb0_start, kb0_stop, type_dst);
+             tile_x_i_max, col_high - col_low, kb0_start, kb0_stop, type_dst, ids_dst != nullptr);
 
         kbc += blocks_per_ne00.z;
         kbc -= fastmodulo(kbc, blocks_per_ne00);
@@ -630,7 +730,7 @@ static __global__ void mul_mat_q(
     mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, false>
         (x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst, offset_dst, tmp_fixup, y_scale_tile,
          glu_op, glu_limit, x_scale_tile, gate_scale, stride_row_x, ncols_y, stride_col_dst,
-         tile_x_i_max, col_high - col_low, kb0_start, kb0_stop, type_dst);
+         tile_x_i_max, col_high - col_low, kb0_start, kb0_stop, type_dst, ids_dst != nullptr);
 }
 
 template <ggml_type type, int J, bool fallback, ggml_prec prec_src1>
@@ -802,11 +902,13 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
     const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J, fallback, cc, prec_src1);
     GGML_ASSERT(config.nthreads % warp_size == 0);
     const int nwarps = config.nthreads / warp_size;
-    const int nbytes_shared = mmq_get_nbytes_shared(config, cc);
+    const int nbytes_shared = mmq_get_nbytes_shared(config, cc, prec_src1, has_fusion,
+            args.ids_dst != nullptr && args.ncols_x >= 6 * config.K_vram);
+    const int nbytes_shared_max = mmq_get_nbytes_shared(config, cc, prec_src1, has_fusion, /*has_ids=*/true);
 
     const dim3 block_dims(warp_size, nwarps, 1);
 
-    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, fallback, prec_src1, has_fusion>), nbytes_shared);
+    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, fallback, prec_src1, has_fusion>), nbytes_shared_max);
 
     const int I_dst = has_fusion ? config.I/2 : config.I; // Rows of dst per tile, see mul_mat_q.
     const int nti   = (args.nrows_x + I_dst - 1) / I_dst;

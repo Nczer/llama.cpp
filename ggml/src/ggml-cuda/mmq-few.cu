@@ -1688,7 +1688,21 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
     if (has_ids) { // after MMVQ, which is faster up to its max. batch size
         return get_mmvq_mmid_max_batch(type, cc) + 1;
     }
-    switch (type) { // all GPUs except DGX Spark, tuned on RTX 5090 / RTX PRO 5000
+    if (cc == GGML_CUDA_CC_ADA_LOVELACE) { // tuned on RTX 4090 (sm_89)
+        switch (type) {
+            case GGML_TYPE_Q3_K:   return 2;
+            case GGML_TYPE_Q4_K:   return 3;
+            case GGML_TYPE_Q5_K:   return 3;
+            case GGML_TYPE_IQ4_NL: return 4;
+            case GGML_TYPE_MXFP4:  return 4;
+            case GGML_TYPE_Q6_K:   return 5;
+            case GGML_TYPE_Q8_0:   return 5;
+            case GGML_TYPE_IQ3_S:  return 5;
+            case GGML_TYPE_IQ4_XS: return 5;
+            default:               return 0;
+        }
+    }
+    switch (type) { // all GPUs except DGX Spark and Ada, tuned on RTX 5090 / RTX PRO 5000
         case GGML_TYPE_Q3_K:   return 3;
         case GGML_TYPE_Q5_K:   return 3;
         case GGML_TYPE_MXFP4:  return 3;
