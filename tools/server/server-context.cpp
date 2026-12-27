@@ -5102,8 +5102,6 @@ private:
                     auto res = std::make_unique<server_task_result_status>();
                     res->id = task.id;
 
-                    const auto sys = server_monitor::collect_sys_telemetry();
-
                     int32_t slots_processing = 0;
                     const server_slot * active_slot = nullptr;
                     for (const auto & slot : slots) {
@@ -5192,9 +5190,6 @@ private:
                         live_decode_tps    = last.decode_tps;
                         live_prefill_tps   = last.prefill_tps;
                     }
-
-                    json gpus_json, cpu_json, ram_json, disk_json;
-                    serialize_sys_telemetry_json(sys, gpus_json, cpu_json, ram_json, disk_json);
 
                     json slot_details_json = json::array();
                     std::unordered_set<const void *> seen_ckpts;
@@ -5391,10 +5386,6 @@ private:
                             {"draft_accepted",    metrics.n_draft_accepted},
                             {"draft_verif_steps", metrics.n_draft_verif_steps},
                         }},
-                        {"cpu",  std::move(cpu_json)},
-                        {"ram",  std::move(ram_json)},
-                        {"disk", std::move(disk_json)},
-                        {"gpus", std::move(gpus_json)},
                         {"sleep", {
                             {"sleeping",        false},
                             {"manual_sleep",    false},
@@ -9542,7 +9533,17 @@ void server_routes::init_routes() {
             res->error(result->to_json());
             return res;
         }
-        res->ok(result->to_json());
+        // Collect OS + NVML telemetry on the HTTP/SSE worker thread instead of the main
+        // inference loop: nvmlDeviceGetPcieThroughput() blocks ~20 ms per direction (~42 ms total).
+        json payload = result->to_json();
+        const auto sys = server_monitor::collect_sys_telemetry();
+        json gpus_json, cpu_json, ram_json, disk_json;
+        serialize_sys_telemetry_json(sys, gpus_json, cpu_json, ram_json, disk_json);
+        payload["cpu"]  = std::move(cpu_json);
+        payload["ram"]  = std::move(ram_json);
+        payload["disk"] = std::move(disk_json);
+        payload["gpus"] = std::move(gpus_json);
+        res->ok(payload);
         return res;
     };
 

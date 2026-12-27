@@ -4885,28 +4885,56 @@ struct llama_moe_cache::impl {
         };
         std::vector<item> all;
         uint64_t total_blob_b = 0;
+        std::vector<int32_t> dev_map;
+        std::vector<float>   dev_crf;
+        std::vector<int64_t> dev_last_use;
+        std::vector<int64_t> dev_clock;
         for (size_t ig = 0; ig < groups.size(); ++ig) {
             const group & g = groups[ig];
             total_blob_b += g.host_bytes;
             const int32_t n_exp = g.lru.n_expert;
+            const bool borrow_dead = is_borrowed((int32_t) ig) && devices[g.id].borrow.buf == nullptr;
+            const bool use_dev = !borrow_dead && g.dev.ok && g.dev.dev_newer && g.dev.map != nullptr;
+            bool use_dev_heat = false;
+            if (use_dev) {
+                dev_map.resize((size_t) ggml_nelements(g.dev.map));
+                ggml_backend_tensor_get(g.dev.map, dev_map.data(), 0, ggml_nbytes(g.dev.map));
+                if (g.dev.crf != nullptr && g.dev.last_use != nullptr && g.dev.clock != nullptr &&
+                    g.lru.clock.size() * sizeof(int64_t) <= ggml_nbytes(g.dev.clock)) {
+                    dev_crf.resize((size_t) ggml_nelements(g.dev.crf));
+                    dev_last_use.resize((size_t) ggml_nelements(g.dev.last_use));
+                    dev_clock.resize(g.lru.clock.size());
+                    ggml_backend_tensor_get(g.dev.crf,      dev_crf.data(),      0, ggml_nbytes(g.dev.crf));
+                    ggml_backend_tensor_get(g.dev.last_use, dev_last_use.data(), 0, ggml_nbytes(g.dev.last_use));
+                    ggml_backend_tensor_get(g.dev.clock,    dev_clock.data(),    0, g.lru.clock.size() * sizeof(int64_t));
+                    use_dev_heat = true;
+                }
+            }
             for (int32_t il : g.layers) {
                 const layer & l = layers[il];
                 const bool layer_pinned = !l.experts.empty() && pins.has(l.experts[0]);
                 const int32_t pin_lim   = (g.n_pinned > 0 && g.n_pinned < n_exp) ? g.n_pinned : (layer_pinned ? n_exp : 0);
                 const int32_t * sm = (il >= 0 && il < (int32_t) g.lru.slot_map.size()) ? g.lru.slot_map[il] : nullptr;
-                const int64_t clk = (il >= 0 && il < (int32_t) g.lru.clock.size()) ? g.lru.clock[il] : 0;
+                const int64_t clk = use_dev_heat
+                    ? ((il >= 0 && il < (int32_t) dev_clock.size()) ? dev_clock[il] : 0)
+                    : ((il >= 0 && il < (int32_t) g.lru.clock.size()) ? g.lru.clock[il] : 0);
                 for (int32_t e = 0; e < n_exp; ++e) {
-                    const bool in_vram = sm != nullptr && sm[e] >= 0 && sm[e] < g.n_slots;
-                    const uint8_t tier = in_vram ? 0 : (e < pin_lim ? 1 : 2);
                     const int32_t key  = g.lru.make_key(il, e);
+                    const int32_t slot = use_dev
+                        ? ((key >= 0 && (size_t) key < dev_map.size()) ? dev_map[key] : -1)
+                        : (sm != nullptr ? sm[e] : -1);
+                    const bool in_vram = !borrow_dead && slot >= 0 && slot < g.n_slots;
+                    const uint8_t tier = in_vram ? 0 : (e < pin_lim ? 1 : 2);
                     uint8_t heat = 0;
                     uint8_t miss = 0;
-                    if (key >= 0 && (size_t) key < g.lru.crf.size()) {
-                        const int64_t last = g.lru.last_use[key];
+                    const size_t stat_sz = use_dev_heat ? std::min(dev_crf.size(), dev_last_use.size()) : g.lru.crf.size();
+                    if (key >= 0 && (size_t) key < stat_sz) {
+                        const int64_t last = use_dev_heat ? dev_last_use[key] : g.lru.last_use[key];
                         if (last >= 0) {
                             const int64_t age = std::max<int64_t>(0, clk - last);
+                            const float crf_val = use_dev_heat ? dev_crf[key] : g.lru.crf[key];
                             const float decayed = age < moe_cache_lru::n_decay
-                                ? g.lru.crf[key] * moe_cache_lru::decay(age)
+                                ? crf_val * moe_cache_lru::decay(age)
                                 : 0.0f;
                             if (decayed > 0.0f) {
                                 const int h = 1 + (int) std::round(std::log2(1.0f + decayed) * 2.0f);

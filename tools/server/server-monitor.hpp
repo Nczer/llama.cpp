@@ -85,6 +85,7 @@ struct nvml_memory_t {
 };
 
 struct nvml_probe {
+    std::mutex init_mtx;
     bool tried = false;
     bool ok    = false;
     int (*init)() = nullptr;
@@ -108,6 +109,7 @@ struct nvml_probe {
     std::string cached_cuda_ver;
 
     void ensure_init() {
+        std::lock_guard<std::mutex> lock(init_mtx);
         if (tried) {
             return;
         }
