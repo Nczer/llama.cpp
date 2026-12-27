@@ -935,11 +935,12 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     const int64_t channels = h*(d + r*(d + v));
     GGML_ASSERT(ubatch.equal_seqs() && t*s == n_tokens);
 
-    // Layer-major chunked GDP prefill: when n_tokens > 4096, chunk the time axis into <= 4096-token
-    // slices while threading conv and recurrent state causally so peak GDP VRAM stays ~560 MiB.
+    // Layer-major split-QKV GDP prefill: run depthwise ssm_conv directly on Q, K, V without
+    // concatenating Q+K+V or transposing the full sequence, and chunk to <= 4096 tokens so peak
+    // GDP VRAM stays ~560 MiB on long prefills.
     const int64_t gdp_chunk_tok = 4096;
     const int64_t chunk_t = std::max<int64_t>(1, gdp_chunk_tok / s);
-    if (n_tokens > 4096 && t > chunk_t &&
+    if (t >= 32 &&
             (cparams.rs_replay ? (t > (int64_t) cparams.n_rs_seq + 1) : (cparams.n_rs_seq == 0))) {
         const int64_t n_conv = hparams.ssm_d_conv - 1;
         const auto * mctx_cur = inp->mctx;
@@ -1006,8 +1007,13 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
             const int64_t nt   = std::min(chunk_t, t - t0);
             const int64_t nt_s = nt * s;
 
-            ggml_tensor * x_c = ggml_view_3d(ctx0, x_3d, n_embd, nt, s, x_3d->nb[1], x_3d->nb[2], (size_t) t0 * x_3d->nb[1]);
-            x_c = (s == 1) ? ggml_reshape_2d(ctx0, x_c, n_embd, nt) : ggml_cont_2d(ctx0, x_c, n_embd, nt_s);
+            ggml_tensor * x_c = nullptr;
+            if (t0 == 0 && nt == t) {
+                x_c = x_base;
+            } else {
+                x_c = ggml_view_3d(ctx0, x_3d, n_embd, nt, s, x_3d->nb[1], x_3d->nb[2], (size_t) t0 * x_3d->nb[1]);
+                x_c = (s == 1) ? ggml_reshape_2d(ctx0, x_c, n_embd, nt) : ggml_cont_2d(ctx0, x_c, n_embd, nt_s);
+            }
 
             auto conv_part = [&](ggml_tensor * & win_p, ggml_tensor * proj_2d, ggml_tensor * w_p, int64_t cw) {
                 auto * x_3  = ggml_reshape_3d(ctx0, proj_2d, cw, nt, s);

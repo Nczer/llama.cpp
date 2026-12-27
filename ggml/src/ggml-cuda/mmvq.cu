@@ -1119,6 +1119,8 @@ static __global__ void mul_mat_vec_q(
                                     result = result * gate_value;
                                     break;
                             }
+                        } else if (fusion.act_op != GGML_CUDA_MM_ACT_NONE) {
+                            result = ggml_cuda_op_mm_act_single(result, fusion.act_op, fusion.act_scale1, fusion.act_scale2);
                         }
                     }
                     dst_row0[j*stride_col_dst + i] = ggml_cuda_cast<dst_t>(result);
@@ -1302,6 +1304,8 @@ static __global__ void mul_mat_vec_q_moe(
                         result = result * gate_value;
                         break;
                 }
+            } else if (fusion.act_op != GGML_CUDA_MM_ACT_NONE) {
+                result = ggml_cuda_op_mm_act_single(result, fusion.act_op, fusion.act_scale1, fusion.act_scale2);
             }
         }
         dst[channel_dst*stride_channel_dst + token_idx*stride_col_dst + row0 + threadIdx.x] = ggml_cuda_cast<dst_t>(result);
@@ -1316,7 +1320,8 @@ static __global__ void mul_mat_vec_q_moe(
 
 static bool mmvq_has_fusion(const ggml_cuda_mm_fusion_args_device & fusion) {
     return fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
-           fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
+           fusion.x_scale != nullptr || fusion.gate_scale != nullptr ||
+           fusion.act_op != GGML_CUDA_MM_ACT_NONE;
 }
 
 template <ggml_type type>
@@ -1935,6 +1940,12 @@ void ggml_cuda_mul_mat_vec_q(
         }
         fusion_local.glu_op = fusion->glu_op;
         fusion_local.glu_limit = fusion->glu_limit;
+        if (fusion->act_op != GGML_CUDA_MM_ACT_NONE) {
+            GGML_ASSERT(!fusion->gate && !fusion->shared_up);
+            fusion_local.act_op     = fusion->act_op;
+            fusion_local.act_scale1 = fusion->act_scale1;
+            fusion_local.act_scale2 = fusion->act_scale2;
+        }
     }
 
     // If src0 is a temporary compute buffer, clear any potential padding.

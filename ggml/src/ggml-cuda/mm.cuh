@@ -2,6 +2,32 @@
 
 #include "common-context.cuh"
 
+enum ggml_cuda_mm_act_op {
+    GGML_CUDA_MM_ACT_NONE             = 0,
+    GGML_CUDA_MM_ACT_RELU_SQR         = 1,
+    GGML_CUDA_MM_ACT_SOFTCAP_RELU_SQR = 2,
+};
+
+static __device__ __forceinline__ float ggml_cuda_op_mm_act_single(
+        const float x, const ggml_cuda_mm_act_op act_op, const float scale1, const float scale2) {
+    if (act_op == GGML_CUDA_MM_ACT_RELU_SQR) {
+        const float r = fmaxf(x, 0.0f);
+        return r * r;
+    }
+    if (act_op == GGML_CUDA_MM_ACT_SOFTCAP_RELU_SQR) {
+        if (scale1 > 0.0f && scale2 > 0.0f) {
+            if (x <= 0.0f) {
+                return 0.0f;
+            }
+            const float y = tanhf(scale1 * x) * scale2;
+            return y * y;
+        }
+        const float y = fmaxf(tanhf(scale1 * x) * scale2, 0.0f);
+        return y * y;
+    }
+    return x;
+}
+
 struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * x_bias = nullptr; // F32, or BF16 for a BF16 result in MMVQ and MMVF without ids (e.g. the residual)
     const ggml_tensor * gate = nullptr;
@@ -10,6 +36,9 @@ struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * gate_scale = nullptr;
     ggml_glu_op glu_op;
     float glu_limit = 0.0f;
+    ggml_cuda_mm_act_op act_op = GGML_CUDA_MM_ACT_NONE;
+    float act_scale1 = 0.0f;
+    float act_scale2 = 0.0f;
     ggml_prec prec_src1 = GGML_PREC_UNDEFINED; // src1 precision requested by the fused MUL_MATs (MMQ)
     const ggml_tensor * shared_up = nullptr;
     const ggml_tensor * shared_gate = nullptr;
@@ -24,6 +53,9 @@ struct ggml_cuda_mm_fusion_args_device {
     const void * gate_scale = nullptr;
     ggml_glu_op glu_op;
     float glu_limit = 0.0f;
+    ggml_cuda_mm_act_op act_op = GGML_CUDA_MM_ACT_NONE;
+    float act_scale1 = 0.0f;
+    float act_scale2 = 0.0f;
     const void * shared_up = nullptr;
     const void * shared_gate = nullptr;
     void * shared_dst = nullptr; // of the type of dst
@@ -63,3 +95,4 @@ bool ggml_cuda_mmq_prec_src1_supported(ggml_prec prec_requested);
 
 // prec_requested: the src1 precision requested by the fused MUL_MATs.
 bool ggml_cuda_mmq_fusion_is_efficient(ggml_type type, ggml_prec prec_requested, int64_t nrows_x, int64_t ncols, int64_t nchannels, int device);
+bool ggml_cuda_mmq_act_fusion_is_efficient(ggml_type type, ggml_prec prec_requested, int64_t nrows_x, int64_t ncols, int64_t nchannels, bool is_id, int device);

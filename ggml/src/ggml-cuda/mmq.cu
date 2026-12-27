@@ -196,12 +196,16 @@ void ggml_cuda_mul_mat_q(
         if (gate) {
             GGML_ASSERT(!fusion->x_scale == !fusion->gate_scale);
             GGML_ASSERT(gate->type == src0->type && ggml_are_same_shape(gate, src0) && ggml_are_same_stride(gate, src0));
+            GGML_ASSERT(fusion->act_op == GGML_CUDA_MM_ACT_NONE);
             fusion_device.gate       = gate->data;
             fusion_device.gate_scale = fusion->gate_scale ? fusion->gate_scale->data : nullptr;
             fusion_device.glu_op     = fusion->glu_op;
             fusion_device.glu_limit  = fusion->glu_limit;
         } else {
-            GGML_ASSERT(!fusion->gate_scale && fusion->x_scale);
+            GGML_ASSERT(!fusion->gate_scale && (fusion->x_scale || fusion->act_op != GGML_CUDA_MM_ACT_NONE));
+            fusion_device.act_op     = fusion->act_op;
+            fusion_device.act_scale1 = fusion->act_scale1;
+            fusion_device.act_scale2 = fusion->act_scale2;
         }
         fusion_device.x_scale = fusion->x_scale ? fusion->x_scale->data : nullptr;
     }
@@ -591,5 +595,34 @@ bool ggml_cuda_mmq_fusion_is_efficient(
     // Same condition as launch_mul_mat_q uses to run the stream-k kernel with one block per tile.
     const int64_t tiles_nwaves             = (ntiles + nsm - 1) / nsm;
     const int64_t tiles_efficiency_percent = 100 * ntiles / (nsm*tiles_nwaves);
+    return tiles_efficiency_percent >= 90;
+}
+
+bool ggml_cuda_mmq_act_fusion_is_efficient(
+        const ggml_type type, const ggml_prec prec_requested, const int64_t nrows_x, const int64_t ncols, const int64_t nchannels, const bool is_id, const int device) {
+    const int    cc    = ggml_cuda_info().devices[device].cc;
+    const int    nsm   = ggml_cuda_info().devices[device].nsm;
+    const size_t smpbo = ggml_cuda_info().devices[device].smpbo;
+
+    const bool      fallback  = ggml_cuda_mmq_needs_fallback(nrows_x);
+    const ggml_prec prec_src1 = ggml_cuda_mmq_get_prec_src1(type, prec_requested, cc);
+    const int64_t   ncols_opt = is_id ? std::max<int64_t>(1, (ncols + nchannels - 1) / nchannels) : ncols;
+    const int       J_best    = ggml_cuda_mmq_get_J_best(type, ncols_opt, fallback, cc, smpbo, prec_src1);
+    if (J_best == 0) {
+        return false;
+    }
+    const int64_t nrows_tile = ggml_cuda_mmq_get_config(type, J_best, fallback, cc, prec_src1).I;
+    const int64_t nti        = (nrows_x + nrows_tile - 1) / nrows_tile;
+    if (is_id) {
+        const int64_t ntiles = nti * nchannels; // conservative lower bound (at least 1 tile per expert)
+        if (ggml_cuda_mm_ids_tiles_by_col(nchannels, ncols, J_best) || ntiles >= nsm) {
+            return true;
+        }
+        const int64_t tiles_nwaves = (ntiles + nsm - 1) / nsm;
+        return 100 * ntiles / (nsm * tiles_nwaves) >= 90;
+    }
+    const int64_t ntiles                   = ((ncols + J_best - 1) / J_best) * nti * nchannels;
+    const int64_t tiles_nwaves             = (ntiles + nsm - 1) / nsm;
+    const int64_t tiles_efficiency_percent = 100 * ntiles / (nsm * tiles_nwaves);
     return tiles_efficiency_percent >= 90;
 }
