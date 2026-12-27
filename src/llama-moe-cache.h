@@ -153,6 +153,9 @@ public:
     bool    vram_get_status(llama_moe_cache_vram_status & status) const;
     bool    sample_map(llama_moe_cache_expert_map & out_map, int32_t max_cells) const;
 
+    // GPU-only skip-miss mode for MoE MTP drafters (0 = disabled, 1 = skip misses + async delayed promotion, 2 = static skip misses)
+    void    set_skip_misses(int mode);
+
 private:
     struct impl;
     std::unique_ptr<impl> pimpl;

@@ -694,6 +694,13 @@ llama_context::llama_context(
 
         if (cparams.moe_cache_size > 0) {
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share, cparams.moe_cache_pin_mib);
+            if (!model.no_alloc() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+                const char * env_skip = getenv("LLAMA_SPEC_DRAFT_MOE_SKIP_MISS");
+                const int skip_mode = (env_skip == nullptr || *env_skip == '\0') ? 1 : atoi(env_skip);
+                if (skip_mode > 0) {
+                    moe_cache->set_skip_misses(skip_mode);
+                }
+            }
         } else if (llama_moe_cache::required(model)) {
             throw std::runtime_error("the experts that are not in host memory need a MoE cache (moe_cache_size > 0)");
         }
@@ -4124,6 +4131,10 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                 const auto it_tl = lctx->gf_res_prev_active->prefill_tail_layers.find(ids);
                 if (it_tl != lctx->gf_res_prev_active->prefill_tail_layers.end()) {
                     const llm_prefill_tail_layer & tl = it_tl->second;
+                    static const bool dynamic_split = []() -> bool {
+                        const char * e = std::getenv("LLAMA_MOE_PREFILL_TAIL_DYNAMIC");
+                        return e == nullptr || *e == '\0' || std::atoi(e) != 0;
+                    }();
                     static const int32_t max_unpin = []() -> int32_t {
                         const char * e = std::getenv("LLAMA_MOE_PREFILL_TAIL_MAX_UNPINNED");
                         return (e && *e) ? std::max(0, std::atoi(e)) : 64;
@@ -4134,49 +4145,105 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                     }();
                     static const int32_t max_exp = []() -> int32_t {
                         const char * e = std::getenv("LLAMA_MOE_PREFILL_TAIL_MAX_EXPERTS");
-                        return (e && *e) ? std::max(0, std::atoi(e)) : 128;
+                        return (e && *e) ? std::max(0, std::atoi(e)) : (dynamic_split ? 256 : 128);
+                    }();
+                    static const double bus_ratio = []() -> double {
+                        const char * e = std::getenv("LLAMA_MOE_PREFILL_TAIL_RATIO");
+                        return (e && *e) ? std::clamp(std::strtod(e, nullptr), 0.1, 1.5) : 0.60;
                     }();
                     static const int32_t max_tok = []() -> int32_t {
                         const char * e = std::getenv("LLAMA_MOE_PREFILL_TAIL_MAX_TOKENS");
-                        return (e && *e) ? std::max(0, std::atoi(e)) : 2048;
+                        return (e && *e) ? std::max(0, std::atoi(e)) : (dynamic_split ? 4096 : 2048);
                     }();
 
                     const ggml_tensor * tl_up_t = tl.gate_up_exps != nullptr ? tl.gate_up_exps : tl.up_exps;
-                    if (max_exp > 0 && max_tok > 0 && (max_unpin > 0 || max_pin > 0) &&
+                    if (max_exp > 0 && max_tok > 0 && (dynamic_split || max_unpin > 0 || max_pin > 0) &&
                             tl.ids_base == ids && tl_up_t != nullptr && tl.down_exps != nullptr &&
                             tl.cur_base != nullptr && tl.w_base != nullptr &&
                             llama_moe_mxfp4_pool::supports_weighted(tl.up_exps, tl.gate_exps, tl.gate_up_exps, tl.down_exps, tl.ffn_op, pt.get_traits_cpu) &&
                             ggml_is_contiguous(ids) && ggml_is_contiguous(tl.cur_base) && ggml_is_contiguous(tl.w_base)) {
-                        struct cand_t { int32_t e; int32_t cnt; bool unpin; };
+                        struct cand_t { int32_t e; int32_t cnt; bool unpin; double cpu_ms; double copy_ms; };
                         std::vector<cand_t> cands;
+                        double bus_ms = 0.0;
+                        double plan_cpu_ms = 0.0;
+
+                        // Analytical baseline cost model (self-calibrated by pt.cost_scale from measured CPU job time)
+                        const size_t expert_bytes =
+                            (tl.up_exps      ? tl.up_exps->nb[2]      : 0) +
+                            (tl.gate_exps    ? tl.gate_exps->nb[2]    : 0) +
+                            (tl.gate_up_exps ? tl.gate_up_exps->nb[2] : 0) +
+                            (tl.down_exps    ? tl.down_exps->nb[2]    : 0);
+                        const bool is_fast_mxfp4 = llama_moe_mxfp4_pool::supported() &&
+                            tl.gate_exps == nullptr && tl.gate_up_exps == nullptr &&
+                            tl.up_exps != nullptr && tl.up_exps->type == GGML_TYPE_MXFP4 &&
+                            tl.down_exps->type == GGML_TYPE_MXFP4;
+                        const int32_t nt_eff = std::max(1, lctx->cparams.n_threads_batch);
+                        const double copy_ms_pin   = (double) expert_bytes / 22.0e6; // ~22 GB/s PCIe 4.0 x16 pinned DMA
+                        const double copy_ms_unpin = (double) expert_bytes / 7.5e6;  // ~7.5 GB/s staged unpinned upload
+                        const double t_exp_base    = (double) expert_bytes / 55.0e6; // host weight read bandwidth
+                        const double flops_per_tok = 2.0 * (double) tl_up_t->ne[0] * (double) tl.down_exps->ne[0] * (tl.gate_exps || tl.gate_up_exps ? 3.0 : 2.0);
+                        const double t_pair_base   = flops_per_tok / ((is_fast_mxfp4 ? 1.8e9 : 0.7e9) * (double) nt_eff);
+                        const double cur_scale     = pt.cost_scale.load(std::memory_order_relaxed);
+
                         for (int64_t e = 0; e < n_expert; ++e) {
                             const int32_t c = pt.counts[e];
                             if (c <= 0) {
                                 continue;
                             }
                             const bool unpin = pin_lim > 0 && e >= pin_lim;
-                            const int32_t lim = unpin ? max_unpin : max_pin;
-                            if (c > lim) {
-                                continue;
+                            if (!dynamic_split) {
+                                const int32_t lim = unpin ? max_unpin : max_pin;
+                                if (c > lim) {
+                                    continue;
+                                }
                             }
                             if (lctx->moe_cache->is_expert_cached(backend, src, e)) {
                                 continue;
                             }
-                            cands.push_back({ (int32_t) e, c, unpin });
+                            const double cms = unpin ? copy_ms_unpin : copy_ms_pin;
+                            const double pms = t_exp_base + t_pair_base * (double) c;
+                            bus_ms += cms;
+                            cands.push_back({ (int32_t) e, c, unpin, pms, cms });
                         }
                         if (!cands.empty()) {
-                            std::sort(cands.begin(), cands.end(), [](const cand_t & a, const cand_t & b) {
-                                if (a.unpin != b.unpin) return a.unpin > b.unpin;
-                                if (a.cnt != b.cnt) return a.cnt < b.cnt;
-                                return a.e < b.e;
-                            });
+                            if (dynamic_split) {
+                                // Sort by lowest CPU cost per ms of PCIe saved (matches Basalt-4090 makespan balance)
+                                std::sort(cands.begin(), cands.end(), [](const cand_t & a, const cand_t & b) {
+                                    const double ra = a.cpu_ms * b.copy_ms;
+                                    const double rb = b.cpu_ms * a.copy_ms;
+                                    if (ra != rb) return ra < rb;
+                                    return a.e < b.e;
+                                });
+                            } else {
+                                std::sort(cands.begin(), cands.end(), [](const cand_t & a, const cand_t & b) {
+                                    if (a.unpin != b.unpin) return a.unpin > b.unpin;
+                                    if (a.cnt != b.cnt) return a.cnt < b.cnt;
+                                    return a.e < b.e;
+                                });
+                            }
                             pt.is_cpu.assign(n_expert, 0);
                             int32_t n_cpu_exp   = 0;
                             int32_t n_cpu_unpin = 0;
                             int32_t sum_pairs   = 0;
+                            double  cpu_base_sum = 0.0;
                             for (const auto & cd : cands) {
-                                if (n_cpu_exp >= max_exp || sum_pairs + cd.cnt > max_tok) {
+                                if (n_cpu_exp >= max_exp) {
                                     break;
+                                }
+                                if (sum_pairs + cd.cnt > max_tok) {
+                                    if (dynamic_split) {
+                                        continue;
+                                    }
+                                    break;
+                                }
+                                if (dynamic_split) {
+                                    const double next_cpu = (cpu_base_sum + cd.cpu_ms) * cur_scale;
+                                    const double rem_bus  = (bus_ms - cd.copy_ms) * bus_ratio;
+                                    if (next_cpu > rem_bus) {
+                                        break;
+                                    }
+                                    cpu_base_sum += cd.cpu_ms;
+                                    bus_ms       -= cd.copy_ms;
                                 }
                                 pt.is_cpu[cd.e] = 1;
                                 st.used[cd.e]   = false;
@@ -4186,6 +4253,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                                 }
                                 sum_pairs += cd.cnt;
                             }
+                            plan_cpu_ms = cpu_base_sum;
                             if (n_cpu_exp > 0) {
                                 const int64_t tg0 = prefill_profile ? ggml_time_us() : 0;
                                 const int32_t n_used   = (int32_t) ids->ne[0];
@@ -4271,7 +4339,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                                     if (prefill_profile) {
                                         pt.prof_gather_us += ggml_time_us() - tg0;
                                     }
-                                    pt.launch_job(wspec, std::max(1, lctx->cparams.n_threads_batch));
+                                    pt.launch_job(wspec, std::max(1, lctx->cparams.n_threads_batch), plan_cpu_ms);
                                 } else {
                                     // Allocation fallback: restore GPU routing
                                     for (size_t pi = 0; pi < pt.pairs.size(); ++pi) {

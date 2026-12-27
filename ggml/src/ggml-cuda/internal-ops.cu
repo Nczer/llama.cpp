@@ -71,6 +71,8 @@ static void ggml_cuda_internal_saxpy(ggml_backend_cuda_context & ctx, ggml_tenso
 #define CUDA_CACHE_FILL_STREAMS 3 // side streams of the copies, the one after them is for the book ops, the last one for the host calls
 #define CUDA_CACHE_MAX_SMEM (32*1024)
 #define CUDA_CACHE_SHARE_MAX_TOKENS 8 // tokens of an assign with a share
+#define CUDA_CACHE_ASSIGN_FLAG_DELAYED   1 // compute misses on CPU now, promote hot misses asynchronously on side stream for next step
+#define CUDA_CACHE_ASSIGN_FLAG_SKIP_MISS 2 // skip misses (output zero, no CPU serve), optionally promoting hot misses asynchronously
 
 static_assert(CUDA_CACHE_FILL_STREAMS + 2 == sizeof(ggml_cuda_internal_async::streams)/sizeof(cudaStream_t), "wrong number of side streams");
 
@@ -227,10 +229,16 @@ static __device__ int32_t cache_victim(const cache_state & st, const int il, con
 
 // one block, the list updates are serial
 static __global__ void cache_assign(
-        const int32_t * ids_ptr, int32_t * dst_ptr, int32_t * carry, const cache_state st,
-        const int il, const int n_ids, const int n_tokens, const uint32_t share_q, const int n_zero, const int n_pinned, const float min_admit_crf) {
+        const int32_t * ids_ptr, int32_t * dst_ptr, int32_t * carry, int32_t * fill_out_ptr, const cache_state st,
+        const int il, const int n_ids, const int n_tokens, const uint32_t share_q, const int n_zero, const int n_pinned,
+        const float min_admit_crf, const int flags) {
     const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
     int32_t       * GGML_CUDA_RESTRICT dst = dst_ptr;
+    int32_t       * GGML_CUDA_RESTRICT fill_out = fill_out_ptr != nullptr ? fill_out_ptr : dst_ptr;
+
+    const bool delayed     = (flags & CUDA_CACHE_ASSIGN_FLAG_DELAYED)   != 0;
+    const bool skip_miss   = (flags & CUDA_CACHE_ASSIGN_FLAG_SKIP_MISS) != 0;
+    const int  max_promote = (flags >> 8) & 0xff;
 
     ggml_cuda_pdl_lc();
 
@@ -243,7 +251,7 @@ static __global__ void cache_assign(
     int32_t * s_ids   = s_miss  + n_ids;       // [n_ids]
     __shared__ int n_uniq;
     __shared__ int n_miss;
-    __shared__ int n_host; // the misses left to the host are the first ones of s_miss
+    __shared__ int n_host; // the misses not promoted to VRAM are in s_miss[0 .. n_host)
 
     int32_t * map = st.map + (int64_t) il*st.n_expert;
 
@@ -263,9 +271,13 @@ static __global__ void cache_assign(
 
     for (int i = threadIdx.x; i < n_ids; i += blockDim.x) {
         const int32_t e = ids[i];
-        s_ids[i]       = e;
-        s_slot[e]      = map[e];
-        dst[n_ids + i] = -1;
+        s_ids[i]            = e;
+        s_slot[e]           = map[e];
+        dst[n_ids + i]      = -1;
+        if (fill_out != dst) {
+            fill_out[i]         = -1;
+            fill_out[n_ids + i] = -1;
+        }
     }
     __syncthreads();
 
@@ -305,118 +317,197 @@ static __global__ void cache_assign(
             }
         }
 
-        // Partition misses: experts >= pin_lim are unpinned and MUST run on the host (never UVA-filled by GPU)
-        const int32_t pin_lim = (carry != nullptr && n_pinned > 0 && n_pinned < st.n_expert) ? n_pinned : st.n_expert;
-        int n_forced = 0;
-        if (pin_lim < st.n_expert) {
-            for (int i = 0; i < n; ++i) {
-                if (s_uniq[s_miss[i]] >= pin_lim) {
-                    const int32_t t = s_miss[n_forced];
-                    s_miss[n_forced] = s_miss[i];
-                    s_miss[i] = t;
-                    n_forced++;
+        // Partition misses: experts >= pin_lim are unpinned and MUST never be UVA-filled by GPU
+        const int32_t pin_lim = ((carry != nullptr || delayed || skip_miss) && n_pinned > 0 && n_pinned < st.n_expert) ? n_pinned : st.n_expert;
+        const bool full = *st.n_filled == st.n_slots;
+
+        if (delayed || skip_miss) {
+            // In delayed / skip_miss mode, NO miss is evaluated on GPU in this step.
+            // If !skip_miss, every miss gets a zero slot and runs on CPU serve() immediately.
+            // Pinned misses passing the CRF admission gate (or any empty slot) are promoted asynchronously for the next step.
+            if (!skip_miss) {
+                const int n_used = n_ids/n_tokens;
+                uint64_t token_zero[CUDA_CACHE_SHARE_MAX_TOKENS] = { 0 };
+                for (int i = 0; i < n; ++i) {
+                    const int32_t e = s_uniq[s_miss[i]];
+                    uint64_t used = 0;
+                    for (int k = 0; k < n_ids; ++k) {
+                        if (s_ids[k] == e) {
+                            used |= token_zero[k/n_used];
+                        }
+                    }
+                    const int z = used == ~0ull ? 64 : __ffsll((long long) ~used) - 1;
+                    if (z < n_zero) {
+                        for (int k = 0; k < n_ids; ++k) {
+                            if (s_ids[k] == e) {
+                                token_zero[k/n_used] |= 1ull << z;
+                            }
+                        }
+                        s_slot[e] = st.n_slots + z;
+                    } else {
+                        s_slot[e] = st.n_slots;
+                    }
                 }
             }
-        }
 
-        // with a share, part of the misses is left to the host once the cache is full, the carry keeps the share right on average
-        const bool full = *st.n_filled == st.n_slots;
-        const bool gate_cold = carry != nullptr && full && min_admit_crf > 0.0f && n > n_forced;
-        int n_keep = n_forced;
-        if (carry != nullptr) {
-            const uint64_t acc = (uint64_t) n*(full ? share_q : 0) + (uint32_t) carry[il];
-            carry[il] = (int32_t) (acc & 0xffff);
-            const int n_share = (int) min(acc >> 16, (uint64_t) n);
-            n_keep = max(n_forced, n_share);
-        }
-        if (n_keep > 0 || gate_cold) {
-            // sort the pinned misses [n_forced .. n) by ascending CRF; forced unpinned misses stay in [0 .. n_forced)
-            if (n_keep > n_forced || gate_cold) {
+            // Partition s_miss: [0 .. n_keep) not promoted, [n_keep .. n) promoted asynchronously
+            int n_keep = n;
+            if (delayed) {
                 const float * crf = st.crf + (int64_t) il*st.n_expert;
-                for (int i = n_forced + 1; i < n; ++i) {
-                    const int32_t k = s_miss[i];
-                    const int32_t e = s_uniq[k];
-                    int j = i;
-                    for (; j > n_forced; --j) {
-                        const int32_t e_j = s_uniq[s_miss[j - 1]];
-                        if (!(crf[e_j] > crf[e] || (crf[e_j] == crf[e] && e_j > e))) {
-                            break;
+                const bool gate_cold = full && min_admit_crf > 0.0f;
+                int n_not_prom = 0;
+                for (int i = 0; i < n; ++i) {
+                    const int32_t e = s_uniq[s_miss[i]];
+                    if (e >= pin_lim || (gate_cold && crf[e] < min_admit_crf)) {
+                        const int32_t t = s_miss[n_not_prom];
+                        s_miss[n_not_prom] = s_miss[i];
+                        s_miss[i] = t;
+                        n_not_prom++;
+                    }
+                }
+                n_keep = n_not_prom;
+
+                // Optional per-layer promotion cap: sort candidates by ascending CRF so the highest-CRF tail stays in [n_keep .. n)
+                if (max_promote > 0 && n - n_keep > max_promote) {
+                    for (int i = n_keep + 1; i < n; ++i) {
+                        const int32_t k = s_miss[i];
+                        const int32_t e = s_uniq[k];
+                        int j = i;
+                        for (; j > n_keep; --j) {
+                            const int32_t e_j = s_uniq[s_miss[j - 1]];
+                            if (!(crf[e_j] > crf[e] || (crf[e_j] == crf[e] && e_j > e))) {
+                                break;
+                            }
+                            s_miss[j] = s_miss[j - 1];
                         }
+                        s_miss[j] = k;
+                    }
+                    n_keep = n - max_promote;
+                }
+
+                // Sort promoted misses in expert order for contiguous slot locality
+                for (int i = n_keep + 1; i < n; ++i) {
+                    const int32_t k = s_miss[i];
+                    int j = i;
+                    for (; j > n_keep && s_uniq[s_miss[j - 1]] > s_uniq[k]; --j) {
                         s_miss[j] = s_miss[j - 1];
                     }
                     s_miss[j] = k;
                 }
-                if (gate_cold) {
-                    // 2-hit / CRF admission gate: keep cold misses (crf < min_admit_crf) on host instead of evicting VRAM + spending PCIe DMA
-                    int n_cold = 0;
-                    while (n_forced + n_cold < n && crf[s_uniq[s_miss[n_forced + n_cold]]] < min_admit_crf) {
-                        n_cold++;
+            }
+            n_miss = n;
+            n_host = n_keep;
+        } else {
+            int n_forced = 0;
+            if (pin_lim < st.n_expert) {
+                for (int i = 0; i < n; ++i) {
+                    if (s_uniq[s_miss[i]] >= pin_lim) {
+                        const int32_t t = s_miss[n_forced];
+                        s_miss[n_forced] = s_miss[i];
+                        s_miss[i] = t;
+                        n_forced++;
                     }
-                    n_keep = max(n_keep, n_forced + n_cold);
                 }
             }
-            // each gets one of the n_zero slots after the cached ones that its tokens do not use yet;
-            // optional pinned misses that get none are copied, while forced unpinned misses always stay on host
-            const int n_used = n_ids/n_tokens;
-            uint64_t token_zero[CUDA_CACHE_SHARE_MAX_TOKENS] = { 0 };
-            for (int i = 0; i < n_forced; ++i) {
-                const int32_t e = s_uniq[s_miss[i]];
-                uint64_t used = 0;
-                for (int k = 0; k < n_ids; ++k) {
-                    if (s_ids[k] == e) {
-                        used |= token_zero[k/n_used];
+
+            // with a share, part of the misses is left to the host once the cache is full, the carry keeps the share right on average
+            const bool gate_cold = carry != nullptr && full && min_admit_crf > 0.0f && n > n_forced;
+            int n_keep = n_forced;
+            if (carry != nullptr) {
+                const uint64_t acc = (uint64_t) n*(full ? share_q : 0) + (uint32_t) carry[il];
+                carry[il] = (int32_t) (acc & 0xffff);
+                const int n_share = (int) min(acc >> 16, (uint64_t) n);
+                n_keep = max(n_forced, n_share);
+            }
+            if (n_keep > 0 || gate_cold) {
+                // sort the pinned misses [n_forced .. n) by ascending CRF; forced unpinned misses stay in [0 .. n_forced)
+                if (n_keep > n_forced || gate_cold) {
+                    const float * crf = st.crf + (int64_t) il*st.n_expert;
+                    for (int i = n_forced + 1; i < n; ++i) {
+                        const int32_t k = s_miss[i];
+                        const int32_t e = s_uniq[k];
+                        int j = i;
+                        for (; j > n_forced; --j) {
+                            const int32_t e_j = s_uniq[s_miss[j - 1]];
+                            if (!(crf[e_j] > crf[e] || (crf[e_j] == crf[e] && e_j > e))) {
+                                break;
+                            }
+                            s_miss[j] = s_miss[j - 1];
+                        }
+                        s_miss[j] = k;
+                    }
+                    if (gate_cold) {
+                        // 2-hit / CRF admission gate: keep cold misses (crf < min_admit_crf) on host instead of evicting VRAM + spending PCIe DMA
+                        int n_cold = 0;
+                        while (n_forced + n_cold < n && crf[s_uniq[s_miss[n_forced + n_cold]]] < min_admit_crf) {
+                            n_cold++;
+                        }
+                        n_keep = max(n_keep, n_forced + n_cold);
                     }
                 }
-                const int z = used == ~0ull ? 64 : __ffsll((long long) ~used) - 1;
-                if (z < n_zero) {
+                // each gets one of the n_zero slots after the cached ones that its tokens do not use yet;
+                // optional pinned misses that get none are copied, while forced unpinned misses always stay on host
+                const int n_used = n_ids/n_tokens;
+                uint64_t token_zero[CUDA_CACHE_SHARE_MAX_TOKENS] = { 0 };
+                for (int i = 0; i < n_forced; ++i) {
+                    const int32_t e = s_uniq[s_miss[i]];
+                    uint64_t used = 0;
+                    for (int k = 0; k < n_ids; ++k) {
+                        if (s_ids[k] == e) {
+                            used |= token_zero[k/n_used];
+                        }
+                    }
+                    const int z = used == ~0ull ? 64 : __ffsll((long long) ~used) - 1;
+                    if (z < n_zero) {
+                        for (int k = 0; k < n_ids; ++k) {
+                            if (s_ids[k] == e) {
+                                token_zero[k/n_used] |= 1ull << z;
+                            }
+                        }
+                        s_slot[e] = st.n_slots + z;
+                    } else {
+                        // two_pass skips all host misses (planes 2 & 3 = -1); sentinel >= n_slots prevents GPU fill
+                        s_slot[e] = st.n_slots;
+                    }
+                }
+                for (int i = n_forced; i < n_keep; ) {
+                    const int32_t e = s_uniq[s_miss[i]];
+                    uint64_t used = 0;
+                    for (int k = 0; k < n_ids; ++k) {
+                        if (s_ids[k] == e) {
+                            used |= token_zero[k/n_used];
+                        }
+                    }
+                    const int z = used == ~0ull ? 64 : __ffsll((long long) ~used) - 1;
+                    if (z >= n_zero) {
+                        n_keep--;
+                        const int32_t t = s_miss[i];
+                        s_miss[i]      = s_miss[n_keep];
+                        s_miss[n_keep] = t;
+                        continue;
+                    }
                     for (int k = 0; k < n_ids; ++k) {
                         if (s_ids[k] == e) {
                             token_zero[k/n_used] |= 1ull << z;
                         }
                     }
                     s_slot[e] = st.n_slots + z;
-                } else {
-                    // two_pass skips all host misses (planes 2 & 3 = -1); sentinel >= n_slots prevents GPU fill
-                    s_slot[e] = st.n_slots;
+                    i++;
                 }
             }
-            for (int i = n_forced; i < n_keep; ) {
-                const int32_t e = s_uniq[s_miss[i]];
-                uint64_t used = 0;
-                for (int k = 0; k < n_ids; ++k) {
-                    if (s_ids[k] == e) {
-                        used |= token_zero[k/n_used];
-                    }
-                }
-                const int z = used == ~0ull ? 64 : __ffsll((long long) ~used) - 1;
-                if (z >= n_zero) {
-                    n_keep--;
-                    const int32_t t = s_miss[i];
-                    s_miss[i]      = s_miss[n_keep];
-                    s_miss[n_keep] = t;
-                    continue;
-                }
-                for (int k = 0; k < n_ids; ++k) {
-                    if (s_ids[k] == e) {
-                        token_zero[k/n_used] |= 1ull << z;
-                    }
-                }
-                s_slot[e] = st.n_slots + z;
-                i++;
-            }
-        }
 
-        // the copied misses in expert order, so that consecutive experts often get consecutive slots
-        for (int i = n_keep + 1; i < n; ++i) {
-            const int32_t k = s_miss[i];
-            int j = i;
-            for (; j > n_keep && s_uniq[s_miss[j - 1]] > s_uniq[k]; --j) {
-                s_miss[j] = s_miss[j - 1];
+            // the copied misses in expert order, so that consecutive experts often get consecutive slots
+            for (int i = n_keep + 1; i < n; ++i) {
+                const int32_t k = s_miss[i];
+                int j = i;
+                for (; j > n_keep && s_uniq[s_miss[j - 1]] > s_uniq[k]; --j) {
+                    s_miss[j] = s_miss[j - 1];
+                }
+                s_miss[j] = k;
             }
-            s_miss[j] = k;
+            n_miss = n;
+            n_host = n_keep;
         }
-        n_miss = n;
-        n_host = n_keep;
     }
     __syncthreads();
 
@@ -434,9 +525,14 @@ static __global__ void cache_assign(
                 }
                 st.key_of[v] = il*st.n_expert + e;
                 map[e]       = v;
-                s_slot[e]    = v;
                 cache_move(st, v, cache_class_of(st, il*st.n_expert + e));
-                dst[n_ids + s_pos[k]] = e;
+                if (delayed || skip_miss) {
+                    fill_out[s_pos[k]]         = v;
+                    fill_out[n_ids + s_pos[k]] = e;
+                } else {
+                    s_slot[e]                  = v;
+                    dst[n_ids + s_pos[k]]      = e;
+                }
                 st.log[3 + 2*(n_uniq - n_miss + i - n_host) + 0] = e;
                 st.log[3 + 2*(n_uniq - n_miss + i - n_host) + 1] = v;
             }
@@ -446,15 +542,25 @@ static __global__ void cache_assign(
     __syncthreads();
 
     for (int i = threadIdx.x; i < n_ids; i += blockDim.x) {
-        const int32_t e      = s_ids[i];
-        const int32_t s      = s_slot[e];
-        const bool    host   = s >= st.n_slots;
-        const bool    copied = dst[n_ids + s_pos[s_first[e] - 1]] >= 0;
-        dst[i]           = s;
-        dst[2*n_ids + i] = copied || host ? -1 : s;
-        dst[3*n_ids + i] = copied ? s : -1;
-        if (carry != nullptr) {
-            dst[4*n_ids + i] = host ? e : -1;
+        const int32_t e = s_ids[i];
+        const int32_t s = s_slot[e];
+        if (delayed || skip_miss) {
+            const bool is_miss = s < 0 || s >= st.n_slots;
+            dst[i]           = is_miss ? (s >= 0 ? s : st.n_slots) : s;
+            dst[2*n_ids + i] = is_miss ? -1 : s;
+            dst[3*n_ids + i] = -1;
+            if (carry != nullptr) {
+                dst[4*n_ids + i] = (is_miss && !skip_miss) ? e : -1;
+            }
+        } else {
+            const bool    host   = s >= st.n_slots;
+            const bool    copied = dst[n_ids + s_pos[s_first[e] - 1]] >= 0;
+            dst[i]           = s;
+            dst[2*n_ids + i] = copied || host ? -1 : s;
+            dst[3*n_ids + i] = copied ? s : -1;
+            if (carry != nullptr) {
+                dst[4*n_ids + i] = host ? e : -1;
+            }
         }
     }
 
@@ -513,7 +619,11 @@ static bool ggml_cuda_internal_cache_assign_supported(const ggml_tensor * op) {
     const cache_state st    = cache_state_init(op, op->src[1], op->src[2], op->src[3], op->src[4], op->src[5], op->src[6]);
     const int64_t     n_ids = ggml_nelements(ids);
 
-    const ggml_tensor * carry = op->src[7];
+    const ggml_tensor * carry    = op->src[7];
+    const ggml_tensor * fill_out = op->src[8];
+    const int32_t       flags    = op->op_params[GGML_INTERNAL_OP_PARAMS + 7];
+    const bool          delayed   = (flags & CUDA_CACHE_ASSIGN_FLAG_DELAYED)   != 0;
+    const bool          skip_miss = (flags & CUDA_CACHE_ASSIGN_FLAG_SKIP_MISS) != 0;
     if (carry != nullptr) {
         const int64_t share_q     = op->op_params[GGML_INTERNAL_OP_PARAMS + 3];
         const int64_t n_zero      = op->op_params[GGML_INTERNAL_OP_PARAMS + 4];
@@ -522,6 +632,17 @@ static bool ggml_cuda_internal_cache_assign_supported(const ggml_tensor * op) {
         if (carry->type != GGML_TYPE_I32 || !ggml_is_contiguous(carry) || ggml_nelements(carry) != st.n_layer ||
                 share_q < 0 || share_q > 65536 || n_zero < 0 || n_zero > 64 ||
                 n_pinned < 0 || n_pinned > st.n_expert || admit_milli < 0 || ggml_nrows(ids) > CUDA_CACHE_SHARE_MAX_TOKENS) {
+            return false;
+        }
+        if (delayed && !skip_miss && n_zero < ids->ne[0]) {
+            return false;
+        }
+    } else if (delayed && !skip_miss) {
+        return false;
+    }
+    if (fill_out != nullptr) {
+        if (fill_out->type != GGML_TYPE_I32 || !ggml_is_contiguous(fill_out) ||
+                fill_out->ne[0] != n_ids || fill_out->ne[1] != 2) {
             return false;
         }
     }
@@ -533,19 +654,25 @@ static bool ggml_cuda_internal_cache_assign_supported(const ggml_tensor * op) {
 }
 
 static void ggml_cuda_internal_cache_assign(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    const ggml_tensor * ids   = dst->src[0];
-    const ggml_tensor * carry = dst->src[7];
-    const int32_t       il    = dst->op_params[GGML_INTERNAL_OP_PARAMS + 0];
+    const ggml_tensor * ids      = dst->src[0];
+    const ggml_tensor * carry    = dst->src[7];
+    const ggml_tensor * fill_out = dst->src[8];
+    const int32_t       il       = dst->op_params[GGML_INTERNAL_OP_PARAMS + 0];
+    const int32_t       flags    = dst->op_params[GGML_INTERNAL_OP_PARAMS + 7];
 
     const cache_state st = cache_state_init(dst, dst->src[1], dst->src[2], dst->src[3], dst->src[4], dst->src[5], dst->src[6]);
 
-    const float min_admit_crf = carry ? (float) dst->op_params[GGML_INTERNAL_OP_PARAMS + 6] / 1000.0f : 0.0f;
+    const bool  has_meta      = carry != nullptr || (flags & (CUDA_CACHE_ASSIGN_FLAG_DELAYED | CUDA_CACHE_ASSIGN_FLAG_SKIP_MISS)) != 0;
+    const float min_admit_crf = has_meta ? (float) dst->op_params[GGML_INTERNAL_OP_PARAMS + 6] / 1000.0f : 0.0f;
     const ggml_cuda_kernel_launch_params launch_params(dim3(1), dim3(CUDA_CACHE_BLOCK_SIZE), ggml_cuda_internal_cache_assign_smem(dst), ctx.stream());
     ggml_cuda_kernel_launch(cache_assign, launch_params,
-        (const int32_t *) ids->data, (int32_t *) dst->data, carry ? (int32_t *) carry->data : nullptr, st, il,
+        (const int32_t *) ids->data, (int32_t *) dst->data,
+        carry    ? (int32_t *) carry->data    : nullptr,
+        fill_out ? (int32_t *) fill_out->data : nullptr,
+        st, il,
         (int) ggml_nelements(ids), (int) ggml_nrows(ids),
         (uint32_t) dst->op_params[GGML_INTERNAL_OP_PARAMS + 3], (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 4],
-        carry ? (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 5] : 0, min_admit_crf);
+        has_meta ? (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 5] : 0, min_admit_crf, flags);
 }
 
 // few blocks: the source is read over the bus, more loads in flight do not make it faster
@@ -656,32 +783,49 @@ static cudaStream_t cache_side_stream(ggml_cuda_internal_async & as, const int i
 
 static void cache_join_fills(ggml_backend_cuda_context & ctx) {
     ggml_cuda_internal_async & as = *ctx.internal_async;
-    for (int i = 0; i < std::min<int>(as.fills.size(), CUDA_CACHE_FILL_STREAMS); ++i) {
-        cache_stream_wait(as, ctx.stream(), as.streams[i]);
+    for (int i = 0; i < CUDA_CACHE_FILL_STREAMS; ++i) {
+        if (as.fill_streams_mask & (1u << i)) {
+            cache_stream_wait(as, ctx.stream(), as.streams[i]);
+        }
     }
+    as.fill_streams_mask = 0;
     as.fills.clear();
+    as.fill_streams.clear();
 }
 
 // the copies run on side streams next to the nodes after them, until a node takes the result of one of them:
 // the cached rows are read while the missing ones are copied, and the copies of a layer run next to each other
+// op_params[+3]: 0 = legacy round-robin stream with cross-layer overlap join;
+//               >0 = pinned stream (val - 1) % CUDA_CACHE_FILL_STREAMS so sequential layers targeting the same bank
+//                    serialize in FIFO order on that stream without stalling ctx.stream()
 static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_internal_async & as = *ctx.internal_async;
     const ggml_tensor * rows = dst->src[1];
     const int32_t       dim  = dst->op_params[GGML_INTERNAL_OP_PARAMS + 2];
+    const int32_t       stream_param = dst->op_params[GGML_INTERNAL_OP_PARAMS + 3];
     const char        * host = ggml_cuda_internal_cache_fill_host(dst);
     GGML_ASSERT(host != nullptr);
 
-    // a copy to the rows of an open copy runs after it
-    for (const ggml_tensor * open : as.fills) {
-        if (cache_overlap(open->src[1], rows)) {
+    const int side_idx = stream_param > 0
+        ? (stream_param - 1) % CUDA_CACHE_FILL_STREAMS
+        : (int) (as.fills.size() % CUDA_CACHE_FILL_STREAMS);
+
+    // a copy to the rows of an open copy runs after it (same pinned stream is already FIFO-ordered)
+    for (size_t i = 0; i < as.fills.size(); ++i) {
+        if (cache_overlap(as.fills[i]->src[1], rows) && (stream_param == 0 || as.fill_streams[i] != side_idx)) {
             cache_join_fills(ctx);
             break;
         }
     }
 
-    cudaStream_t side = cache_side_stream(as, as.fills.size() % CUDA_CACHE_FILL_STREAMS);
+    const int final_idx = stream_param > 0
+        ? side_idx
+        : (int) (as.fills.size() % CUDA_CACHE_FILL_STREAMS);
+    cudaStream_t side = cache_side_stream(as, final_idx);
     cache_stream_wait(as, side, ctx.stream());
     as.fills.push_back(dst);
+    as.fill_streams.push_back(final_idx);
+    as.fill_streams_mask |= (1u << final_idx);
 
     // the result is the list, in place; scale blocks for >= 1 MiB combined blob rows (1-DMA Ashlar layout)
     const int n_fill_blocks = rows->nb[dim] >= 1024 * 1024 ? 2 * CUDA_CACHE_FILL_BLOCKS : CUDA_CACHE_FILL_BLOCKS;
@@ -1075,9 +1219,11 @@ void ggml_cuda_internal_async_join(ggml_backend_cuda_context & ctx, const ggml_t
     }
 
     // a node that takes the result of an open copy, or writes to the list that an open copy reads
+    // (including cache_assign writing to an explicit src[8] fill_out buffer)
     join = node == nullptr || cache_reads_fill(as, node);
+    const ggml_tensor * fill_out_wr = (node != nullptr && !cache_is_fill(node) && node->src[8] != nullptr) ? node->src[8] : nullptr;
     for (size_t i = 0; i < as.fills.size() && !join && !cache_is_fill(node); ++i) {
-        join = cache_overlap(node, as.fills[i]);
+        join = cache_overlap(node, as.fills[i]) || (fill_out_wr != nullptr && cache_overlap(fill_out_wr, as.fills[i]));
     }
     if (join && !as.fills.empty()) {
         cache_join_fills(ctx);

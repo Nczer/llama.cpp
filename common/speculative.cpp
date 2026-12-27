@@ -3352,8 +3352,10 @@ common_params common_base_params_to_speculative(const common_params & params) {
                 append_tbo_unique(result.tensor_buft_overrides, llm_ffn_exps_cpu_override());
                 result.moe_cache_size      = (size_t) dft_cache_mib * 1024 * 1024;
                 result.moe_cache_cpu_share = params.moe_cache_cpu_share > 0.0f ? params.moe_cache_cpu_share : 0.75f;
-                result.moe_cache_pin_mib   = 0; // pin the draft layer's experts (~1.6 GiB) automatically
-                result.load_mode           = LLAMA_LOAD_MODE_AUTO;
+                result.moe_cache_pin_mib   = 0;
+                // Load draft MoE experts directly into CUDA_Host pinned memory (standard GGUF, not Ashlar blobs)
+                // so the MTP MoE cache stays 100% in-graph (CUDA graphs + skip-miss / async promotions) on Linux & Windows.
+                result.load_mode           = LLAMA_LOAD_MODE_NONE;
             }
         }
     }

@@ -562,6 +562,10 @@ private:
         int64_t prof_wait_us   = 0;
         int64_t prof_cpu_us    = 0;
 
+        // Self-calibrating makespan estimator for dynamic CPU/PCIe prefill split
+        std::atomic<double> cost_scale{1.0};
+        double              cur_plan_ms = 0.0;
+
         ~prefill_tail_state() {
             wait_job();
             if (worker.joinable()) {
@@ -589,15 +593,17 @@ private:
                 for (;;) {
                     llama_moe_mxfp4_weighted_spec spec;
                     int32_t nt = 1;
+                    double plan_ms = 0.0;
                     {
                         std::unique_lock<std::mutex> lk(mtx);
                         cv_job.wait(lk, [&]() { return stop || job_epoch != seen; });
                         if (stop) {
                             return;
                         }
-                        seen = job_epoch;
-                        spec = cur_spec;
-                        nt   = cur_threads;
+                        seen    = job_epoch;
+                        spec    = cur_spec;
+                        nt      = cur_threads;
+                        plan_ms = cur_plan_ms;
                     }
                     const int64_t t0 = ggml_time_us();
                     pool.run_weighted(spec, nt);
@@ -605,6 +611,12 @@ private:
                     {
                         std::lock_guard<std::mutex> lk(mtx);
                         prof_cpu_us += dt;
+                        if (plan_ms > 0.25 && dt > 50) {
+                            const double raw_r = (dt / 1000.0) / plan_ms;
+                            const double ratio = raw_r < 0.25 ? 0.25 : (raw_r > 4.0 ? 4.0 : raw_r);
+                            const double prev  = cost_scale.load(std::memory_order_relaxed);
+                            cost_scale.store(0.7 * prev + 0.3 * ratio, std::memory_order_relaxed);
+                        }
                         job_busy = false;
                     }
                     cv_done.notify_one();
@@ -612,12 +624,13 @@ private:
             });
         }
 
-        void launch_job(const llama_moe_mxfp4_weighted_spec & spec, int32_t n_threads) {
+        void launch_job(const llama_moe_mxfp4_weighted_spec & spec, int32_t n_threads, double plan_ms = 0.0) {
             ensure_worker();
             {
                 std::lock_guard<std::mutex> lk(mtx);
                 cur_spec    = spec;
                 cur_threads = n_threads;
+                cur_plan_ms = plan_ms;
                 job_busy    = true;
                 ++job_epoch;
             }

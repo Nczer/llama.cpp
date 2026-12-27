@@ -1434,6 +1434,223 @@ static test_result test_generic_prefill_tail_weighted(llama_moe_get_type_traits_
     return TEST_OK;
 }
 
+// Test delayed async promotions (flag=1) and skip_miss (flag=2) across 2 steps:
+// step 1 evaluates hits on GPU and misses on CPU (or skips them), while promoting hot misses
+// asynchronously via fill_buf on pinned streams; step 2 verifies promoted experts are now hits
+// with exact host row data in banks.
+static test_result test_cache_delayed(ggml_backend_t backend, ggml_backend_dev_t dev, bool skip_miss, int max_promote, std::string & err) {
+    const int n_expert  = 32;
+    const int n_layer   = 4;
+    const int n_slots   = 16;
+    const int n_used    = 4;
+    const int n_tokens  = 2;
+    const int n_ids     = n_used * n_tokens;
+    const int n_zero    = n_used;
+    const int n_class   = 4;
+    const int n_decay   = 64;
+    const int n_per_row = 32;
+    const int n_banks   = 2;
+    const int32_t flags = (skip_miss ? 2 : 0) | 1 | ((max_promote & 0xff) << 8);
+
+    cache_ref ref(n_expert, n_layer, n_slots, n_class, n_decay, n_ids);
+
+    ggml_init_params ip = { 256 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    ggml_context_ptr ctx_ptr(ggml_init(ip));
+    ggml_context * ctx = ctx_ptr.get();
+
+    ggml_tensor * map      = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_expert, n_layer);
+    ggml_tensor * lru      = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, ref.lru.size());
+    ggml_tensor * crf      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_expert, n_layer);
+    ggml_tensor * last_use = ggml_new_tensor_2d(ctx, GGML_TYPE_I64, n_expert, n_layer);
+    ggml_tensor * clock    = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_layer + 2);
+    ggml_tensor * decay    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_decay + n_class);
+    ggml_tensor * carry    = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_layer);
+    ggml_tensor * fill_buf = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2 * n_ids, n_layer);
+
+    std::vector<ggml_tensor *> banks(n_banks);
+    for (int b = 0; b < n_banks; ++b) {
+        banks[b] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_per_row, n_slots + n_zero + 1);
+    }
+
+    const auto host_row = [&](int b, int il, int e) -> size_t {
+        return (size_t) ((b * n_layer + il) * n_expert + e) * n_per_row;
+    };
+
+    std::vector<ggml_tensor *> ids_t(n_layer), assign_t(n_layer);
+    std::vector<std::vector<ggml_tensor *>> fills_t(n_layer);
+    ggml_tensor * lru_cur = lru;
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+
+    for (int il = 0; il < n_layer; ++il) {
+        ids_t[il] = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tokens);
+        ggml_tensor * fslice = ggml_view_2d(ctx, fill_buf, n_ids, 2, (size_t) n_ids * sizeof(int32_t),
+                (size_t) il * (size_t) (2 * n_ids) * sizeof(int32_t));
+        ggml_tensor * args[] = { ids_t[il], map, lru_cur, crf, last_use, clock, decay, carry, fslice };
+        assign_t[il] = ggml_custom_4d(ctx, GGML_TYPE_I32, n_ids, 5, 1, 1, args, 9, nullptr, 1,
+                const_cast<char *>("ggml_internal_cache_assign"));
+        assign_t[il]->op_params[GGML_INTERNAL_OP_PARAMS + 0] = il;
+        assign_t[il]->op_params[GGML_INTERNAL_OP_PARAMS + 1] = n_slots;
+        assign_t[il]->op_params[GGML_INTERNAL_OP_PARAMS + 2] = n_class;
+        assign_t[il]->op_params[GGML_INTERNAL_OP_PARAMS + 3] = 49152; // 0.75
+        assign_t[il]->op_params[GGML_INTERNAL_OP_PARAMS + 4] = n_zero;
+        assign_t[il]->op_params[GGML_INTERNAL_OP_PARAMS + 5] = n_expert;
+        assign_t[il]->op_params[GGML_INTERNAL_OP_PARAMS + 6] = 1250; // 1.25
+        assign_t[il]->op_params[GGML_INTERNAL_OP_PARAMS + 7] = flags;
+
+        ggml_tensor * filled = fslice;
+        for (int b = 0; b < n_banks; ++b) {
+            ggml_tensor * fargs[] = { banks[b], assign_t[il] };
+            filled = ggml_custom_inplace(ctx, filled, fargs, 2, nullptr, 1,
+                    const_cast<char *>("ggml_internal_cache_fill"));
+            set_host(filled, nullptr);
+            filled->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 1;
+            filled->op_params[GGML_INTERNAL_OP_PARAMS + 3] = (b % 3) + 1;
+            fills_t[il].push_back(filled);
+        }
+        ggml_build_forward_expand(gf, filled);
+
+        ggml_tensor * book_args[] = { assign_t[il], crf, last_use, clock, decay };
+        lru_cur = ggml_custom_inplace(ctx, lru_cur, book_args, 5, nullptr, 1,
+                const_cast<char *>("ggml_internal_cache_book"));
+        lru_cur->op_params[GGML_INTERNAL_OP_PARAMS + 0] = il;
+        lru_cur->op_params[GGML_INTERNAL_OP_PARAMS + 1] = n_slots;
+        lru_cur->op_params[GGML_INTERNAL_OP_PARAMS + 2] = n_class;
+        ggml_build_forward_expand(gf, lru_cur);
+    }
+
+    if (!supported(backend, gf)) {
+        return TEST_NOT_SUPPORTED;
+    }
+
+    const size_t n_host = host_row(n_banks, 0, 0);
+    host_memory host;
+    float * host_data = (float *) host.alloc(dev, n_host * sizeof(float));
+    for (size_t i = 0; i < n_host; ++i) {
+        host_data[i] = (float) (i + 1);
+    }
+    for (int il = 0; il < n_layer; ++il) {
+        for (int b = 0; b < n_banks; ++b) {
+            set_host(fills_t[il][b], host_data + host_row(b, il, 0));
+        }
+    }
+    if (!supported(backend, gf)) {
+        return TEST_NOT_SUPPORTED;
+    }
+
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx, backend));
+    GGML_ASSERT(buf);
+
+    set_tensor(decay,    ref.decay);
+    set_tensor(map,      ref.map);
+    set_tensor(lru,      ref.lru);
+    set_tensor(crf,      ref.crf);
+    set_tensor(last_use, ref.last_use);
+    set_tensor(clock,    ref.clock);
+    set_tensor(carry,    ref.carry);
+    std::vector<int32_t> zeros_fill(2 * n_ids * n_layer, -1);
+    set_tensor(fill_buf, zeros_fill);
+    std::vector<float> zeros_bank(n_per_row * (n_slots + n_zero + 1), 0.0f);
+    for (int b = 0; b < n_banks; ++b) {
+        set_tensor(banks[b], zeros_bank);
+    }
+
+    // Step 1: cold cache -> all misses on GPU (plane 2 = -1, plane 3 = -1), plane 4 = e (or -1 if skip_miss)
+    // Up to max_promote experts per layer are promoted asynchronously into banks.
+    for (int il = 0; il < n_layer; ++il) {
+        std::vector<int32_t> ids = { 0, 1, 2, 3,  1, 2, 4, 5 }; // 6 unique misses
+        set_tensor(ids_t[il], ids);
+    }
+    if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
+        err = "step 1 graph_compute failed";
+        return TEST_FAIL;
+    }
+    ggml_backend_synchronize(backend);
+
+    for (int il = 0; il < n_layer; ++il) {
+        std::vector<int32_t> out(5 * n_ids);
+        ggml_backend_tensor_get(assign_t[il], out.data(), 0, ggml_nbytes(assign_t[il]));
+        const std::vector<int32_t> ids = { 0, 1, 2, 3,  1, 2, 4, 5 };
+        for (int i = 0; i < n_ids; ++i) {
+            if (out[2 * n_ids + i] != -1 || out[3 * n_ids + i] != -1) {
+                err = "step 1: expected -1 in planes 2 and 3 for cold misses";
+                return TEST_FAIL;
+            }
+            const int32_t exp_host = skip_miss ? -1 : ids[i];
+            if (out[4 * n_ids + i] != exp_host) {
+                err = "step 1: unexpected plane 4 host_id";
+                return TEST_FAIL;
+            }
+        }
+    }
+
+    // Verify map & bank contents after step 1: exactly max_promote per layer promoted, with exact host row data
+    std::vector<int32_t> map_s1(n_expert * n_layer);
+    ggml_backend_tensor_get(map, map_s1.data(), 0, ggml_nbytes(map));
+    std::vector<std::vector<float>> bank_s1(n_banks, std::vector<float>(n_per_row * (n_slots + n_zero + 1)));
+    for (int b = 0; b < n_banks; ++b) {
+        ggml_backend_tensor_get(banks[b], bank_s1[b].data(), 0, ggml_nbytes(banks[b]));
+    }
+    for (int il = 0; il < n_layer; ++il) {
+        int n_prom = 0;
+        for (int e = 0; e < n_expert; ++e) {
+            const int32_t s = map_s1[il * n_expert + e];
+            if (s >= 0) {
+                n_prom++;
+                for (int b = 0; b < n_banks; ++b) {
+                    const float * exp_row = host_data + host_row(b, il, e);
+                    const float * got_row = bank_s1[b].data() + (size_t) s * n_per_row;
+                    for (int k = 0; k < n_per_row; ++k) {
+                        if (got_row[k] != exp_row[k]) {
+                            err = "step 1: promoted bank data mismatch";
+                            return TEST_FAIL;
+                        }
+                    }
+                }
+            }
+        }
+        if (n_prom != max_promote) {
+            err = "step 1: expected " + std::to_string(max_promote) + " promotions per layer, got " + std::to_string(n_prom);
+            return TEST_FAIL;
+        }
+    }
+
+    // Step 2: repeat same ids -> experts promoted in step 1 MUST now be GPU hits in plane 2 (and -1 in plane 4)
+    if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
+        err = "step 2 graph_compute failed";
+        return TEST_FAIL;
+    }
+    ggml_backend_synchronize(backend);
+
+    for (int il = 0; il < n_layer; ++il) {
+        std::vector<int32_t> out(5 * n_ids);
+        ggml_backend_tensor_get(assign_t[il], out.data(), 0, ggml_nbytes(assign_t[il]));
+        const std::vector<int32_t> ids = { 0, 1, 2, 3,  1, 2, 4, 5 };
+        int hits = 0;
+        for (int i = 0; i < n_ids; ++i) {
+            const int32_t s_prev = map_s1[il * n_expert + ids[i]];
+            if (s_prev >= 0) {
+                hits++;
+                if (out[2 * n_ids + i] != s_prev || out[3 * n_ids + i] != -1 || out[4 * n_ids + i] != -1) {
+                    err = "step 2: promoted expert did not hit on GPU";
+                    return TEST_FAIL;
+                }
+            } else {
+                const int32_t exp_host = skip_miss ? -1 : ids[i];
+                if (out[2 * n_ids + i] != -1 || out[3 * n_ids + i] != -1 || out[4 * n_ids + i] != exp_host) {
+                    err = "step 2: unpromoted miss mismatch";
+                    return TEST_FAIL;
+                }
+            }
+        }
+        if (hits == 0) {
+            err = "step 2: expected GPU hits from step 1 promotions";
+            return TEST_FAIL;
+        }
+    }
+
+    return TEST_OK;
+}
+
 int main(void) {
     ggml_backend_load_all();
     llama_backend_init();
@@ -1476,6 +1693,9 @@ int main(void) {
         host_case(301,  5,  true),
         host_case(2048, 16, true),
         host_case(96,   3,  false),
+
+        { "cache_delayed(max_promote=2)", [](ggml_backend_t b, ggml_backend_dev_t d, std::string & e) { return test_cache_delayed(b, d, false, 2, e); } },
+        { "cache_delayed_skip_miss(max_promote=2)", [](ggml_backend_t b, ggml_backend_dev_t d, std::string & e) { return test_cache_delayed(b, d, true, 2, e); } },
     };
 
     int n_ok   = 0;

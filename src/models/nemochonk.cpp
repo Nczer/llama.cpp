@@ -366,7 +366,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         const auto & l = model.layers[il];
         auto * cur      = read(l.hc_attn_read, l.attn_norm, il);
         auto * shortcut = l.hc_moe_read ? read(l.hc_moe_read, l.ffn_pre_exp_norm, il) : nullptr;
-        const bool overlap_prefill = n_tokens > 1024 &&
+        const bool overlap_prefill = n_tokens > 32 &&
             l.ffn_down_exps != nullptr && l.ffn_down_exps->buffer != nullptr &&
             ggml_backend_buffer_is_host(l.ffn_down_exps->buffer);
         if (moe_overlap_en && moe_cache != nullptr && (n_tokens <= 32 || overlap_prefill) && l.ffn_norm && shortcut != nullptr) {

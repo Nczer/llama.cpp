@@ -1749,10 +1749,12 @@ struct llama_moe_cache::impl {
             ggml_tensor * clock    = nullptr; // I64 [n_layer + 2] then the hits and the misses
             ggml_tensor * decay    = nullptr; // F32 moe_cache_lru::device_tables
             ggml_tensor * carry    = nullptr; // I32 [n_layer] layer::cpu_acc, if the device leaves misses to the host part
+            ggml_tensor * fill_buf = nullptr; // I32 [2*n_log, n_layer] persistent per-layer fill list for delayed async promotions
             bool    ok         = false; // the device looks up and fills the cache within the graph
+            bool    delayed    = false; // 1-step-delayed async promotions active on this group
             bool    host_newer = true;  // the host changed the cache since the last upload
             bool    dev_newer  = false; // the graphs since the last download may have changed the cache on the device
-            int64_t counts[2]  = {};    // hits and misses of the device at the last download
+            int64_t counts[2]  = {};    // hits and misses (or promotions when delayed) of the device at the last download
         } dev;
     };
 
@@ -1814,6 +1816,9 @@ struct llama_moe_cache::impl {
     int32_t  n_zero    = 0; // zero slots per group
     float    admit_crf = 1.25f; // minimum CRF after use() to promote a miss to VRAM when full (0 = disabled)
     bool     borrow_preserve = true; // place borrowed banks at top of compute buffer & preserve slots above prefill HWM
+    bool     delayed_promote = false; // opt-in: compute decode misses on CPU now, promote hot misses asynchronously on copy stream
+    int32_t  delayed_max_promote = 4; // max async promotions per layer per step (0 = unlimited)
+    int      skip_misses_mode = 0;    // 0 = disabled, 1 = skip misses + async delayed promote, 2 = static skip misses (MTP drafters)
 
     // the CPU share of the lookups within the graph: the device copies the misses that it leaves to the host, the selected experts and
     // the input of the layer to host memory and calls serve() (see ggml_internal_host_call), which computes these misses from the host experts
@@ -2218,6 +2223,12 @@ struct llama_moe_cache::impl {
         }
         if (const char * env_bp = getenv("LLAMA_MOE_CACHE_BORROW_PRESERVE"); env_bp != nullptr && *env_bp != '\0') {
             borrow_preserve = atoi(env_bp) != 0;
+        }
+        if (const char * env_dp = getenv("LLAMA_MOE_CACHE_DELAYED_PROMOTE"); env_dp != nullptr && *env_dp != '\0') {
+            delayed_promote = atoi(env_dp) != 0;
+        }
+        if (const char * env_dmp = getenv("LLAMA_MOE_CACHE_DELAYED_MAX_PROMOTE"); env_dmp != nullptr && *env_dmp != '\0') {
+            delayed_max_promote = std::clamp(atoi(env_dmp), 0, 255);
         }
         if (cpu_share > 0.0f && admit_crf > 0.0f) {
             LLAMA_LOG_INFO("%s: CRF admission gate active (min_admit_crf = %.2f)\n", __func__, admit_crf);
@@ -2718,18 +2729,22 @@ struct llama_moe_cache::impl {
     // the slots of the cached experts (-1 for the others) and the slots of the copied experts (-1 for the others)
     // share: once the cache is full, the device leaves the CPU share of the misses to the host as moe_cache_lru::plan does: they get zero slots,
     //        are in neither of the two planes of slots, and one more plane has these experts, -1 for the others
-    ggml_tensor * build_assign(ggml_context * ctx, const group & g, int32_t il, ggml_tensor * ids, bool share = false) const {
-        ggml_tensor * args[] = { ids, g.dev.map, g.dev.lru, g.dev.crf, g.dev.last_use, g.dev.clock, g.dev.decay, g.dev.carry };
-        ggml_tensor * res = ggml_custom_4d(ctx, GGML_TYPE_I32, ggml_nelements(ids), share ? 5 : 4, 1, 1, args, share ? 8 : 7, nullptr, 1,
+    ggml_tensor * build_assign(ggml_context * ctx, const group & g, int32_t il, ggml_tensor * ids, bool share = false,
+            ggml_tensor * fill_out = nullptr, int32_t flags = 0) const {
+        ggml_tensor * args[] = { ids, g.dev.map, g.dev.lru, g.dev.crf, g.dev.last_use, g.dev.clock, g.dev.decay,
+            share ? g.dev.carry : nullptr, fill_out };
+        const int n_args = fill_out != nullptr ? 9 : (share ? 8 : 7);
+        ggml_tensor * res = ggml_custom_4d(ctx, GGML_TYPE_I32, ggml_nelements(ids), share ? 5 : 4, 1, 1, args, n_args, nullptr, 1,
             const_cast<char *>("ggml_internal_cache_assign"));
         res->op_params[GGML_INTERNAL_OP_PARAMS + 0] = il;
         res->op_params[GGML_INTERNAL_OP_PARAMS + 1] = g.n_slots;
         res->op_params[GGML_INTERNAL_OP_PARAMS + 2] = moe_cache_lru::n_class;
-        if (share) {
+        if (share || flags != 0) {
             res->op_params[GGML_INTERNAL_OP_PARAMS + 3] = (int32_t) cpu_share_q;
             res->op_params[GGML_INTERNAL_OP_PARAMS + 4] = n_zero;
             res->op_params[GGML_INTERNAL_OP_PARAMS + 5] = g.n_pinned;
             res->op_params[GGML_INTERNAL_OP_PARAMS + 6] = (int32_t) std::lround(admit_crf * 1000.0f);
+            res->op_params[GGML_INTERNAL_OP_PARAMS + 7] = flags;
         }
         return res;
     }
@@ -3075,24 +3090,30 @@ struct llama_moe_cache::impl {
     }
 
     // the device copies the experts that build_assign found missing from the host memory of w to the cached experts of w
-    // the result is assign, in place: a matmul that takes its slots from the result follows the copy
-    ggml_tensor * build_fill(ggml_context * ctx, const ggml_tensor * w, ggml_tensor * cached, ggml_tensor * assign) const {
-        ggml_tensor * res = ggml_custom_inplace(ctx, assign, &cached, 1, nullptr, 1, const_cast<char *>("ggml_internal_cache_fill"));
+    // the result is fills, in place: a matmul that takes its slots from the result follows the copy
+    ggml_tensor * build_fill(ggml_context * ctx, const ggml_tensor * w, ggml_tensor * cached, ggml_tensor * fills,
+            ggml_tensor * dep_assign = nullptr, int32_t stream_idx = 0) const {
+        ggml_tensor * args[] = { cached, dep_assign };
+        ggml_tensor * res = ggml_custom_inplace(ctx, fills, args, dep_assign != nullptr ? 2 : 1, nullptr, 1, const_cast<char *>("ggml_internal_cache_fill"));
         const int64_t addr = (intptr_t) w->data;
         memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS], &addr, sizeof(addr));
         res->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 2; // the experts are the rows
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 3] = stream_idx;
         return res;
     }
 
     // Ashlar 1-DMA variant: copies one contiguous expert blob per miss from pinned host memory
     // into a 2D [blob_bytes, n_slots_total] view of blob_bank (dim = 1 -> row_size = blob_bytes).
-    ggml_tensor * build_fill_blob(ggml_context * ctx, const group & g, const ggml_tensor * w0, ggml_tensor * blob_bank, ggml_tensor * assign) const {
+    ggml_tensor * build_fill_blob(ggml_context * ctx, const group & g, const ggml_tensor * w0, ggml_tensor * blob_bank, ggml_tensor * fills,
+            ggml_tensor * dep_assign = nullptr, int32_t stream_idx = 0) const {
         const int64_t n_total = blob_bank->ne[0] / (int64_t) g.blob_bytes;
         ggml_tensor * bank_2d = ggml_view_2d(ctx, blob_bank, (int64_t) g.blob_bytes, n_total, g.blob_bytes, 0);
-        ggml_tensor * res = ggml_custom_inplace(ctx, assign, &bank_2d, 1, nullptr, 1, const_cast<char *>("ggml_internal_cache_fill"));
+        ggml_tensor * args[] = { bank_2d, dep_assign };
+        ggml_tensor * res = ggml_custom_inplace(ctx, fills, args, dep_assign != nullptr ? 2 : 1, nullptr, 1, const_cast<char *>("ggml_internal_cache_fill"));
         const int64_t addr = (intptr_t) w0->data;
         memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS], &addr, sizeof(addr));
         res->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 1; // dim 1 = expert slot index, nb[1] = blob_bytes
+        res->op_params[GGML_INTERNAL_OP_PARAMS + 3] = stream_idx;
         return res;
     }
 
@@ -3115,15 +3136,16 @@ struct llama_moe_cache::impl {
         const int64_t n_expert = g.ref[0]->ne[2];
         const int64_t n_layer  = layers.size();
         const int64_t n_log    = max_in_graph*n_expert_used; // selected experts of a lookup
-        ggml_context * ctx = (g.dev.ctx = init_ctx(7)).get();
+        ggml_context * ctx = (g.dev.ctx = init_ctx(8)).get();
         g.dev.map      = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_expert, n_layer);
         g.dev.lru      = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4*g.n_slots + 2*moe_cache_lru::n_class + 4 + 2*n_log);
         g.dev.crf      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_expert, n_layer);
         g.dev.last_use = ggml_new_tensor_2d(ctx, GGML_TYPE_I64, n_expert, n_layer);
         g.dev.clock    = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_layer + 2);
         g.dev.decay    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, moe_cache_lru::n_decay + moe_cache_lru::n_class);
+        g.dev.fill_buf = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2*n_log, n_layer);
         for (const auto & [t, name] : { std::pair { g.dev.map, "map" }, { g.dev.lru, "lru" }, { g.dev.crf, "crf" },
-                { g.dev.last_use, "last_use" }, { g.dev.clock, "clock" }, { g.dev.decay, "decay" } }) {
+                { g.dev.last_use, "last_use" }, { g.dev.clock, "clock" }, { g.dev.decay, "decay" }, { g.dev.fill_buf, "fill_buf" } }) {
             ggml_format_name(t, "moe_cache.%d.%s", ig, name);
         }
         if (hp.ok) {
@@ -3134,9 +3156,17 @@ struct llama_moe_cache::impl {
             g.dev = {};
             return;
         }
+        bool has_looped = false;
+        for (int32_t il : g.layers) {
+            if (layers[il].phys_il >= 0 && layers[il].phys_il != il) {
+                has_looped = true;
+                break;
+            }
+        }
         device & d = devices[g.id];
-        g.dev.buf = llama_memory_bufs::alloc_buf(g.dev.ctx.get(), d.buft, no_alloc, "MoE cache state");
-        g.dev.ok  = true;
+        g.dev.buf     = llama_memory_bufs::alloc_buf(g.dev.ctx.get(), d.buft, no_alloc, "MoE cache state");
+        g.dev.ok      = true;
+        g.dev.delayed = delayed_promote && g.dev.carry != nullptr && n_zero >= n_expert_used && !has_looped;
         if (no_alloc) {
             d.buf_size += ggml_backend_alloc_ctx_tensors_from_buft_size(g.dev.ctx.get(), d.buft);
         } else {
@@ -3151,8 +3181,9 @@ struct llama_moe_cache::impl {
         if (g.n_slots < n_expert) {
             n_max = std::min<int64_t>(n_max, g.n_slots/n_expert_used);
         }
-        LLAMA_LOG_INFO("%s: %zu layers: ubatches of up to %d tokens look up and fill the cache within the graph%s\n", __func__, g.layers.size(), (int) n_max,
-            g.dev.carry != nullptr ? ", the CPU computes its share of the misses while the graph runs if the threads leave 2 CPUs free" : "");
+        LLAMA_LOG_INFO("%s: %zu layers: ubatches of up to %d tokens look up and fill the cache within the graph%s%s\n", __func__, g.layers.size(), (int) n_max,
+            g.dev.carry != nullptr ? ", the CPU computes its share of the misses while the graph runs if the threads leave 2 CPUs free" : "",
+            g.dev.delayed ? " (delayed async promotions)" : "");
     }
 
     // true if the device of group g computes the lookup and reads the host experts of all its layers
@@ -3317,11 +3348,14 @@ struct llama_moe_cache::impl {
                 expert_bytes += t->nb[2];
             }
         }
+        const size_t n_prom = (size_t) (counts[1] - g.dev.counts[1]);
         stats_small.hits   += counts[0] - g.dev.counts[0];
-        stats_small.misses += counts[1] - g.dev.counts[1];
-        stats_small.bytes  += (counts[1] - g.dev.counts[1])*expert_bytes;
+        if (!g.dev.delayed) {
+            stats_small.misses += n_prom;
+        }
+        stats_small.bytes  += n_prom*expert_bytes;
 
-        // the device counts the misses that it copied, the host part the others
+        // the device counts the misses that it copied (or promoted in delayed mode), the host part the CPU-evaluated misses
         const size_t n_cpu = hp.n_cpu.exchange(0);
         stats_small.misses += n_cpu;
         stats_small.cpu    += n_cpu;
@@ -4460,7 +4494,9 @@ struct llama_moe_cache::impl {
             g.dev.clock    = nullptr;
             g.dev.decay    = nullptr;
             g.dev.carry    = nullptr;
+            g.dev.fill_buf = nullptr;
             g.dev.ok         = false;
+            g.dev.delayed    = false;
             g.dev.host_newer = true;
             g.dev.dev_newer  = false;
             g.dev.counts[0]  = 0;
@@ -5095,8 +5131,28 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
 
         // looped layers share the cache entries of the layer that owns their experts
         const int32_t key_il = pimpl->layers[il].phys_il >= 0 ? pimpl->layers[il].phys_il : il;
+        const auto & grp = pimpl->groups[ig];
+
+        // two passes: the cached experts are computed while the missing ones are copied, then the copied ones
+        // the rows of the experts that a pass skips must be zero: a bias would make them count for the input scale of the down projection,
+        // and a LoRA adds its delta for all the selected experts
+        const bool two_pass = !layer.biases && g.loras->empty();
+        const bool use_skip = pimpl->skip_misses_mode > 0 && grp.dev.ok && two_pass && grp.dev.fill_buf != nullptr && il == key_il;
+        const bool use_delayed = !use_skip && grp.dev.delayed && share && two_pass && grp.dev.fill_buf != nullptr && il == key_il;
+        const bool async_fill = use_delayed || (use_skip && pimpl->skip_misses_mode == 1);
+
+        ggml_tensor * fill_slice = nullptr;
+        int32_t assign_flags = 0;
+        if (use_skip || use_delayed) {
+            const int64_t n_ids = ggml_nelements(ids);
+            const int64_t n_log = impl::max_in_graph * pimpl->n_expert_used;
+            fill_slice = ggml_view_2d(ctx0, grp.dev.fill_buf, n_ids, 2, (size_t) n_ids * sizeof(int32_t),
+                (size_t) il * (size_t) (2 * n_log) * sizeof(int32_t));
+            assign_flags = (use_skip ? 2 : 0) | (async_fill ? (1 | ((pimpl->delayed_max_promote & 0xff) << 8)) : 0);
+        }
+
         // the device looks up the slots and copies the missing experts from host memory: no split, the host does not read the selected experts
-        ggml_tensor * assign = pimpl->build_assign(ctx0, pimpl->groups[ig], key_il, ids, share);
+        ggml_tensor * assign = pimpl->build_assign(ctx0, grp, key_il, ids, share, fill_slice, assign_flags);
         if (!ggml_backend_supports_op(pimpl->backend(il), assign)) {
             return skip();
         }
@@ -5104,38 +5160,46 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         g.cb(assign, "ffn_moe_slots", il);
 
         // the copies, each passes the lookup on: a matmul that takes its slots from the last one follows them all
-        ggml_tensor * filled = assign;
-        const auto & grp = pimpl->groups[ig];
+        // in delayed/skip_promote mode, copies read fill_slice (persistent per-layer slice in g.dev.buf) on a fixed per-bank stream
+        // with assign as an explicit DAG dependency, so ctx.stream() never waits on fills until end-of-graph
+        const bool do_fill = !use_skip || async_fill;
+        ggml_tensor * filled = (use_skip || use_delayed) ? fill_slice : assign;
+        ggml_tensor * dep_assign = async_fill ? assign : nullptr;
         ggml_tensor * blob_bank = nullptr;
         if (grp.is_blob) {
             blob_bank = pimpl->is_borrowed(ig)
                 ? (pimpl->build_has_banks(grp.id) ? pimpl->borrow_build->devs[grp.id].blob_bank : nullptr)
                 : grp.blob_bank;
         }
-        if (grp.is_blob && blob_bank != nullptr && !pimpl->layers[il].experts.empty() && pimpl->layers[il].experts[0] != nullptr) {
-            // Ashlar 1-DMA in-graph fill: one contiguous expert blob fill into blob_bank instead of N projection fills
-            filled = pimpl->build_fill_blob(ctx0, grp, pimpl->layers[il].experts[0], blob_bank, filled);
-            ggml_backend_sched_set_tensor_backend(g.sched, filled, pimpl->backend(il));
-        } else {
-            for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
-                if (w == nullptr) {
-                    continue;
-                }
-                filled = pimpl->build_fill(ctx0, w, pimpl->get_experts(w, il), filled);
+        if (do_fill) {
+            if (grp.is_blob && blob_bank != nullptr && !pimpl->layers[il].experts.empty() && pimpl->layers[il].experts[0] != nullptr) {
+                // Ashlar 1-DMA in-graph fill: one contiguous expert blob fill into blob_bank instead of N projection fills
+                filled = pimpl->build_fill_blob(ctx0, grp, pimpl->layers[il].experts[0], blob_bank, filled, dep_assign, async_fill ? 1 : 0);
                 ggml_backend_sched_set_tensor_backend(g.sched, filled, pimpl->backend(il));
+            } else {
+                int32_t bank_idx = 0;
+                for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
+                    if (w == nullptr) {
+                        continue;
+                    }
+                    const int32_t sidx = async_fill ? (bank_idx % 3) + 1 : 0;
+                    filled = pimpl->build_fill(ctx0, w, pimpl->get_experts(w, il), filled, dep_assign, sidx);
+                    ggml_backend_sched_set_tensor_backend(g.sched, filled, pimpl->backend(il));
+                    bank_idx++;
+                }
             }
+
+            // add the copies now, so that the matmuls of the experts follow each other in the graph as they do with a slot map
+            ggml_build_forward_expand(g.gf, filled);
         }
 
-        // add the copies now, so that the matmuls of the experts follow each other in the graph as they do with a slot map
-        ggml_build_forward_expand(g.gf, filled);
-
         // Keep gate and up matmuls adjacent for fusion when 1-DMA blob fill didn't visit each view separately
-        if (grp.is_blob && layer.gate_exps && layer.up_exps) {
+        if ((grp.is_blob || !do_fill) && layer.gate_exps && layer.up_exps) {
             ggml_build_forward_order(g.gf, pimpl->get_experts(layer.gate_exps, il));
             ggml_build_forward_order(g.gf, pimpl->get_experts(layer.up_exps,   il));
         }
 
-        ggml_tensor * book = pimpl->build_book(ctx0, pimpl->groups[ig], key_il, assign);
+        ggml_tensor * book = pimpl->build_book(ctx0, grp, key_il, assign);
         ggml_backend_sched_set_tensor_backend(g.sched, book, pimpl->backend(il));
         ggml_build_forward_expand(g.gf, book);
 
@@ -5143,18 +5207,13 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
             return ggml_view_2d(ctx0, lookup, selected_experts->ne[0], selected_experts->ne[1], selected_experts->ne[0]*sizeof(int32_t), k*lookup->nb[1]);
         };
 
-        // two passes: the cached experts are computed while the missing ones are copied, then the copied ones
-        // the rows of the experts that a pass skips must be zero: a bias would make them count for the input scale of the down projection,
-        // and a LoRA adds its delta for all the selected experts
-        const bool two_pass = !layer.biases && g.loras->empty();
-
         llama_moe_cache_lookup res;
         res.il    = il;
         res.slots = two_pass ? plane(assign, 2) : plane(filled, 0);
-        if (two_pass) {
+        if (two_pass && !use_delayed && !use_skip) {
             res.slots_miss = plane(filled, 3);
         }
-        if (share) {
+        if (share && !use_skip) {
             res.host_ids = plane(assign, 4);
         }
 
@@ -5422,6 +5481,15 @@ bool llama_moe_cache::vram_get_status(llama_moe_cache_vram_status & status) cons
 
 bool llama_moe_cache::sample_map(llama_moe_cache_expert_map & out_map, int32_t max_cells) const {
     return pimpl->sample_map(out_map, max_cells);
+}
+
+void llama_moe_cache::set_skip_misses(int mode) {
+    pimpl->skip_misses_mode = std::clamp(mode, 0, 2);
+    if (pimpl->skip_misses_mode > 0) {
+        LLAMA_LOG_INFO("llama_moe_cache: GPU-only skip-miss mode enabled (mode=%d: %s)\n",
+            pimpl->skip_misses_mode,
+            pimpl->skip_misses_mode == 1 ? "skip misses + async delayed promotions" : "static skip misses");
+    }
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {
